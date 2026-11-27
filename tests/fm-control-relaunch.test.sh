@@ -3090,6 +3090,9 @@ test_saved_session_resume_preserves_conversation() {
     cp "$dir/home/data/saved/brief.md" "$dir/brief-before"
     printf zsh > "$dir/fake/command"
     printf '%s' "$harness" > "$dir/fake/becomes"
+    mkdir -p "$dir/home/state/procevent"
+    printf 'adapter=lavish\nowner_task=saved\nargv:\n%s\npoll\n%s\n' \
+      "$ROOT/bin/fm-procevent-lavish.sh" "$dir/board.html" > "$dir/home/state/procevent/lavish-test.source"
     out=$(run_control "$dir" saved resume); rc=$?
     expect_code 0 "$rc" "$harness resume should succeed: $out"
     assert_contains "$out" "resumed saved session=$uuid" 'resume must name its native identity'
@@ -3102,7 +3105,8 @@ test_saved_session_resume_preserves_conversation() {
     if [ "$harness" = codex ]; then
       assert_contains "$launch" 'check_for_update_on_startup=false' 'a native resume must not stop at the update picker'
     fi
-    pass "fm-control resume: $harness keeps the native identity and omits the brief"
+    [ -f "$dir/home/state/procevent/lavish-test.source" ] || fail 'resume retired the author board'
+    pass "fm-control resume: $harness keeps its board and native identity and omits the brief"
     if [ "$harness" = claude ]; then
       [ "$(fm_busy_record_read "$dir/home/state" saved)" = 'idle fm-spawn native-resume 1' ] \
         || fail 'a resumed composer with no submitted turn must start idle'
