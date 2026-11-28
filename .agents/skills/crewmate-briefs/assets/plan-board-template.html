@@ -23,7 +23,7 @@ body { margin: 0; background: var(--page); }
 .bd :where(button, textarea) { font: inherit; color: inherit; }
 .bd :where(button) { cursor: pointer; }
 .bd-opt:has(input:focus-visible), .bd button:focus-visible, .bd-more summary:focus-visible, .bd-write-box:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.bd-title, .bd-h, .bd h3, .bd legend, .bd figcaption, .bd-facts strong, .bd-words p, .bd-steps > li::before { font-family: ui-serif, "New York", "Iowan Old Style", "Palatino Linotype", Georgia, serif; }
+.bd-title, .bd-h, .bd h3, .bd legend, .bd figcaption, .bd-facts strong, .bd-words p { font-family: ui-serif, "New York", "Iowan Old Style", "Palatino Linotype", Georgia, serif; }
 .bd-page { margin: 0 auto; max-width: 720px; padding: 30px 18px 0; }
 .bd-part { min-width: 0; margin-top: 46px; }
 .bd-ask { margin-top: 0; }
@@ -63,32 +63,35 @@ body { margin: 0; background: var(--page); }
 .bd-facts strong { font-size: 24px; line-height: 1.2; font-weight: 600; font-variant-numeric: tabular-nums; }
 .bd-facts span { margin-top: 2px; font-size: 14px; line-height: 1.4; color: var(--soft); }
 
-/* 4: what the worker will do. The step being read gets a band; an answered step gets a tick. */
+/* 4: what changes for him if he says go. A plain list, one change to a line, in no order. The line being read
+   gets a band; an answered line gets a tick. In this file a "step" is one line of that list. */
 .bd-h { font-size: 24px; line-height: 1.2; font-weight: 600; letter-spacing: -0.005em; }
 .bd-h-n { margin-left: 12px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14.5px; font-weight: 400; letter-spacing: 0; color: var(--soft); }
 .bd-note { margin-top: 8px; max-width: 64ch; font-size: 14.5px; line-height: 1.45; color: var(--soft); }
-.bd-steps { margin-top: 18px; counter-reset: step; border-bottom: 1px solid var(--line); }
-.bd-steps > li { position: relative; counter-increment: step; display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; column-gap: 10px; row-gap: 2px; align-items: baseline; padding: 14px 0 8px; border-top: 1px solid var(--line); scroll-margin-top: calc(var(--top, 0px) + 24px); transition: background-color 160ms ease-out, box-shadow 160ms ease-out; }
-.bd-steps > li::before { content: counter(step); font-size: 19px; line-height: 1.3; color: var(--soft); font-variant-numeric: tabular-nums; }
+.bd-steps { margin-top: 18px; border-bottom: 1px solid var(--line); }
+.bd-steps > li { position: relative; display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; column-gap: 10px; row-gap: 6px; align-items: baseline; padding: 14px 0; border-top: 1px solid var(--line); scroll-margin-top: calc(var(--top, 0px) + 24px); transition: background-color 160ms ease-out, box-shadow 160ms ease-out; }
+.bd-steps > li::before { content: ""; align-self: start; width: 7px; height: 7px; margin: 0.62em 0 0 2px; border-radius: 50%; background: currentColor; }
 .bd-steps > li.is-active { background: var(--wash); box-shadow: -14px 0 0 var(--wash), 14px 0 0 var(--wash); }
 .bd-steps > li.is-active::after { content: ""; position: absolute; left: -14px; top: -1px; bottom: 0; width: 3px; background: var(--ink); }
 .bd-steps > li.is-flash { animation: bd-flash 1500ms ease-out; }
 @keyframes bd-flash { 0%, 28% { background-color: var(--accent); box-shadow: -14px 0 0 var(--accent), 14px 0 0 var(--accent); color: var(--on-accent); } }
-/* The story line: a lead word the board adds by position, then one plain sentence. */
+/* One change: one plain sentence, with no order word in front of it. */
 .bd-step-say { grid-column: 2 / -1; grid-row: 1; font-size: 16.5px; line-height: 1.45; text-wrap: pretty; }
-.bd-step-lead { font-weight: 650; }
-/* The technical wording, closed until asked for. */
-.bd-step-more { grid-column: 2; grid-row: 2; justify-self: start; align-self: center; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 10px 0 0; border: 0; background: none; font-size: 13.5px; line-height: 1.4; color: var(--soft); }
-.bd-step-more svg { width: 10px; height: 10px; flex: none; transition: transform 120ms ease-out; }
-.bd-step-more[aria-expanded="true"] svg { transform: rotate(90deg); }
-.bd-step-detail { grid-column: 2 / -1; grid-row: 3; padding: 2px 0 8px; font-size: 14.5px; line-height: 1.45; color: var(--soft); text-wrap: pretty; }
-.bd-steps > li.is-flash .bd-step-more, .bd-steps > li.is-flash .bd-step-detail { color: inherit; }
-/* The close of the story: what he will see. Bleeds like the active band so its mark sits under the step numbers. */
+/* A change that waits on something else is told in a quieter voice, under a ring instead of a dot. */
+.bd-steps > li.is-waiting::before { width: 9px; height: 9px; margin-left: 1px; border: 1.5px solid var(--ring); background: transparent; }
+.bd-steps > li.is-waiting .bd-step-say { color: var(--soft); }
+.bd-steps .bd-foot { grid-column: 2 / -1; margin-top: 0; }
+.bd-steps > li.is-flash .bd-foot, .bd-steps > li.is-flash .bd-step-say { color: inherit; }
+/* The footnote: the one place for numbers, tool and model names and technical detail. Small, under a short rule,
+   so the plain sentence above it can be read alone. */
+.bd-foot { margin-top: 12px; font-size: 13px; line-height: 1.45; color: var(--soft); text-wrap: pretty; }
+.bd-foot::before { content: ""; display: block; width: 44px; height: 1px; margin-bottom: 7px; background: var(--ring); }
+/* The close of the list: what he will see. Bleeds like the active band so its mark sits under the list dots. */
 .bd-end { display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 10px; align-items: start; margin: 14px -14px 0; padding: 16px 14px; border-radius: 16px; background: var(--wash); font-size: 16.5px; line-height: 1.45; text-wrap: pretty; }
 .bd-end svg { width: 20px; height: 20px; margin-top: 2px; }
 .bd-end b { font-weight: 650; }
-.bd-step-q, .bd-q-step, .bd-q-plan { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 3px 12px; border: 1px solid var(--ring); border-radius: 999px; background: transparent; font-size: 13px; line-height: 1.4; white-space: nowrap; transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }
-.bd-step-q { grid-column: 3; grid-row: 2; align-self: center; }
+.bd-step-q, .bd-q-plan { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 3px 12px; border: 1px solid var(--ring); border-radius: 999px; background: transparent; font-size: 13px; line-height: 1.4; white-space: nowrap; transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }
+.bd-step-q { grid-column: 2; grid-row: 2; justify-self: start; }
 .bd-tick { display: none; width: 12px; height: 12px; flex: none; }
 .bd-steps > li.is-picked .bd-step-q { border-color: var(--ink); }
 .bd-steps > li.is-picked .bd-tick { display: block; }
@@ -118,13 +121,14 @@ body { margin: 0; background: var(--page); }
 .bd-more summary { padding: 14px 18px; font-size: 14.5px; color: var(--soft); cursor: pointer; }
 .bd-more-body { padding: 0 18px 18px; font-size: 14px; line-height: 1.5; color: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* 8: the questions. Each is a quiet card; the one that matches the step being read gets the outline. */
+/* 8: the questions. Each is a quiet card; the one that matches the line being read gets the outline. */
 .bd-picks { display: grid; gap: 6px; margin-top: 12px; }
 .bd-q { position: relative; margin: 0 -16px; padding: 14px; border: 2px solid transparent; border-radius: 22px; scroll-margin-top: calc(var(--top, 0px) + 24px); transition: border-color 160ms ease-out; }
 .bd-q.is-active { border-color: var(--ink); }
-.bd legend { padding: 0 84px 12px 0; font-size: 20px; line-height: 1.25; font-weight: 600; }
+.bd legend { padding: 0 0 12px 0; font-size: 20px; line-height: 1.25; font-weight: 600; text-wrap: balance; }
+.bd-q:has(.bd-q-plan) legend { padding-right: 84px; }
 .bd-n { margin-right: 10px; color: var(--soft); font-weight: 400; }
-.bd-q-step, .bd-q-plan { position: absolute; top: 12px; right: 14px; }
+.bd-q-plan { position: absolute; top: 12px; right: 14px; }
 /* Question 1 on a board whose plans differ in shape: one card per direction. Stacked on a phone; side by side
    with the rows lined up (mark, name, story, risk, cost) from 620 px, so the differences read across. */
 .bd-ways { --ways: 2; }
@@ -143,18 +147,23 @@ body { margin: 0; background: var(--page); }
 @keyframes bd-swap { from { opacity: 0; transform: translateY(6px); } }
 .bd-opts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 /* An option tile is words plus a small pick control. Only the control is a native input, so a click on the
-   words leaves a Lavish note instead of picking. */
+   words leaves a Lavish note instead of picking. The words are the answer and what happens: "Yes: ..." */
 .bd-opt { position: relative; display: grid; grid-template-columns: 46px minmax(0, 1fr); border-radius: 14px; background: var(--wash); transition: background-color 120ms ease-out, color 120ms ease-out; }
 .bd-pick { display: flex; justify-content: center; padding-top: 14px; cursor: pointer; }
 .bd-pick input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .bd-dot { width: 20px; height: 20px; flex: none; border: 1.5px solid var(--ring); border-radius: 50%; }
 .bd-pick input:checked + .bd-dot { border-color: currentColor; background: radial-gradient(circle, currentColor 0 4.5px, transparent 5.5px); }
 .bd-opt:has(input:checked) { background: var(--accent); color: var(--on-accent); }
-.bd-opt-body { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; row-gap: 4px; align-content: start; align-items: start; min-width: 0; padding: 14px 16px 14px 0; }
-.bd-opt-label { grid-column: 1; grid-row: 1; min-width: 0; font-size: 16px; line-height: 1.35; font-weight: 650; }
-.bd-rec { grid-column: 2; grid-row: 1; padding: 2px 9px; border: 1px solid currentColor; border-radius: 999px; font-size: 12px; line-height: 1.4; font-weight: 600; white-space: nowrap; }
-.bd-opt-detail { grid-column: 1 / -1; grid-row: 2; min-width: 0; font-size: 14.5px; line-height: 1.45; color: var(--soft); }
-.bd-opt:has(input:checked) .bd-opt-detail { color: inherit; opacity: 0.82; }
+.bd-opt-body { min-width: 0; padding: 13px 16px 13px 0; font-size: 15.5px; line-height: 1.45; text-wrap: pretty; }
+.bd-opt-label { font-weight: 650; }
+.bd-rec { padding: 2px 9px; border: 1px solid currentColor; border-radius: 999px; font-size: 12px; line-height: 1.4; font-weight: 600; white-space: nowrap; }
+/* Under the options: his recommendation in one line, then the footnote. */
+.bd-mine { margin-top: 12px; padding: 0 2px; font-size: 15.5px; line-height: 1.45; text-wrap: pretty; }
+.bd-mine b, .bd-wait b { font-weight: 650; }
+/* A question that waits on something else: it says so first, and its options cannot be picked yet. */
+.bd-wait { margin-bottom: 10px; padding: 11px 14px; border: 1px dashed var(--ring); border-radius: 14px; font-size: 15px; line-height: 1.45; text-wrap: pretty; }
+.bd-q[data-wait] .bd-opt { opacity: 0.6; }
+.bd-q[data-wait] .bd-pick { cursor: default; }
 .bd-write { display: block; min-height: 44px; margin-top: 2px; padding: 10px 16px; border: 0; background: none; text-align: left; font-size: 14.5px; color: var(--soft); text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; }
 .bd-q > .bd-write { margin-bottom: -10px; }
 .bd-defaults .bd-write { padding-left: 0; }
@@ -202,10 +211,6 @@ body { margin: 0; background: var(--page); }
 .bd-send { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; margin: 30px -18px 0; padding: 10px 18px; border-top: 1px solid var(--line); background: var(--page); }
 .bd.is-answering .bd-jump { display: none; }
 @container bd (max-width: 520px) {
-  .bd-opt-body { grid-template-columns: minmax(0, 1fr); }
-  .bd-rec { grid-column: 1; grid-row: 1; justify-self: start; }
-  .bd-opt-label { grid-row: 2; }
-  .bd-opt-detail { grid-row: 3; }
   .bd-send { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 12px; padding: 8px 18px; }
   .bd-count { grid-column: 1; grid-row: 1; align-self: end; }
   .bd-jump, .bd-all { grid-column: 1; grid-row: 2; justify-self: start; align-self: start; min-height: 34px; }
@@ -233,10 +238,9 @@ body { margin: 0; background: var(--page); }
   .bd-words { margin-top: 30px; padding-left: 22px; }
   .bd-pic { padding: 24px; border-radius: 20px; }
   .bd-h { font-size: 27px; }
-  .bd-steps > li { grid-template-columns: 30px minmax(0, 1fr) auto; column-gap: 12px; padding-bottom: 6px; }
+  .bd-steps > li { grid-template-columns: 30px minmax(0, 1fr) auto; column-gap: 12px; }
   .bd-step-say { grid-column: 2; font-size: 17px; }
-  .bd-step-q { grid-column: 3; grid-row: 1; align-self: baseline; }
-  .bd-step-more { min-height: 30px; }
+  .bd-step-q { grid-column: 3; grid-row: 1; justify-self: end; align-self: baseline; }
   .bd-end { grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; font-size: 17px; }
   .bd-scope { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; margin-top: 28px; }
   .bd-safe { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
@@ -341,12 +345,6 @@ window.fmPlanBoard = {
     var top = pane.scrollTop + node.getBoundingClientRect().top - pane.getBoundingClientRect().top - 18;
     pane.scrollTo({ top: Math.max(0, top), behavior: glide() });
   }
-  function showStep(q) {
-    var box = stepOf(q).getBoundingClientRect();
-    if (box.top >= 12 && box.bottom <= window.innerHeight - 80) return;
-    hold();
-    stepOf(q).scrollIntoView({ block: "center", behavior: glide() });
-  }
   function flash(step) {
     step.classList.remove("is-flash");
     void step.offsetWidth;
@@ -410,30 +408,33 @@ window.fmPlanBoard = {
     plan.classList.add("is-swapped");
     followLine = undefined;
   }
-  /* Keep the story in step with the picks: the plain sentence and the wording behind Details change together. */
+  /* Keep the list in step with the picks: a line says what its question's picked answer says. A question that
+     waits on something else is not his to pick yet, so it is counted apart. */
   function refresh() {
     var way = board.querySelector(".bd-q-way input:checked");
     if (way && board.querySelector(".bd-plan:not([hidden])").dataset.way !== way.value) setWay(way.value);
     var questions = board.querySelectorAll(".bd-q:not([hidden])");
     var done = 0;
+    var waiting = 0;
     questions.forEach(function (q) {
       var box = q.querySelector(".bd-write-box");
       var checked = q.querySelector("input:checked");
       var words = !box.hidden && box.value.trim();
-      if (checked || words) done += 1;
+      var waits = q.hasAttribute("data-wait") && !words;
+      if (waits) waiting += 1;
+      else if (checked || words) done += 1;
       var step = stepOf(Number(q.dataset.i));
       if (!step) return;
-      var text = words ? "the worker does what you wrote for question " + q.querySelector(".bd-n").textContent + "."
+      var text = words ? "This one follows what you wrote for question " + q.querySelector(".bd-n").textContent + "."
         : checked ? checked.dataset.say : step.dataset.say;
-      var detail = words ? "Your own words replace the options for this step." : checked ? checked.dataset.does : step.dataset.does;
       var line = step.querySelector(".bd-step-text");
       if (line.textContent !== text) { line.textContent = text; flash(step); }
-      step.querySelector(".bd-step-detail").textContent = detail;
-      step.classList.toggle("is-picked", !!(checked || words));
+      step.classList.toggle("is-waiting", waits);
+      step.classList.toggle("is-picked", !waits && !!(checked || words));
     });
     if (!questions.length) return;
-    count.textContent = done + " of " + questions.length + " picked";
-    board.querySelector(".bd-h-n").textContent = questions.length + (questions.length === 1 ? " question" : " questions");
+    count.textContent = done + " of " + (questions.length - waiting) + " picked";
+    board.querySelector(".bd-h-n").textContent = questions.length + (questions.length === 1 ? " question" : " questions") + (waiting ? ", " + waiting + " on hold" : "");
   }
   function answered(event) {
     refresh();
@@ -476,17 +477,9 @@ window.fmPlanBoard = {
       button.setAttribute("aria-expanded", String(!box.hidden));
       if (!box.hidden) box.focus();
       refresh();
-    } else if (kind.contains("bd-step-more")) {
-      var more = button.closest("li").querySelector(".bd-step-detail");
-      more.hidden = !more.hidden;
-      button.setAttribute("aria-expanded", String(!more.hidden));
     } else if (kind.contains("bd-step-q")) {
       activate(Number(button.dataset.q));
       showQuestion(Number(button.dataset.q));
-    } else if (kind.contains("bd-q-step")) {
-      activate(Number(button.dataset.q));
-      showStep(Number(button.dataset.q));
-      flash(stepOf(Number(button.dataset.q)));
     } else if (kind.contains("bd-q-plan")) {
       hold();
       board.querySelector(".bd-plan:not([hidden])").scrollIntoView({ block: "start", behavior: glide() });
@@ -505,7 +498,12 @@ window.fmPlanBoard = {
         ways.querySelector("input[data-rec]").checked = true;
         refresh();
       }
-      board.querySelectorAll(".bd-q:not([hidden]):not(.bd-q-way) input[data-rec]").forEach(function (input) { input.checked = true; });
+      /* Only a question he has not answered takes the recommended pick, so an answer he gave is never undone. */
+      board.querySelectorAll(".bd-q:not([hidden]):not(.bd-q-way):not([data-wait])").forEach(function (q) {
+        var box = q.querySelector(".bd-write-box");
+        var pick = q.querySelector("input[data-rec]");
+        if (pick && !q.querySelector("input:checked") && !(!box.hidden && box.value.trim())) pick.checked = true;
+      });
       refresh();
     } else if (kind.contains("bd-send-btn")) {
       count.textContent = window.fmPlanBoard.send(window.lavish, answers()).message;

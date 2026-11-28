@@ -706,6 +706,7 @@ $TASK_SECTION
 $BOARD_INSTRUCTIONS
 
 For a plan review board or a research brief board, use \`$FM_ROOT/bin/fm-plan-board.sh\` and its shipped template; its \`--help\` owns payload composition and the required pre-show lint.
+Write every word a decision board shows at a fifth-grade reading level: plain sentences, yes-or-no questions, and tool names, model names and numbers only in a footnote; that \`--help\` owns the rule and the lint refuses a board that breaks it.
 
 $HERDR_SECTION
 
@@ -781,6 +782,7 @@ $TASK_SECTION
 $BOARD_INSTRUCTIONS
 
 For a plan review board or a research brief board, use \`$FM_ROOT/bin/fm-plan-board.sh\` and its shipped template; its \`--help\` owns payload composition and the required pre-show lint.
+Write every word a decision board shows at a fifth-grade reading level: plain sentences, yes-or-no questions, and tool names, model names and numbers only in a footnote; that \`--help\` owns the rule and the lint refuses a board that breaks it.
 
 $HERDR_SECTION
 
