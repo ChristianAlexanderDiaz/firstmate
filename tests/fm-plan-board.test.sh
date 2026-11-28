@@ -9,6 +9,7 @@ python3 - "$ROOT" "$TMP_ROOT" <<'PY'
 import copy
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -350,7 +351,7 @@ safe['title'] = 'a <b>bold</b> title'
 build(safe)
 parsed = inspect()
 assert safe['builder_detail'] in parsed.text
-assert len([tag for tag, _ in parsed.tags if tag == 'script']) == 2
+assert len([tag for tag, attrs in parsed.tags if tag == 'script' and attrs.get('type') != 'application/json']) == 2
 assert 'TOOL-1: a <b>bold</b> title' in ''.join(parsed.text) and 'bold' not in parsed.text
 print('ok - payload text stays escaped and builder detail stays outside the lint')
 
@@ -436,6 +437,170 @@ build(studied(lambda d: d.update(questions=[dict(ask, key='go')])), 'question ke
 build(studied(lambda d: d.update(questions=[dict(ask, options=[dict(ask['options'][0], say='it keeps the short form.', does='Keep')]
                                                  + ask['options'][1:])])), 'missing or unexpected fields')
 print('ok - a research brief shows a pick only when it carries a real question, and sends it like a decision board')
+
+# Round policy is exercised through built artifacts and captured adapter results.
+state = scratch / 'round-state'
+state.mkdir()
+adapter = root / 'bin/fm-procevent-lavish.sh'
+counter = root / 'bin/fm-board.py'
+
+def record(source):
+    return json.loads((state / 'board-answers' / (source + '.json')).read_text())
+
+def feedback(number, choices=(), message=False, lifecycle='feedback'):
+    path = scratch / ('round-' + str(number) + '.result')
+    items = [('choice', json.dumps({'schema': 'fm-bearings-answer.v1', 'question': key,
+                                   'selection': value, 'note': note})) for key, value, note in choices]
+    rows = [('choice', 'Context data: ' + data) for _, data in items]
+    if message:
+        rows.append(('message', 'Please show the short form.'))
+    path.write_text('session:\n  status: ' + lifecycle + '\nprompts[' + str(len(rows)) + ']{tag,prompt}:\n' +
+                    ''.join('  ' + ','.join(json.dumps(v) for v in row) + '\n' for row in rows))
+    return path
+
+def apply(source, path, expected='open'):
+    result = subprocess.run(['python3', str(counter), 'answer-round', str(state), str(board), str(path), source, 'author'],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected, result.stdout
+
+build(sample)
+one = feedback(1, [('review-length', 'short', '')])
+apply('ordinary', one)
+apply('ordinary', one)
+assert len(record('ordinary')['rounds']) == 1
+assert 'rollout' not in record('ordinary')['answers']
+two = feedback(2, message=True)
+apply('ordinary', two, 'finished')
+saved = record('ordinary')
+assert len(saved['rounds']) == 2 and saved['finished']
+assert saved['answers']['review-length']['origin'] == 'answer'
+assert saved['answers']['rollout']['selection'] == sample['plans'][0]['questions'][1]['recommended']
+assert saved['answers']['rollout']['origin'] == 'recommended'
+assert 'You did not pick this one, so we went with my pick:' in board.read_text()
+status = (state / 'author.status').read_text()
+apply('ordinary', two, 'finished')
+assert (state / 'author.status').read_text() == status
+assert record('ordinary') == saved
+run(['lint', board])
+print('ok - two captured submissions settle open picks, preserve explicit answers and replay without recounting or duplicate status')
+
+def refresh(source):
+    result = subprocess.run(['python3', str(counter), 'refresh-round', str(state), source, str(board), 'author'],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+extra = copy.deepcopy(sample)
+question = copy.deepcopy(extra['plans'][0]['questions'][1])
+question['key'] = 'another-pick'
+extra['plans'][0]['questions'].append(question)
+extra['plans'][0]['steps'].append({'question': 'another-pick'})
+build(extra)
+refresh('ordinary')
+assert len(record('ordinary')['rounds']) == 2
+assert record('ordinary')['answers']['another-pick']['origin'] == 'recommended'
+extra['plans'][0]['questions'][1]['requires_explicit'] = ['merge']
+build(extra)
+refresh('ordinary')
+assert not record('ordinary')['finished'] and 'rollout' not in record('ordinary')['answers']
+assert len(record('ordinary')['rounds']) == 2
+print('ok - rebuilds settle new ordinary picks without a third round and never retain automatic approval for a newly protected pick')
+build(sample)
+
+bad_capture = scratch / 'malformed.result'
+bad_capture.write_text('session:\n  status: feedback\nprompts[2]{tag,prompt}:\n  message,Only one row\n')
+bad = subprocess.run(['python3', str(counter), 'answer-round', str(state), str(board), str(bad_capture), 'malformed', 'author'],
+                     capture_output=True, text=True)
+assert bad.returncode != 0 and not (state / 'board-answers/malformed.json').exists()
+print('ok - malformed captures cannot count as an answer round')
+
+apply('empty', feedback('empty'), '')
+apply('ended', feedback('ended', message=True, lifecycle='ended'), '')
+assert not (state / 'board-answers/empty.json').exists()
+assert not (state / 'board-answers/ended.json').exists()
+both = [(q['key'], q['options'][-1]['value'], '') for q in sample['plans'][0]['questions']]
+apply('all-at-once', feedback('batch', both), 'finished')
+assert len(record('all-at-once')['rounds']) == 1
+print('ok - a batch is one round, empty and terminal captures are not rounds, and all explicit picks finish immediately')
+
+combined = scratch / 'combined.result'
+rows = []
+for submission, selection in [('first-send', 'short'), ('second-send', 'full')]:
+    data = dict(schema='fm-bearings-answer.v1', question='review-length', selection=selection, note='', submission=submission)
+    rows.append('  "choice",' + json.dumps('Context data: ' + json.dumps(data)))
+combined.write_text('session:\n  status: feedback\nprompts[2]{tag,prompt}:\n' + '\n'.join(rows) + '\n')
+apply('combined', combined, 'finished')
+assert len(record('combined')['rounds']) == 2
+assert record('combined')['answers']['review-length']['selection'] == 'full'
+assert record('combined')['answers']['rollout']['origin'] == 'recommended'
+duplicate = scratch / 'duplicate.result'
+duplicate.write_text(combined.read_text())
+apply('combined', duplicate, 'finished')
+assert len(record('combined')['rounds']) == 2
+print('ok - separate sends combined in one capture count separately, while duplicate deliveries do not')
+
+for flag in ('destructive', 'irreversible', 'security-sensitive', 'merge'):
+    build(changed(lambda d: d['plans'][0]['questions'][1].update(requires_explicit=[flag])))
+    apply(flag, one)
+    apply(flag, two)
+    assert 'rollout' not in record(flag)['answers'] and not record(flag)['finished']
+    apply(flag, feedback(flag + '-note', [('rollout', '', 'Please check this.')]))
+    answer = sample['plans'][0]['questions'][1]['options'][-1]['value']
+    apply(flag, feedback(flag + '-answer', [('rollout', answer, '')]), 'finished')
+    assert record(flag)['answers']['rollout']['origin'] == 'answer'
+build(changed(lambda d: d['plans'][0]['questions'][0].update(requires_explicit=['typo'])), 'requires_explicit')
+print('ok - every protected category stays open past the limit until an explicit option arrives')
+
+board.unlink()
+os.environ['FM_BOARD_ANSWER_ROUNDS'] = '3'
+build(sample)
+apply('custom', one)
+apply('custom', two)
+apply('custom', feedback(3, message=True), 'finished')
+os.environ['FM_BOARD_ANSWER_ROUNDS'] = '2'
+build(sample)
+assert '"limit": 3' in board.read_text()  # Frozen on rebuild.
+board.unlink()
+os.environ['FM_BOARD_ANSWER_ROUNDS'] = '0'
+build(sample, 'positive integer')
+del os.environ['FM_BOARD_ANSWER_ROUNDS']
+print('ok - a configured positive limit is frozen per board')
+
+build(changed(directions))
+apply('directions', one)
+apply('directions', two, 'finished')
+assert record('directions')['answers']['direction']['selection'] == 'overview'
+assert record('directions')['answers']['overview:review-length']['origin'] == 'answer'
+assert 'overview:rollout' in record('directions')['answers']
+assert not any(key.startswith('rewrite:') for key in record('directions')['answers'])
+data = changed(directions)
+data['direction_requires_explicit'] = ['merge']
+build(data)
+apply('protected-direction', one)
+apply('protected-direction', two)
+apply('protected-direction', feedback('direction', [('direction', 'rewrite', '')]), 'finished')
+assert record('protected-direction')['group'] == 'rewrite'
+data = changed(directions)
+data['plans'][0].pop('recommended')
+data['plans'][0].pop('why')
+build(data, 'requires a recommended option')
+print('ok - direction settlement chooses only the selected plan, and protected directions wait')
+
+build(studied(lambda d: d.update(questions=[ask])))
+apply('research', one)
+apply('research', two, 'finished')
+assert record('research')['answers']['keep-form']['selection'] == 'keep'
+board.write_text('<html><body>Existing live board</body></html>')
+apply('legacy', two, '')
+assert not (state / 'board-answers/legacy.json').exists()
+print('ok - research decisions share the policy and existing unmarked boards are untouched')
+build(sample)
+data = copy.deepcopy(sample)
+data['ticket'] = 'TOOL-2'
+build(data)
+apply('ordinary', one)
+assert len(record('ordinary')['rounds']) == 1 and 'rollout' not in record('ordinary')['answers']
+print('ok - a new ticket at a reused path starts its own board rounds')
 build(sample)
 PY
 if command -v node >/dev/null 2>&1; then

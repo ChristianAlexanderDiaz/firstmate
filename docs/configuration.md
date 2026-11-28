@@ -2461,11 +2461,14 @@ An already-armed Lavish source keeps its registered listener command until it is
 
 Local board reminders use the existing supervision cycle and captured results; [`fm-procevent-lavish.sh attention`](../bin/fm-procevent-lavish.sh) describes eligibility, timing, deduplication, and liveness limitations.
 An unanswered board receives a recap-or-close reminder every two days, measured from registration or the latest captured answer.
-Automatic closure after the last pick is not supported.
+New decision boards settle unanswered ordinary picks to their recommendations after two answer submissions, and display and record those choices.
+Protected destructive, irreversible, security-sensitive and merge picks continue waiting for an explicit option selection.
+The builder's [payload and round-policy reference](../bin/fm-plan-board.sh) owns the flags and configurable limit; existing unmarked boards and fleet boards are unchanged.
 
 Board authors remain resident until their registered review is concluded, including between feedback rounds and while a terminal result awaits acknowledgement.
 Exit, captain-wait parking, and cleanup refuse while that author still owns a registered board.
 An accepted plan is explicitly finished through the adapter's `finish` command, which ends the Lavish session and lets the normal terminal acknowledgement retire its listener.
+When all decision picks are answered or settled, the adapter asks the author to conclude; an author re-arming that completed board automatically takes this same finish path and captures End instead of starting another answer round.
 The sole exit exception is explicit `fm-control.sh <task-id> exit --machine-pressure`, which verifies fresh same-boot RAM or thermal CPU pressure and selects the longest-idle live board author across the shared stores.
 Unknown liveness or idle age refuses that exception.
 A verified pressure exit records `board_pressure_closed_at` in task metadata; when an answer arrives, use the saved-session `resume` path before ordinary answer delivery.

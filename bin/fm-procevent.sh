@@ -821,7 +821,7 @@ cmd_register_extension() {
 # and drains until `fm_procevent_mark_handled` records it.
 publish_result() {  # <result-file>
   local result=$1 id seq adapter line status=1 owner_task='' message='' record=''
-  local ring_backend ring_target ring_meta inbox_dir handled_dir pre_existing existing new_record
+  local ring_backend ring_target ring_meta inbox_dir handled_dir pre_existing existing new_record board_round=''
   id=$(fm_procevent_result_source_id "$result")
   seq=$(fm_procevent_result_sequence "$result")
   fm_procevent_source_id_valid "$id" || return 1
@@ -831,6 +831,12 @@ publish_result() {  # <result-file>
   owner_task=$(fm_procevent_result_owner_task "$result" 2>/dev/null || true)
   fm_procevent_source_lock_acquire "$id" || return 1
   if ! fm_procevent_is_handled "$STATE" "$id" "$seq"; then
+    if [ "$adapter" = lavish ]; then
+      board_round=$("$SCRIPT_DIR/fm-procevent-lavish.sh" apply-round "$result" "$id" "$owner_task") || {
+        fm_procevent_source_lock_release "$id"
+        return 1
+      }
+    fi
     if [ -n "$owner_task" ]; then
       if adapter_result_is_terminal "$adapter" "$result"; then
         message="Lavish review result $id sequence $seq is terminal at $result. Read it with bin/fm-procevent-lavish.sh read $result, stop and conclude the review, and do not re-arm the board. The board stays yours until you acknowledge this round with bin/fm-procevent.sh handled $id $seq, which retires it."
@@ -848,6 +854,9 @@ publish_result() {  # <result-file>
         fi
         unset FM_PROCEVENT_CAPTURE_SOURCE_LOCK_HELD
         message="Lavish review feedback is captured for task $owner_task at $result. Read it with bin/fm-procevent-lavish.sh read $result, apply the round, and re-arm the board with the reply."
+        if [ "$board_round" = finished ]; then
+          message="Every pick on this board is answered or settled. Read $result and $STATE/board-answers/$id.json. The board shows any recommended picks used. Finish the board through bin/fm-procevent-lavish.sh finish <artifact.html> --for $owner_task, then re-arm once to capture End and acknowledge that terminal round with bin/fm-procevent.sh handled $id <sequence>. Do not ask another round; conclude the review and free the worker."
+        fi
       fi
       # Snapshot the records that already exist (active and handled) before
       # the idempotent write, so a dedup match - including one already

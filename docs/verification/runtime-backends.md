@@ -3231,18 +3231,19 @@ Repeat the hooked-worker check above before publication if watcher or task-inbox
 
 ## Board author lifetime
 
-Verified on 2026-11-27 with Lavish 0.1.86, Herdr 0.9.3, and codex-cli 0.171.0 on macOS.
-Refresh with `bash bin/fm-test-run.sh tests/fm-board-live-e2e.test.sh` under the configured host budget.
+Verified on 2026-11-28 with Lavish 0.1.86, Herdr 0.9.3, and codex-cli 0.171.0 on macOS.
+The command `bash -x tests/fm-board-live-e2e.test.sh` passed under the configured host budget; refresh with `bash bin/fm-test-run.sh tests/fm-board-live-e2e.test.sh`.
 The test uses a throwaway home, private Lavish store and port, and a named Herdr lab with the default-session tripwire; it opens no browser and submits no model prompt.
 Its private Codex profile disables daemon auto-start, keeping the author inside the lab lifetime.
 
 ```text
 ok - real Lavish listener protects a live Codex author until terminal acknowledgement
+ok - two real answer submissions settle open picks and release the author through finish and terminal acknowledgement
 versions: lavish=0.1.86 herdr=0.9.3 codex=codex-cli 0.171.0
-FM_TEST_SUMMARY total=1 failed=0 skipped_gate=0 duration_ms=24675
 ```
 
-The guard refused ordinary exit while the real author and listener were alive, then released protection after session end and terminal acknowledgement.
+The guard refused ordinary exit while the real author and listener were alive, preserved the first explicit answer, and settled the remaining ordinary pick after the second submission.
+It confirmed the durable answer record, the board's plain-language settlement text and the supervisor status line, then released protection after re-arm took the finish path and the terminal round was acknowledged.
 The fleet projection reported the author alive before finish and the board closed afterward, and lab cleanup passed the default-session tripwire.
 This does not establish answer latency or pressure-driven closure against a real worker.
 `tests/fm-board.test.sh` covers cross-home inventory and cleanup protection, and `tests/fm-control.test.sh --boards` covers captain-wait parking and explicit pressure ordering through fixture transports.
