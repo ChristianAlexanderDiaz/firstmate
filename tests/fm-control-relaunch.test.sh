@@ -52,6 +52,43 @@ relaunch_cleanup() {
 }
 trap relaunch_cleanup EXIT
 
+# Launch wrappers escape apostrophes again when embedding /bin/sh -c text.
+# Decode that spelling without evaluating the command or removing argument
+# quotes, so positive and forbidden-value checks retain the same flag/value.
+normalize_launch_quotes() {
+  local text=$1 escaped="'\\''"
+  while [[ "$text" == *"$escaped"* ]]; do
+    text=${text//"$escaped"/"'"}
+  done
+  printf '%s' "$text"
+}
+
+assert_launch_contains() {
+  assert_contains "$(normalize_launch_quotes "$1")" "$(normalize_launch_quotes "$2")" "$3"
+}
+
+assert_launch_not_contains() {
+  assert_not_contains "$(normalize_launch_quotes "$1")" "$(normalize_launch_quotes "$2")" "$3"
+}
+
+test_launch_assertions_preserve_required_and_forbidden_values() {
+  local text="pi --codex-effort 'ultra' --session '/tmp/saved session.jsonl'" depth
+  for depth in 0 1 2; do
+    assert_launch_contains "$text" "--codex-effort 'ultra'" "wrapped required effort was missed ($depth)"
+    assert_launch_contains "$text" "--session '/tmp/saved session.jsonl'" "wrapped session value was split ($depth)"
+    assert_launch_not_contains "$text" "--thinking 'ultra'" "a different flag was conflated ($depth)"
+    assert_launch_not_contains "$text" "--codex-effort 'high'" "a different value was conflated ($depth)"
+    if (trap - EXIT; assert_launch_not_contains "$text" "--codex-effort 'ultra'" 'forbidden effort') >/dev/null 2>&1; then
+      fail "wrapped forbidden effort escaped detection ($depth)"
+    fi
+    if (trap - EXIT; assert_launch_contains "$text" "--codex-effort 'high'" 'missing effort') >/dev/null 2>&1; then
+      fail "wrapped wrong effort passed a positive assertion ($depth)"
+    fi
+    text="/bin/sh -c '$(printf '%s' "$text" | sed "s/'/'\\\\''/g")'"
+  done
+  pass 'launch assertions preserve required and forbidden flag values through nested quoting'
+}
+
 # The same lifecycle-modelling tmux stub as tests/fm-control.test.sh: the
 # harness's exit command stops the agent, and a launch-brief literal starts the
 # harness named in `becomes`.
@@ -84,7 +121,9 @@ case "${1:-}" in
           printf 'zsh' > "$D/command"
           [ -z "${FM_FAKE_EXIT_TRANSPORT_FAIL_AFTER_STOP:-}" ] || exit 1
           ;;
-        *'encode launch-brief'* | *'Firstmate operational input waiting: read'* | *'--resume '* | *"resume '11111111-"*)
+        # The host-budget wrapper shell-quotes the native launch again, so the
+        # quote spelling before the saved UUID is not stable across wrappers.
+        *'encode launch-brief'* | *'Firstmate operational input waiting: read'* | *'--resume '* | *'resume '*11111111-2222-4333-8444-555555555555*)
           cat "$D/becomes" > "$D/command"
           [ -z "${FM_FAKE_LAUNCH_TRANSPORT_FAIL_AFTER_START:-}" ] || exit 1
           ;;
@@ -996,8 +1035,8 @@ test_native_ultra_relaunch_preserves_profile_and_rejects_before_stop() {
   expect_code 0 "$rc" "native Ultra relaunch failed: $out"
   [ "$(meta_field "$dir" "$id" effort)" = ultra ] || fail "relaunch lost Ultra metadata"
   [ "$(meta_field "$dir" "$id" model)" = codex-native/gpt-6-astra ] || fail "relaunch lost native model"
-  assert_contains "$(cat "$dir/fake/literal")" "--codex-effort 'ultra'" "relaunch lost native flag"
-  assert_not_contains "$(cat "$dir/fake/literal")" "--thinking 'ultra'" "relaunch used an invalid Pi level"
+  assert_launch_contains "$(cat "$dir/fake/literal")" "--codex-effort 'ultra'" "relaunch lost native flag"
+  assert_launch_not_contains "$(cat "$dir/fake/literal")" "--thinking 'ultra'" "relaunch used an invalid Pi level"
   pass "native Ultra relaunch preserves its profile and rejects an unsupported model before stopping"
 }
 
@@ -1041,14 +1080,14 @@ test_worker_account_pin_follows_the_relaunch() {
   out=$(run_control "$dir" "$id" relaunch --note "pinned account"); rc=$?
   expect_code 0 "$rc" "a relaunch under a signed-in account pin should succeed"$'\n'"$out"
   [ "$(meta_field "$dir" "$id" account)" = "$dir/work" ] || fail "the relaunched record should carry the pinned account"
-  assert_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR='$dir/work'" \
+  assert_launch_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR='$dir/work'" \
     "the replacement should launch under the pinned root"
   rm "$dir/home/config/claude-account"
   : > "$dir/fake/literal"
   out=$(run_control "$dir" "$id" relaunch --note "pin removed"); rc=$?
   expect_code 0 "$rc" "a relaunch after the pin is removed should succeed"$'\n'"$out"
   assert_no_grep "account=" "$dir/home/state/$id.meta" "a relaunch without a pin must drop the previous account from the record"
-  assert_not_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR=" \
+  assert_launch_not_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR=" \
     "an unpinned replacement must launch exactly as before"
   pass "fm-control relaunch: the replacement follows the home's current worker account pin"
 }
@@ -1101,14 +1140,14 @@ SH
     [ "$harness" = claude ] || printf 'openai-codex\n' >> "$pin"
     out=$(run_control "$dir" "$id" relaunch); rc=$?
     expect_code 0 "$rc" "the secondmate should relaunch on its $harness pin: $out"
-    assert_contains "$(cat "$dir/fake/literal")" "$variable='$dir/mate'" "the replacement must use the mate's pin"
+    assert_launch_contains "$(cat "$dir/fake/literal")" "$variable='$dir/mate'" "the replacement must use the mate's pin"
     [ "$(meta_field "$dir" "$id" account)" = "$dir/mate" ] || fail "the record must name the mate's account"
     printf '%s\n' "$dir/new-mate" > "$pin"
     [ "$harness" = claude ] || printf 'openai-codex\n' >> "$pin"
     : > "$dir/fake/literal"
     out=$(run_control "$dir" "$id" relaunch); rc=$?
     expect_code 0 "$rc" "a changed durable pin should govern relaunch: $out"
-    assert_contains "$(cat "$dir/fake/literal")" "$variable='$dir/new-mate'" "relaunch must not reuse the old recorded account"
+    assert_launch_contains "$(cat "$dir/fake/literal")" "$variable='$dir/new-mate'" "relaunch must not reuse the old recorded account"
     rm "$dir/new-mate/.credentials.json" "$dir/new-mate/signed-in"
     cp "$dir/home/state/$id.meta" "$dir/meta-before"
     : > "$dir/fake/literal"
@@ -1122,7 +1161,7 @@ SH
     rm "$pin"
     out=$(run_control "$dir" "$id" relaunch); rc=$?
     expect_code 0 "$rc" "removing the mate pin should restore the primary's pin: $out"
-    assert_contains "$(cat "$dir/fake/literal")" "$variable='$dir/primary'" "an absent mate setting must restore the primary's pin"
+    assert_launch_contains "$(cat "$dir/fake/literal")" "$variable='$dir/primary'" "an absent mate setting must restore the primary's pin"
   done
   pass "fm-control relaunch: mate pins are re-read for Claude and Pi, and unusable pins refuse before stopping the agent"
 }
@@ -1139,14 +1178,14 @@ test_pi_exclude_tools_follow_the_relaunch() {
   printf '%s\n' '# hide writes' 'mcp__srv__writeTool' 'mcp__srv__adminTool' > "$dir/home/config/crew-exclude-tools"
   out=$(run_control "$dir" "$id" relaunch --note "keep exclusions"); rc=$?
   expect_code 0 "$rc" "a Pi relaunch with exclusions should succeed"$'\n'"$out"
-  assert_contains "$(cat "$dir/fake/literal")" "--exclude-tools 'mcp__srv__writeTool,mcp__srv__adminTool'" \
+  assert_launch_contains "$(cat "$dir/fake/literal")" "--exclude-tools 'mcp__srv__writeTool,mcp__srv__adminTool'" \
     "the relaunched Pi worker must keep the home's tool exclusions"
   rm "$dir/home/config/crew-exclude-tools"
   : > "$dir/fake/literal"
   printf pi > "$dir/fake/command"
   out=$(run_control "$dir" "$id" relaunch --note "exclusions removed"); rc=$?
   expect_code 0 "$rc" "a Pi relaunch after the file is removed should succeed"$'\n'"$out"
-  assert_not_contains "$(cat "$dir/fake/literal")" "--exclude-tools" \
+  assert_launch_not_contains "$(cat "$dir/fake/literal")" "--exclude-tools" \
     "a relaunch without the file must launch with no exclusions"
   pass "fm-control relaunch: a Pi replacement keeps the home's tool exclusions"
 }
@@ -2605,10 +2644,10 @@ test_herdr_relaunch_resumes_only_the_registered_pi_session() {
     expect_code 0 "$rc" "Herdr Pi relaunch should complete ($registered registration)"$'\n'"$out"
     command=$(cat "$dir/fake/launched-command")
     if [ "$registered" = pi ]; then
-      assert_contains "$command" "--session '/tmp/pi-bound-session.jsonl'" \
+      assert_launch_contains "$command" "--session '/tmp/pi-bound-session.jsonl'" \
         "the replacement Pi must resume the session that owns Herdr status authority"
     else
-      assert_not_contains "$command" "--session" \
+      assert_launch_not_contains "$command" "--session" \
         "a Pi replacement must not resume a foreign adapter's conversation"
     fi
     rc=0
@@ -3090,6 +3129,9 @@ test_saved_session_resume_preserves_conversation() {
     cp "$dir/home/data/saved/brief.md" "$dir/brief-before"
     printf zsh > "$dir/fake/command"
     printf '%s' "$harness" > "$dir/fake/becomes"
+    mkdir -p "$dir/home/state/procevent"
+    printf 'adapter=lavish\nowner_task=saved\nargv:\n%s\npoll\n%s\n' \
+      "$ROOT/bin/fm-procevent-lavish.sh" "$dir/board.html" > "$dir/home/state/procevent/lavish-test.source"
     out=$(run_control "$dir" saved resume); rc=$?
     expect_code 0 "$rc" "$harness resume should succeed: $out"
     assert_contains "$out" "resumed saved session=$uuid" 'resume must name its native identity'
@@ -3102,7 +3144,8 @@ test_saved_session_resume_preserves_conversation() {
     if [ "$harness" = codex ]; then
       assert_contains "$launch" 'check_for_update_on_startup=false' 'a native resume must not stop at the update picker'
     fi
-    pass "fm-control resume: $harness keeps the native identity and omits the brief"
+    [ -f "$dir/home/state/procevent/lavish-test.source" ] || fail 'resume retired the author board'
+    pass "fm-control resume: $harness keeps its board and native identity and omits the brief"
     if [ "$harness" = claude ]; then
       [ "$(fm_busy_record_read "$dir/home/state" saved)" = 'idle fm-spawn native-resume 1' ] \
         || fail 'a resumed composer with no submitted turn must start idle'
@@ -3124,6 +3167,7 @@ test_saved_session_resume_preserves_conversation() {
   done
 }
 
+test_launch_assertions_preserve_required_and_forbidden_values
 test_saved_session_resume_preserves_conversation
 test_relaunch_off_opencode_removes_tracked_wiring
 test_exit_and_relaunch_remove_the_dialog_file
