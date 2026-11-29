@@ -351,7 +351,8 @@ safe['title'] = 'a <b>bold</b> title'
 build(safe)
 parsed = inspect()
 assert safe['builder_detail'] in parsed.text
-assert len([tag for tag, attrs in parsed.tags if tag == 'script' and attrs.get('type') != 'application/json']) == 2
+# The template's two scripts and the stamped live block are the only scripts that run.
+assert [attrs.get('data-fm-board-live') is not None for tag, attrs in parsed.tags if tag == 'script' and attrs.get('type') != 'application/json'] == [False, False, True]
 assert 'TOOL-1: a <b>bold</b> title' in ''.join(parsed.text) and 'bold' not in parsed.text
 print('ok - payload text stays escaped and builder detail stays outside the lint')
 

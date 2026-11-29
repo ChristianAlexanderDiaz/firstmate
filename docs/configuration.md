@@ -2479,6 +2479,12 @@ Scaffold tasks needing a new board with `fm-brief.sh --needs-board` to declare t
 [`fm-board.py`](../bin/fm-board.py) owns cross-home board inventory and author protection.
 The fleet snapshot's `boards` array and fleet view show session status and recovery-grade author liveness; an unreadable or unsupported backend is reported as unknown.
 
+**Keep the open page current**
+
+[`bin/fm-board-live.sh`](../bin/fm-board-live.sh) owns the line at the top of a board that says "Working on your changes" or "Ready for you, updated HH:MM", and how an open page catches up with a republished board that Lavish's own live reload did not deliver.
+Arming a board makes it ready, and feedback that leaves the session open makes it working, so a worker republishes by changing the same board file and re-arming when the round is finished.
+Lavish serves one page per session: when the session address is opened a second time, the earlier page stops receiving new versions until it is reloaded, so nobody but the captain opens it.
+
 **Arm and confirm a listener**
 
 A live task that hosts a Lavish board owns its listener, so firstmate must never arm that board.
