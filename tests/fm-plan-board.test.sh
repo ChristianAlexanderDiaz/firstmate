@@ -103,7 +103,7 @@ assert sample['tldr'] in parsed.text and plan['seen'] in ' '.join(parsed.text)
 assert len(parsed.having('input', type='radio')) == 4
 assert not any('checked' in attrs for tag, attrs in parsed.tags if tag == 'input')
 assert len([1 for attrs in parsed.having('input', type='radio') if 'data-rec' in attrs]) == 2
-assert len(parsed.having('span', **{'class': 'bd-rec'})) == 2
+assert len(parsed.having('p', **{'class': 'bd-mine'})) == 2 and parsed.text.count('My pick:') == 2
 assert [attrs['data-lavish-question'] for attrs in parsed.having('fieldset')] == ['review-length', 'rollout']
 assert len(parsed.having('div', data_lavish_question='defaults')) == 1
 boxes = parsed.having('textarea', **{'class': 'bd-write-box'})
@@ -112,18 +112,33 @@ assert [1 for attrs in parsed.having('details') if 'open' not in attrs and attrs
 print('ok - valid payload renders the ticket, questions, recommendations, free text and collapsed detail')
 
 words = ' '.join(parsed.text)
-assert all(lead in words for lead in ('First,', 'Then,', 'Last,', 'When it is done,'))
-details = parsed.having('p', **{'class': 'bd-step-detail'})
-assert len(details) == 3 and all('hidden' in attrs for attrs in details)
-assert plan['steps'][1]['does'] in parsed.unshown and plan['steps'][1]['say'] not in parsed.unshown
-recommended = plan['questions'][0]['options'][0]
-assert recommended['say'] in parsed.text and recommended['does'] in parsed.unshown
-assert plan['questions'][0]['options'][1]['say'] not in parsed.text
-print('ok - the story reads in order with plain sentences shown and technical wording behind closed details')
+assert 'When it is done,' in words
+assert not any(lead in words for lead in ('First,', 'Then,', 'Next,', 'After that,', 'Last,'))
+assert len(parsed.having('ul', **{'class': 'bd-steps'})) == 1 and not parsed.having('ol')
+recommended, other = plan['questions'][0]['options']
+# A question's line in the list says what its recommended answer says, so those words show twice and the other answer's once.
+assert parsed.text.count(recommended['detail']) == 2 and parsed.text.count(other['detail']) == 1
+assert plan['changes'][1]['say'] in parsed.text and plan['changes'][1]['say'] not in parsed.unshown
+print('ok - if you say go is a plain list of what changes, in no order and with no order words')
+
+assert parsed.text.count('Yes:') == 2 and parsed.text.count('No:') == 2
+assert ' Yes. ' + plan['questions'][0]['why'] in parsed.text
+notes = parsed.having('p', **{'class': 'bd-foot'})
+assert len(notes) == 2 and all(attrs.get('role') == 'note' for attrs in notes)
+for note in (plan['changes'][1]['note'], plan['questions'][0]['note']):
+    assert note in parsed.text and note not in parsed.unshown
+for key in ('why', 'note'):
+    build(changed(lambda d: d['plans'][0]['questions'][1].update({key: plan['questions'][0][key]})))
+build(changed(lambda d: d['plans'][0]['questions'][0].pop('note')))
+build(changed(lambda d: d['plans'][0]['changes'][1].pop('note')))
+assert not inspect().having('p', **{'class': 'bd-foot'})[1:]
+build(sample)
+original = board.read_text()  # each build stamps a new live revision
+print('ok - each question reads Yes, No and My pick, with its names and numbers in a footnote under it')
 
 assert parsed.having('html')[0].get('data-lavish-annotate') == 'on'
 for option in plan['questions'][0]['options']:
-    assert option['label'] in parsed.text and option['label'] not in parsed.labelled
+    assert option['label'] + ':' in parsed.text and option['label'] + ':' not in parsed.labelled
     assert option['detail'] not in parsed.labelled
 print('ok - option words sit outside the pick control so a note can land on them')
 
@@ -131,12 +146,13 @@ for key in ('schema', 'ticket', 'title', 'tldr', 'plans', 'builder_detail'):
     build(changed(lambda d: d.pop(key)), 'missing or unexpected fields')
 for key in plan:
     build(changed(lambda d: d['plans'][0].pop(key)), 'missing or unexpected fields')
-for key in plan['questions'][0]:
+for key in ('key', 'question', 'options', 'recommended', 'why'):
     build(changed(lambda d: d['plans'][0]['questions'][0].pop(key)), 'missing or unexpected fields')
 for key in plan['questions'][0]['options'][0]:
     build(changed(lambda d: d['plans'][0]['questions'][0]['options'][0].pop(key)), 'missing or unexpected fields')
-for key in plan['steps'][1]:
-    build(changed(lambda d: d['plans'][0]['steps'][1].pop(key)), 'missing or unexpected fields')
+build(changed(lambda d: d['plans'][0]['changes'][1].pop('say')), 'missing or unexpected fields')
+build(changed(lambda d: d['plans'][0]['changes'][1].update(does='Render it')), 'missing or unexpected fields')
+build(changed(lambda d: d['plans'][0]['questions'][0]['options'][0].update(say='It opens short.')), 'missing or unexpected fields')
 build(changed(lambda d: d.update(extra='x')), 'missing or unexpected fields')
 build(changed(lambda d: d['plans'][0].update(name='A direction')), 'missing or unexpected fields')
 assert board.read_text() == original
@@ -206,6 +222,7 @@ print('ok - a hand-drawn picture is held to the frame, the page colours, short l
 
 for field, value, expected in [
     ('schema', 'fm-plan-board.v1', 'unsupported schema'),
+    ('schema', 'fm-plan-board.v2', 'fm-plan-board.v2 is retired'),
     ('ticket', 'tool-1', 'an id such as TOOL-112'),
     ('title', '  ', 'nonblank text'),
     ('plans', [], 'plans: 1 to 3'),
@@ -223,36 +240,103 @@ for mutate, expected in [
 ]:
     build(changed(lambda d: mutate(d['plans'][0]['questions'][0])), expected)
 build(changed(lambda d: d['plans'][0]['questions'].append(d['plans'][0]['questions'][0])), 'duplicate question')
-build(changed(lambda d: d['plans'][0]['steps'][0].update(question='absent')), 'unknown question')
-build(changed(lambda d: d['plans'][0]['steps'].pop(0)), 'exactly one step')
-build(changed(lambda d: d['plans'][0]['steps'].append({'question': 'rollout'})), 'exactly one step')
-build(changed(lambda d: d['plans'][0].update(steps=d['plans'][0]['steps'] + [d['plans'][0]['steps'][1]] * 10)), 'steps: 1 to 12')
+build(changed(lambda d: d['plans'][0]['changes'][0].update(question='absent')), 'unknown question')
+build(changed(lambda d: d['plans'][0]['changes'].pop(0)), 'exactly one change')
+build(changed(lambda d: d['plans'][0]['changes'].append({'question': 'rollout'})), 'exactly one change')
+build(changed(lambda d: d['plans'][0].update(changes=d['plans'][0]['changes'] + [d['plans'][0]['changes'][1]] * 10)), 'changes: 1 to 12')
 build(changed(lambda d: d['plans'][0].update(risk=[])), 'risk: 1 to 3')
 payload.write_text('{')
 run(['build', payload, board], 'fm-plan-board:')
 print('ok - malformed and inconsistent payloads refuse')
 
 
-def step(text):
-    return changed(lambda d: d['plans'][0]['steps'][1].update(say=text))
+def change(text):
+    return changed(lambda d: d['plans'][0]['changes'][1].update(say=text))
+
+
+def asked(**more):
+    return changed(lambda d: d['plans'][0]['questions'][0].update(more))
+
+
+def answer(**more):
+    return changed(lambda d: d['plans'][0]['questions'][0]['options'][0].update(more))
+
+
+def part(key, text):
+    return changed(lambda d: d['plans'][0][key].__setitem__(-1, text))
 
 
 for data, expected in [
     (changed(lambda d: d.update(tldr='Reviews are slow. Say go and they get shorter.')), 'the ticket at a glance'),
     (changed(lambda d: d.update(tldr='word ' * 61 + '.')), 'plain words: tldr'),
-    (step('it opens a PR for the page.'), 'plain words: step say uses PR'),
-    (step('it changes the page. It then checks it.'), 'must be one sentence'),
-    (step('it ' + 'really ' * 24 + 'changes the page.'), 'over 24 words'),
-    (step('then it changes the page.'), 'starts with an order word'),
-    (step('it changes the notes/page file.'), 'names a file'),
+    (change('It opens a PR for the page.'), 'plain words: change say uses PR'),
+    (change('It changes the page. It also checks it.'), 'must be one sentence'),
+    (change('It ' + 'really ' * 24 + 'changes the page.'), 'over 24 words'),
+    (change('It changes the notes/page file.'), 'names a file'),
     (changed(lambda d: d['plans'][0].update(seen='you will see the JSON.')), 'plain words: seen uses JSON'),
-    (changed(lambda d: d['plans'][0]['risk'].__setitem__(0, 'The merge can fail.')), 'plain words: first risk uses merge'),
-    (changed(lambda d: d['plans'][0]['questions'][0]['options'][0].update(say='the worker edits the schema.')), 'plain words: option say'),
+    (part('risk', 'The merge can fail.'), 'plain words: risk uses merge'),
+    (answer(detail='The schema changes.'), 'plain words: option detail uses schema'),
 ]:
     build(data, expected)
-build(changed(lambda d: d['plans'][0]['steps'][1].update(does='Run bin/worker.sh --verbose with task_id via queuePrompt')))
-build(changed(lambda d: d['plans'][0]['risk'].__setitem__(1, 'One PR per review, checked in CI.')))
-print('ok - the story, the glance and the first risk are held to plain words; details may be technical')
+print('ok - every part of a decision board is held to plain words and short sentences')
+
+for data, expected in [
+    (asked(question='Should Codex helpers stop polling GitHub?'), 'plain words: question uses Codex, GitHub, polling'),
+    (asked(why='It saves tokens on Opus.'), 'plain words: question why uses Opus, tokens'),
+    (asked(waiting='The pipeline fix waits on a check.'), 'plain words: question waiting uses pipeline'),
+    (answer(detail='The worker stops at the rate limit.'), 'plain words: option detail uses rate limit, worker'),
+    (answer(label='Use Sonnet'), 'plain words: option label uses Sonnet'),
+    (change('The no-mistakes run gets shorter.'), 'plain words: change say uses no-mistakes'),
+    (changed(lambda d: d.update(title='where the tokens went')), 'plain words: title uses tokens'),
+    (changed(lambda d: d.update(tldr='Reviews fill the context. Compaction is slow.')), 'plain words: tldr uses Compaction, context'),
+    (changed(lambda d: d['plans'][0].update(seen='you will see fewer ETag misses.')), 'plain words: seen uses ETag'),
+    (changed(lambda d: d['plans'][0].update(proof='The run on Fable.')), 'plain words: proof uses Fable'),
+    (part('risk', 'One change per review, checked on Claude.'), 'plain words: risk uses Claude'),
+    (part('undo', 'The pipeline can be turned off.'), 'plain words: undo uses pipeline'),
+    (part('done', 'Polling stops'), 'plain words: done uses Polling'),
+    (part('touches', 'The worker page'), 'plain words: touches uses worker'),
+    (part('wont', 'Change a token'), 'plain words: wont uses token'),
+    (changed(lambda d: d['defaults'][0].update(value='The same on GitHub')), 'plain words: default value uses GitHub'),
+    (changed(lambda d: d['picture'].update(caption='Words on Haiku')), 'plain words: picture caption and facts uses Haiku'),
+    (changed(lambda d: d['picture'].update(alt='It shows the cost of GPT.')), 'plain words: picture alt uses GPT'),
+]:
+    build(data, expected)
+print('ok - a tool or model name in a question, an answer, the list or any other shown part refuses the payload')
+
+for opener in ('Then the page changes.', 'First, the page changes.', 'Next the page changes.', 'After that the page changes.',
+               'Finally the page changes.', 'Last, the page changes.'):
+    build(change(opener), 'opens a sentence with an order word')
+build(changed(lambda d: d.update(tldr='Reviews are slow. Then they get slower.')), 'opens a sentence with an order word')
+build(asked(why='First it gets short, and that helps.'), 'opens a sentence with an order word')
+build(change('Next week the first review opens short.'))
+build(change('If a review is long, then it opens short.'))
+print('ok - no sentence opens with an order word, and a plain use of the same word is fine')
+
+for data, expected in [
+    (asked(question='Should a review open short? It is faster.'), 'must be one sentence'),
+    (answer(detail='Each review opens short. The rest waits.'), 'must be one sentence'),
+    (answer(label='Yes.'), 'no closing mark'),
+    (answer(label='Open it on the very short overview'), 'plain words: option label is over 6 words'),
+    (asked(note='word ' * 61), 'at most 60 words'),
+    (asked(waiting='The short form waits on a check.', picked='short'), 'has no picked answer'),
+]:
+    build(data, expected)
+build(asked(note='Polls GitHub from the CI worker: 2 PRs, 640 tokens on Opus, behind a rate limit.'))
+build(changed(lambda d: d['words'].update(quote='audit my tokens on Codex, then tell me')))
+run(['lint', board])
+print('ok - a question is one sentence with short answers, and names and numbers pass in a footnote and in his own words')
+
+waiting = 'The tryout waits until the first fix is in.'
+build(changed(lambda d: d['plans'][0]['questions'][1].update(waiting=waiting)))
+run(['lint', board])
+parsed = inspect()
+assert ['data-wait' in attrs for attrs in parsed.having('fieldset')] == [False, True]
+assert [(attrs['name'], 'disabled' in attrs) for attrs in parsed.having('input', type='radio')] == [
+    ('review-length', False), ('review-length', False), ('rollout', True), ('rollout', True)]
+assert 'On hold:' in parsed.text and parsed.text.count(' ' + waiting) + parsed.text.count(waiting) == 2
+assert plan['questions'][1]['options'][0]['detail'] in parsed.text and parsed.text.count(plan['questions'][1]['options'][0]['detail']) == 1
+build(sample)
+print('ok - a question that waits on something else says so, cannot be picked, and its line says what waits')
 
 
 def directions(data):
@@ -263,7 +347,7 @@ def directions(data):
                  why='The last five reviews ran to 640 words before the first choice.')
     second.update(key='rewrite', name='Rewrite every review', story='Every open review is written again in the new form.',
                   cost='The most work before you see anything.')
-    second['steps'] = [{'say': 'the worker writes every open review again.', 'does': 'Regenerate each open review'}]
+    second['changes'] = [{'say': 'Every open review is written again.'}]
     second['questions'] = []
     second['risk'] = ['A review you already read can change under you.']
     data['plans'].append(second)
@@ -283,9 +367,9 @@ assert [attrs['value'] for attrs in ways] == ['overview', 'rewrite'] and ['data-
 assert [attrs['data-lavish-question'] for attrs in parsed.having('fieldset')] == ['direction', 'review-length', 'rollout']
 plans = parsed.having('section', **{'class': 'bd-part bd-plan'})
 assert [(attrs['data-way'], 'hidden' in attrs) for attrs in plans] == [('overview', False), ('rewrite', True)]
-assert 'the worker writes every open review again.' in parsed.unshown
+assert 'Every open review is written again.' in parsed.unshown
 assert 'Which direction?' in parsed.text and 'Why Overview first' in parsed.text
-assert len(parsed.having('span', **{'class': 'bd-rec'})) == 3
+assert len(parsed.having('span', **{'class': 'bd-rec'})) == 1 and 'My pick' in parsed.text
 run(['lint', board])
 for mutate, expected in [
     (lambda d: d['plans'][1].update(recommended=True, why='It is also good.'), 'at most one direction is recommended'),
@@ -302,7 +386,7 @@ for mutate, expected in [
     build(data, expected)
 print('ok - two or three directions render side by side, swap whole plans, and refuse look-alikes and equal recommendations')
 
-empty = changed(lambda d: d['plans'][0].update(questions=[], steps=[d['plans'][0]['steps'][1]]))
+empty = changed(lambda d: d['plans'][0].update(questions=[], changes=[d['plans'][0]['changes'][1]]))
 build(empty)
 parsed = inspect()
 assert 'Nothing to decide, say go.' in parsed.text and not parsed.having('fieldset')
@@ -313,10 +397,10 @@ build(changed(lambda d: d['plans'][0]['questions'][0].update(picked='full')))
 parsed = inspect()
 checked = [attrs for attrs in parsed.having('input', type='radio') if 'checked' in attrs]
 assert [(attrs['name'], attrs['value']) for attrs in checked] == [('review-length', 'full')]
-assert plan['questions'][0]['options'][1]['say'] in parsed.text
-assert plan['questions'][0]['options'][0]['say'] not in parsed.text
+assert parsed.text.count(plan['questions'][0]['options'][1]['detail']) == 2
+assert parsed.text.count(plan['questions'][0]['options'][0]['detail']) == 1
 build(changed(lambda d: d['plans'][0]['questions'][0].update(picked='absent')), 'picked answer must match an option')
-print('ok - a pick he already made opens picked and tells its step that way')
+print('ok - a pick he already made opens picked and tells its line that way')
 
 build(sample)
 for content, expected in [
@@ -336,24 +420,31 @@ for content, expected in [
     (original.replace('class="bd-frame"', 'class="bd-frame" style="height: 400px"'), 'no inline style'),
     (original.replace('.bd-frame { height: 216px;', '.bd-frame { height: 400px;'), 'keep its fixed size'),
     (original.replace('<figure class="bd-pic">', '<figure class="bd-pic"></figure><figure class="bd-pic">'), 'one picture at most'),
+    (original.replace(plan['questions'][0]['question'], 'Should Codex open on a short overview?'),
+     'tool or model names outside a footnote: Codex'),
+    (original.replace(sample['tldr'], 'Reviews use too many tokens.'), 'tool or model names outside a footnote: tokens'),
+    (original.replace('<p class="bd-foot" role="note">', '<p role="note">'), 'tool or model names outside a footnote: Opus, token'),
+    (original.replace(plan['changes'][1]['say'], 'Then the long explanation moves.'), 'an order word opens a line: Then the long'),
+    (original.replace(plan['questions'][1]['why'], 'First, one review is enough.'), 'an order word opens a line'),
 ]:
     assert content != original, expected
     board.write_text(content)
     run(['lint', board], expected)
-build(changed(lambda d: d['plans'][0]['questions'][0]['options'][0].update(detail='Sold on eBay, read on an iPhone.')))
-for phrase in ('Use --verbose.', 'Read bin/worker.sh.', 'Change the task_id.', 'Use queuePrompt.', 'Set `value`.', 'Use the backend.'):
-    build(changed(lambda d: d['plans'][0]['questions'][0]['options'][0].update(detail=phrase)), 'code words above the fold')
-print('ok - every pre-show lint rule refuses its bad case')
+build(answer(detail='Sold on eBay, read on an iPhone.'))
+for phrase in ('Use --verbose.', 'Read bin/worker.sh.', 'Change the task_id.', 'Use queuePrompt.', 'Set `value`.'):
+    build(asked(note=phrase), 'code words above the fold')
+build(asked(note='It calls the API on the backend and reads JSON.'))
+print('ok - every pre-show lint rule refuses its bad case; a footnote may name a technical thing but never holds code')
 
 safe = copy.deepcopy(sample)
 safe['builder_detail'] = '</div><script>alert("unsafe")</script>\n' + 'JSON schema task_id ' * 500
-safe['title'] = 'a <b>bold</b> title'
+safe['title'] = 'a <b>bold<b> title'
 build(safe)
 parsed = inspect()
 assert safe['builder_detail'] in parsed.text
 # The template's two scripts and the stamped live block are the only scripts that run.
 assert [attrs.get('data-fm-board-live') is not None for tag, attrs in parsed.tags if tag == 'script' and attrs.get('type') != 'application/json'] == [False, False, True]
-assert 'TOOL-1: a <b>bold</b> title' in ''.join(parsed.text) and 'bold' not in parsed.text
+assert 'TOOL-1: a <b>bold<b> title' in ''.join(parsed.text) and 'bold' not in parsed.text
 print('ok - payload text stays escaped and builder detail stays outside the lint')
 
 
@@ -429,8 +520,16 @@ assert [attrs['data-lavish-question'] for attrs in parsed.having('fieldset')] ==
 radios = parsed.having('input', type='radio')
 assert [(attrs['name'], attrs['value'], 'data-rec' in attrs, 'checked' in attrs) for attrs in radios] == [
     ('keep-form', 'keep', True, False), ('keep-form', 'back', False, False)]
-assert not parsed.having('button', **{'class': 'bd-q-step'}) and len(parsed.having('button', **{'class': 'bd-send-btn'})) == 1
+assert len(parsed.having('button', **{'class': 'bd-send-btn'})) == 1
 assert 'Your call' in parsed.text and '0 of 1 picked' in parsed.text
+assert 'Keep it:' in parsed.text and 'Go back:' in parsed.text and ' Keep it.' in parsed.text
+asking = board.read_text()
+board.write_text(asking.replace('Use it on every review.', 'Use it on every Codex review.'))
+run(['lint', board], 'tool or model names outside a footnote: Codex')
+build(studied(lambda d: d.update(questions=[dict(ask, question='Keep the form Codex wrote?')])), 'plain words: question uses Codex')
+build(studied(lambda d: d.update(questions=[dict(ask, why='It reads faster.', note='Opus wrote 4 of the 5 reviews.')])))
+build(studied(lambda d: (d['found'][0].update(claim='Claude wrote four of the five reviews.'), d.update(questions=[ask]))))
+run(['lint', board])
 build(studied(lambda d: d.update(questions=[dict(ask, picked='back')])))
 assert [attrs['value'] for attrs in inspect().having('input', type='radio') if 'checked' in attrs] == ['back']
 build(studied(lambda d: d.update(questions=[ask, ask])), 'duplicate question key')
@@ -495,7 +594,7 @@ extra = copy.deepcopy(sample)
 question = copy.deepcopy(extra['plans'][0]['questions'][1])
 question['key'] = 'another-pick'
 extra['plans'][0]['questions'].append(question)
-extra['plans'][0]['steps'].append({'question': 'another-pick'})
+extra['plans'][0]['changes'].append({'question': 'another-pick'})
 build(extra)
 refresh('ordinary')
 assert len(record('ordinary')['rounds']) == 2
@@ -506,6 +605,12 @@ refresh('ordinary')
 assert not record('ordinary')['finished'] and 'rollout' not in record('ordinary')['answers']
 assert len(record('ordinary')['rounds']) == 2
 print('ok - rebuilds settle new ordinary picks without a third round and never retain automatic approval for a newly protected pick')
+build(changed(lambda d: d['plans'][0]['questions'][1].update(waiting='The tryout waits until the first fix is in.')))
+apply('on-hold', feedback('hold', [('review-length', 'short', ''), ('rollout', 'all', '')]), 'finished')
+assert list(record('on-hold')['answers']) == ['review-length']
+apply('on-hold', feedback('hold-again', message=True), 'finished')
+assert list(record('on-hold')['answers']) == ['review-length']
+print('ok - a question that waits on something else is never settled by a round and never holds the board open')
 build(sample)
 
 bad_capture = scratch / 'malformed.result'

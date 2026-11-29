@@ -1,5 +1,5 @@
 {
-  "schema": "fm-plan-board.v2",
+  "schema": "fm-plan-board.v3",
   "ticket": "TOOL-1",
   "title": "make the next choice easier",
   "tldr": "Reviews take too long to answer. This ticket makes each one open on a short overview and a clear recommendation.",
@@ -12,9 +12,9 @@
   },
   "plans": [
     {
-      "steps": [
+      "changes": [
         {"question": "review-length"},
-        {"say": "it moves the long explanation behind one closed section.", "does": "Render supporting detail inside the collapsed builder section"},
+        {"say": "The long explanation moves behind one closed section.", "note": "Renders supporting detail inside the collapsed builder section; no token cost."},
         {"question": "rollout"}
       ],
       "seen": "you will see a review you can answer in under a minute.",
@@ -27,29 +27,28 @@
       "questions": [
         {
           "key": "review-length",
-          "question": "How much should we show first?",
+          "question": "Should a review open on a short overview?",
           "options": [
-            {"value": "short", "label": "A short overview", "detail": "Show the outcome, the choices, and why we recommend one.",
-             "say": "the worker makes each review open on a short overview.", "does": "Open with the outcome, the choices and the recommendation"},
-            {"value": "full", "label": "The full explanation", "detail": "Put the supporting detail beside every choice.",
-             "say": "the worker makes each review open on the full explanation.", "does": "Open with the supporting detail beside every choice"}
+            {"value": "short", "label": "Yes", "detail": "Each review opens on a short overview."},
+            {"value": "full", "label": "No", "detail": "Each review opens on the full explanation."}
           ],
-          "recommended": "short"
+          "recommended": "short",
+          "why": "The last five reviews made you read a lot before the first choice.",
+          "note": "The last 5 reviews ran 640 words before the first choice; Opus wrote 4 of them."
         },
         {
           "key": "rollout",
-          "question": "Where should we try this?",
+          "question": "Should we try this on one review before all of them?",
           "options": [
-            {"value": "next", "label": "The next review", "detail": "Try one example and adjust after your feedback.",
-             "say": "it tries the new form on the next review only.", "does": "Apply the format to the next review and collect feedback"},
-            {"value": "all", "label": "Every review", "detail": "Use the new form everywhere at once.",
-             "say": "it switches every review to the new form at once.", "does": "Apply the format to every open review"}
+            {"value": "next", "label": "Yes", "detail": "Only the next review uses the new form."},
+            {"value": "all", "label": "No", "detail": "Every review switches to the new form at once."}
           ],
-          "recommended": "next"
+          "recommended": "next",
+          "why": "One review is enough to see if it reads well."
         }
       ]
     }
   ],
   "defaults": [{"label": "Look", "value": "The same on every review"}],
-  "builder_detail": "Implementation notes\nThe JSON payload uses schema fm-plan-board.v2. The filler escapes text before rendering HTML.\n\nVerification\nThe pre-show lint checks the first content block, the page title, and technical vocabulary. The builder writes only after all checks pass."
+  "builder_detail": "Implementation notes\nThe JSON payload uses schema fm-plan-board.v3. The filler escapes text before rendering HTML.\n\nVerification\nThe pre-show lint checks the first content block, the page title, and technical vocabulary. The builder writes only after all checks pass."
 }

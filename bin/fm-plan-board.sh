@@ -14,50 +14,64 @@
 # The layout, the look and the script come from the template, and the payload
 # supplies words, so boards cannot drift. The one thing drawn by hand is the
 # picture. "schema" picks the format:
-#   fm-plan-board.v2      a decision board: a plan and the picks it waits on.
+#   fm-plan-board.v3      a decision board: a plan and the picks it waits on.
 #   fm-research-brief.v1  a research brief: what a research run found.
 #
-# THE DECISION BOARD, top to bottom on the left: "TICKET: title", the TL;DR, one
-# line of what could go wrong, his words, one picture, "If you say go" as a
-# story, what it touches and will not do, risk, undo, done-when and proof, what
-# is already decided, and a closed builder detail. The questions and one send
-# sit on the right and follow the reading; under 980 px the page is one column,
-# questions last.
+# THE DECISION BOARD reads at a fifth-grade level from start to finish. Top to
+# bottom on the left: "TICKET: title", the TL;DR, one line of what could go
+# wrong, his words, one picture, "If you say go" as a plain list of what
+# changes for him, what it touches and will not do, risk, undo, done-when and
+# proof, what is already decided, and a closed builder detail. The questions
+# and one send sit on the right and follow the reading; under 980 px the page
+# is one column, questions last.
 #
 # Payload (text is plain, never HTML; fields marked optional may be left out):
-#   {"schema":"fm-plan-board.v2", "ticket":"TOOL-112", "title":"cost per task",
+#   {"schema":"fm-plan-board.v3", "ticket":"TOOL-112", "title":"what one task costs",
 #    "tldr":"The ticket at a glance: what it is and where it stands.",
 #    "words":{"quote":"his own words", "from":"You, when you sent it"},   optional
-#    "picture":{"caption":"Cost per task", "file":"picture.svg",          optional
+#    "picture":{"caption":"What one task costs", "file":"picture.svg",    optional
 #      "alt":"One sentence that says what the picture shows.",
 #      "facts":[{"big":"$3 to $9", "label":"one week apart"}]},
-#    "plans":[{"steps":[{"question":"unit"},
-#                       {"say":"it draws a chart every week.", "does":"Chart the median weekly"}],
-#      "seen":"you will see a chart each week.",
+#    "plans":[{"changes":[{"question":"unit"},
+#                         {"say":"A chart of the cost shows up every week.",
+#                          "note":"Charts the median cost per merged PR."}],
+#      "seen":"you will see a new chart each week.",
 #      "touches":["The cost record"], "wont":["Change what you are billed"],
 #      "risk":["The numbers are a best guess."], "undo":["Each change can be taken back."],
 #      "done":["A weekly chart exists"], "proof":"The chart, linked on the ticket.",
-#      "questions":[{"key":"unit", "question":"What counts as one task?",
-#        "options":[{"value":"change", "label":"One finished change", "detail":"Why and what it costs.",
-#                    "say":"the worker counts one finished change as one task.",
-#                    "does":"Count one merged change as one task"},
-#                   {"value":"ticket", "label":"One closed ticket", "detail":"...", "say":"...", "does":"..."}],
-#        "recommended":"change"}]}],
+#      "questions":[{"key":"unit", "question":"Should one finished change count as one task?",
+#        "options":[{"value":"yes", "label":"Yes", "detail":"One finished change counts as one task."},
+#                   {"value":"no", "label":"No", "detail":"One closed ticket counts as one task."}],
+#        "recommended":"yes", "why":"It matches how you already talk about the work.",
+#        "note":"Counts one merged PR as one task; about 40 PRs a week."}]}],
 #    "defaults":[{"label":"Dollars", "value":"List price"}],                optional
 #    "builder_detail":"Implementation notes and evidence belong here."}
 #
-# The story. A step is either {"say","does"} or {"question": key}; a question step
-# takes its words from the picked option. "say" is one plain sentence written to
-# follow a lead word the board adds by position (First, Then, Next, After that,
-# Last), so it starts lower-case and carries no order word. "does" is the
-# technical wording, shown only behind that step's Details. "seen" follows "When
-# it is done,". Every question belongs to exactly one step, and questions may be
-# an empty list: the board then says there is nothing to decide and sends "go".
-# Ask a question only for a fork that is a matter of taste or carries risk;
-# obvious or reversible calls belong in defaults.
+# The list. "changes" is what changes for him if he says go: one plain sentence
+# to a line, in no order. The board adds no First, Then or Next, and no sentence
+# may open with one. A change is either {"say"} with an optional "note", or
+# {"question": key}; a question's line says what the picked answer's "detail"
+# says and changes when the pick does. "seen" follows "When it is done,". Every
+# question belongs to exactly one change, and questions may be an empty list:
+# the board then says there is nothing to decide and sends "go". Ask a question
+# only for a fork that is a matter of taste or carries risk; obvious or
+# reversible calls belong in defaults.
+#
+# The questions. Each is one idea in one plain sentence, asked so that Yes and
+# No answer it. An option is the answer ("label", a few words, usually Yes or
+# No) and what happens if he picks it ("detail", one plain sentence); the board
+# reads "Yes: ...", "No: ...". "recommended" and "why" become "My pick: Yes."
+# and one plain sentence of reason. "waiting", optional, marks a question that
+# waits on something else: one plain sentence that says what waits; the board
+# shows it on hold, its options cannot be picked yet, and it has no "picked".
+#
+# Footnotes. A "note", optional on a question or a change, is the one place on
+# the open board for numbers with units, tool and model names and technical
+# detail: small type under a short rule, at most 60 words. What a footnote
+# cannot hold belongs in builder_detail.
 #
 # Directions. One plan is the default. Give 2 or 3 plans only when they differ
-# in shape (different steps, risks or done-when); each then also needs "key",
+# in shape (different changes, risks or done-when); each then also needs "key",
 # "name", "story" (a short plain story), "cost" (one plain sentence), and
 # optionally "recommended":true with a "why" that names the evidence. Question 1
 # becomes "Which direction?", the cards sit side by side, a pick swaps the whole
@@ -93,9 +107,9 @@
 # "found" holds only what was seen, each with its source; anything reasoned goes
 # in "expect", which the board labels a guess. "when" is a date or a trigger.
 # "questions" is for a real decision the research leaves open, and most briefs
-# have none. Each is {"key","question","options":[{"value","label","detail"}],
-# "recommended"} with an optional "picked"; when there is one, the picks and the
-# send take the right side exactly as on a decision board.
+# have none. Each is written and shown exactly as on a decision board, except
+# that "why" is optional; when there is one, the picks and the send take the
+# right side.
 #
 # THE PICTURE. One per board, optional, on either format. The worker draws it by
 # hand for that ticket as its own svg file, named by "file" beside the payload:
@@ -124,38 +138,48 @@
 # it. When nothing honest can be drawn, leave the picture out. In a frame under
 # 520 px wide the picture keeps its size and slides sideways.
 #
-# Limits: 1-12 steps, 1-3 risks, 1-3 undo, 1-5 done, 1-5 touches, 1-4 wont, up to
-# 8 defaults, up to 2 facts, at least two uniquely valued options; 1-14 found,
-# up to 6 expect, 1-8 unverified, up to 8 watch. Keys and values are 1-128 ASCII
-# letters, digits, dots, underscores or dashes; question keys direction, go and
-# defaults and option value reconcile are reserved. ticket is an id such as
-# TOOL-112. Every text field is nonblank.
+# Limits: 1-12 changes, 1-3 risks, 1-3 undo, 1-5 done, 1-5 touches, 1-4 wont, up
+# to 8 defaults, up to 2 facts, at least two uniquely valued options; 1-14
+# found, up to 6 expect, 1-8 unverified, up to 8 watch. Keys and values are
+# 1-128 ASCII letters, digits, dots, underscores or dashes; question keys
+# direction, go and defaults and option value reconcile are reserved. ticket is
+# an id such as TOOL-112. Every text field is nonblank.
 #
-# Plain words. On a decision board tldr, every "say", "seen", the first risk,
-# and a direction's story, cost and why; on a research brief answer, every
-# claim, detail, because, gap, what and means, and sure; and the picture's alt
-# on both, are held to plain words: none of PR, PRs, CI, API, JSON, CLI, SDK,
-# schema, payload, sudo, repo, repos, rebase, merge, merged, merges, telemetry,
-# keepalive, dotfiles, kernel, median, drift, backend, frontend, worktree,
-# metadata, lint, regex, refactor, endpoint, stdout, stderr; no file names or
-# slashes; at most 24 words a sentence. "say", "seen", the first risk, cost,
-# why, answer, claim, gap, what, means and alt are one sentence each; tldr and
-# detail are at most 60 words, because 60 and sure 40; tldr never says "say
-# go", because what happens on go is the story. A "say" may not start with an
-# order word.
+# Plain words. A decision board holds every word it shows, outside a footnote,
+# his quoted words and builder_detail, to three rules. None of PR, PRs, CI, API,
+# JSON, CLI, SDK, schema, payload, sudo, repo, repos, rebase, merge, merged,
+# merges, telemetry, keepalive, dotfiles, kernel, median, drift, backend,
+# frontend, worktree, metadata, lint, regex, refactor, endpoint, stdout, stderr;
+# no file names or slashes; at most 24 words a sentence. None of the tool and
+# model words Codex, Claude, Opus, Fable, Sonnet, Haiku, GPT, GitHub, CI, PR,
+# token, rate limit, ETag, poll, polling, worker, pipeline, no-mistakes,
+# compaction, context: say the thing plainly and keep the name in a footnote.
+# No sentence opens with an order word: First, Then, Next, After that, Last,
+# Finally. question, detail, why, waiting, "say", "seen", the first risk, cost
+# and alt are one sentence each; a label and a direction's name are at most 6
+# words; tldr is at most 60 words and a story 30; tldr never says "say go",
+# because what happens on go is the list. A research brief reports what was
+# found, so its answer, claim, detail, because, gap, what, means, sure and alt
+# are held to the first rule only (claim, answer, gap, what, means and alt one
+# sentence each; detail and because at most 60 words, sure 40); its questions
+# are held to all three.
 #
 # Picks already made. A question may carry "picked": an option value he already
-# chose. The board then opens with that option picked and its step told that way,
-# so a rebuilt board never loses an answer.
+# chose. The board then opens with that option picked and its line told that
+# way, so a rebuilt board never loses an answer; "Use my picks" fills only the
+# questions he has not answered.
 # New boards allow two answer submissions, then open ordinary picks take their
 # recommendation. FM_BOARD_ANSWER_ROUNDS sets a positive build-time limit.
 # Mark each protected question with "requires_explicit":["destructive", ...]
 # using destructive, irreversible, security-sensitive or merge as applicable.
-# Such picks always wait for an explicit option; recommendations remain required
-# for question story previews. For several plans, direction_requires_explicit
-# applies the same flags to the direction pick; otherwise exactly one plan must
-# be recommended. The adapter records rounds and settles picks automatically.
-# Rebuilding a marked board preserves its answer display and frozen round limit.
+# Such picks always wait for an explicit option; a recommendation remains
+# required, because "My pick:" and the question's line in the list use it. For
+# several plans, direction_requires_explicit applies the same flags to the
+# direction pick; otherwise exactly one plan must be recommended. The adapter
+# records rounds and settles picks automatically. A "waiting" question is not
+# his to pick yet, so it is left out of the rounds: it is never settled and
+# never holds the board open. Rebuilding a marked board preserves its answer
+# display and frozen round limit.
 #
 # Answers. Each question is a keyed Lavish question, and one send delivers every
 # answer in the fm-bearings-answer.v1 shape: the picked value, his own words, or
@@ -169,13 +193,17 @@
 # at most one picture: one svg inside the fixed frame that passes every picture
 # rule above, with no image or embed anywhere else on the page. It rejects, in
 # text that is visible when the board opens, code/pre tags, backticks, flags,
-# paths, snake_case, camelCase, and these case-insensitive code words: API,
-# JSON, YAML, HTML, CSS, JavaScript, TypeScript, SQL, CLI, SDK, DOM, payload,
-# schema, backend, frontend, worktree, metadata, function, variable, localhost,
-# argv, stdout, stderr. The names eBay, iPhone, iPad, iMessage, iCloud, iOS and
-# macOS are not code. Text behind Details, in a plan that is not shown, and in
-# builder_detail is not checked. These heuristics supplement editorial review;
-# they are not a natural-language classifier.
+# paths, snake_case, camelCase, and, outside a footnote, these case-insensitive
+# code words: API, JSON, YAML, HTML, CSS, JavaScript, TypeScript, SQL, CLI, SDK,
+# DOM, payload, schema, backend, frontend, worktree, metadata, function,
+# variable, localhost, argv, stdout, stderr. The names eBay, iPhone, iPad,
+# iMessage, iCloud, iOS and macOS are not code. Text in a plan that is not
+# shown and in builder_detail is not checked. On a decision board it also
+# rejects, in that visible text outside a footnote and his quoted words, the
+# tool and model words above and a line that opens with an order word; a
+# research brief that asks for a pick is held to the same in its question
+# pane. These heuristics supplement editorial review; they are not a
+# natural-language classifier.
 set -eu
 if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
   sed -n '2,/^set -eu/p' "$0" | sed '$d;s/^# \{0,1\}//'
@@ -215,7 +243,13 @@ RESERVED_KEYS = {'direction', 'go', 'defaults'}
 JARGON = set('''pr prs ci api json cli sdk schema payload sudo repo repos rebase merge merged merges telemetry
 keepalive dotfiles kernel median drift backend frontend worktree metadata lint regex refactor endpoint stdout
 stderr'''.split())
-ORDER_WORDS = r'(?:first|then|next|after that|last|finally)\b'
+# Tool and model names and the words that come with them. A decision board says the thing plainly and keeps the
+# name in that question's footnote.
+NAMES = (r'\b(?:codex|claude|opus|fable|sonnet|haiku|gpt|github|ci|prs?|tokens?|rate[ -]limit(?:s|ed|ing)?|etags?|'
+         r'poll(?:s|ed|ing)?|workers?|pipelines?|no-mistakes|compaction|contexts?)\b')
+# An order word that opens a sentence turns a list into a story. "Next week" and "First-time" are not order words.
+ORDER_WORDS = (r'(?:(?:then|after that|and then|finally|lastly)\b|(?:first|next|last|second|third)\s*[,:]|'
+               r'(?:first|next)\s+(?:it|we|i|the|you|a|an)\b)')
 WORD = r"[A-Za-z0-9$][A-Za-z0-9$.'-]*"
 
 
@@ -261,33 +295,58 @@ def plain(value, label, one_sentence=True, most=24):
     require(len(re.findall(WORD, value)) <= most or one_sentence, f'plain words: {label} is over {most} words')
 
 
-def say(value, label):
-    plain(value, label)
-    require(not re.match(ORDER_WORDS, value.lstrip(), re.I),
-            f'plain words: {label} starts with an order word; the board adds it')
+def named(value):
+    """The tool and model names a text uses, as written."""
+    return sorted({match.group() for match in re.finditer(NAMES, re.sub(BRANDS, ' ', value), re.I)}, key=str.lower)
 
 
-def validate_question(question, story=True):
-    fields(question, 'key question options recommended', 'question', 'picked requires_explicit')
+def ordered(value):
+    """True when a sentence of the text opens with an order word."""
+    return any(re.match(ORDER_WORDS, part.lstrip(' "\'(\u201c\u2018'), re.I)
+               for part in re.split(r'(?<=[.?!:;])\s+', value.strip()))
+
+
+def simple(value, label, one_sentence=True, most=24):
+    """The reading rule for a decision board: plain words, no tool or model name, no order word. A fifth grader
+    reads it start to finish; the names and the numbers behind it wait in a footnote."""
+    plain(value, label, one_sentence, most)
+    used = named(value)
+    require(not used, f'plain words: {label} uses {", ".join(used)}; say it plainly and keep the name in a footnote ("note")')
+    require(not ordered(value), f'plain words: {label} opens a sentence with an order word; list what changes, in no order')
+
+
+def footnote(value, label):
+    text(value, label)
+    require(len(re.findall(WORD, value)) <= 60, f'{label}: a footnote is at most 60 words; the rest belongs in builder_detail')
+
+
+def validate_question(question, decision=True):
+    fields(question, 'key question options recommended' + (' why' if decision else ''), 'question',
+           'picked note waiting requires_explicit' + ('' if decision else ' why'))
     slug(question['key'], 'question key')
     require(question['key'] not in RESERVED_KEYS, 'question key ' + question['key'] + ' is reserved')
-    text(question['question'], 'question')
+    simple(question['question'], 'question')
     slug(question['recommended'], 'recommended')
     options = question['options']
     require(isinstance(options, list) and len(options) >= 2, 'at least two options required')
     values = set()
     for option in options:
-        fields(option, 'value label detail say does' if story else 'value label detail', 'option')
+        fields(option, 'value label detail', 'option')
         slug(option['value'], 'option value')
         require(option['value'] != 'reconcile', 'option value reconcile is reserved')
         require(option['value'] not in values, 'duplicate option value')
         values.add(option['value'])
-        text(option['label'], 'option label')
-        text(option['detail'], 'option detail')
-        if story:
-            say(option['say'], 'option say')
-            text(option['does'], 'option does')
+        simple(option['label'], 'option label', one_sentence=False, most=6)
+        require(option['label'].rstrip()[-1] not in '.:?!', 'option label: a few words with no closing mark; the board adds the colon')
+        simple(option['detail'], 'option detail')
     require(question['recommended'] in values, 'recommended pick must match an option')
+    if 'why' in question:
+        simple(question['why'], 'question why')
+    if 'note' in question:
+        footnote(question['note'], 'question note')
+    if 'waiting' in question:
+        simple(question['waiting'], 'question waiting')
+        require('picked' not in question, 'a question that is waiting has no picked answer yet')
     if 'picked' in question:
         slug(question['picked'], 'picked')
         require(question['picked'] in values, 'picked answer must match an option')
@@ -295,51 +354,51 @@ def validate_question(question, story=True):
 
 def validate_plan(plan, several):
     direction = 'key name story cost' if several else ''
-    fields(plan, ('steps seen touches wont risk undo done proof questions ' + direction).strip(), 'plan',
+    fields(plan, ('changes seen touches wont risk undo done proof questions ' + direction).strip(), 'plan',
            'recommended why' if several else '')
     if several:
         slug(plan['key'], 'plan key')
         require(plan['key'] != 'reconcile', 'plan key reconcile is reserved')
-        text(plan['name'], 'plan name')
-        plain(plan['story'], 'plan story', one_sentence=False, most=30)
-        plain(plan['cost'], 'plan cost')
+        simple(plan['name'], 'plan name', one_sentence=False, most=6)
+        simple(plan['story'], 'plan story', one_sentence=False, most=30)
+        simple(plan['cost'], 'plan cost')
         recommended = plan.get('recommended', False)
         require(isinstance(recommended, bool), 'plan recommended must be true or false')
         require(('why' in plan) == recommended, 'a recommended direction says why, and only a recommended one')
         if recommended:
-            plain(plan['why'], 'plan why')
+            simple(plan['why'], 'plan why')
     require(isinstance(plan['questions'], list), 'questions must be a list')
     keys = []
     for question in plan['questions']:
         validate_question(question)
         require(question['key'] not in keys, 'duplicate question key')
         keys.append(question['key'])
-    steps = plan['steps']
-    require(isinstance(steps, list) and 1 <= len(steps) <= 12, 'steps: 1 to 12 items required')
+    changes = plan['changes']
+    require(isinstance(changes, list) and 1 <= len(changes) <= 12, 'changes: 1 to 12 items required')
     asked = []
-    for step in steps:
-        if isinstance(step, dict) and 'question' in step:
-            fields(step, 'question', 'step')
-            require(step['question'] in keys, 'step names an unknown question')
-            asked.append(step['question'])
+    for change in changes:
+        if isinstance(change, dict) and 'question' in change:
+            fields(change, 'question', 'change')
+            require(change['question'] in keys, 'change names an unknown question')
+            asked.append(change['question'])
         else:
-            fields(step, 'say does', 'step')
-            say(step['say'], 'step say')
-            text(step['does'], 'step does')
-    require(sorted(asked) == sorted(keys), 'every question belongs to exactly one step')
-    plain(plan['seen'], 'seen')
-    texts(plan['touches'], 'touches', 1, 5)
-    texts(plan['wont'], 'wont', 1, 4)
-    texts(plan['risk'], 'risk', 1, 3)
-    plain(plan['risk'][0], 'first risk')
-    texts(plan['undo'], 'undo', 1, 3)
-    texts(plan['done'], 'done', 1, 5)
-    text(plan['proof'], 'proof')
+            fields(change, 'say', 'change', 'note')
+            simple(change['say'], 'change say')
+            if 'note' in change:
+                footnote(change['note'], 'change note')
+    require(sorted(asked) == sorted(keys), 'every question belongs to exactly one change')
+    simple(plan['seen'], 'seen')
+    for key, low, high in (('touches', 1, 5), ('wont', 1, 4), ('risk', 1, 3), ('undo', 1, 3), ('done', 1, 5)):
+        texts(plan[key], key, low, high)
+        for item in plan[key]:
+            simple(item, key, one_sentence=False)
+    simple(plan['risk'][0], 'first risk')
+    simple(plan['proof'], 'proof', one_sentence=False)
 
 
 def shape(plan):
-    steps = tuple(step.get('question') or step['does'] for step in plan['steps'])
-    return steps, tuple(plan['risk']), tuple(plan['done'])
+    changes = tuple(change.get('question') or change['say'] for change in plan['changes'])
+    return changes, tuple(plan['risk']), tuple(plan['done'])
 
 
 def art(markup, shot, built=False):
@@ -444,13 +503,13 @@ def art(markup, shot, built=False):
     return root
 
 
-def validate_picture(picture, base):
+def validate_picture(picture, base, decision):
     require(isinstance(picture, dict), 'picture: missing or unexpected fields')
     require(not {'bars', 'kind'} & set(picture),
             'picture: the builder no longer draws bars or preset kinds; draw the picture by hand and name its svg in "file"')
     fields(picture, 'caption alt file', 'picture', 'facts screenshot')
     text(picture['caption'], 'picture caption')
-    plain(picture['alt'], 'picture alt')
+    (simple if decision else plain)(picture['alt'], 'picture alt')
     require(picture.get('screenshot', False) in (True, False), 'picture screenshot must be true or false')
     text(picture['file'], 'picture file')
     source = Path(picture['file'])
@@ -461,12 +520,16 @@ def validate_picture(picture, base):
         fields(fact, 'big label', 'fact')
         text(fact['big'], 'fact big')
         text(fact['label'], 'fact label')
+    if decision:
+        for value in [picture['caption']] + [fact[key] for fact in facts for key in ('big', 'label')]:
+            simple(value, 'picture caption and facts', one_sentence=False)
     return art((source if source.is_absolute() else base / source).read_text(encoding='utf-8'), picture.get('screenshot', False))
 
 
 def validate_plan_board(data, base):
     fields(data, 'schema ticket title tldr plans builder_detail', 'payload', 'words picture defaults direction_requires_explicit')
-    plain(data['tldr'], 'tldr', one_sentence=False, most=60)
+    simple(data['title'], 'title', one_sentence=False)
+    simple(data['tldr'], 'tldr', one_sentence=False, most=60)
     require('say go' not in data['tldr'].lower(), 'plain words: tldr is the ticket at a glance, not the plan')
     if 'words' in data:
         validate_words(data['words'])
@@ -474,8 +537,8 @@ def validate_plan_board(data, base):
     require(isinstance(defaults, list) and len(defaults) <= 8, 'defaults: at most 8 items')
     for default in defaults:
         fields(default, 'label value', 'default')
-        text(default['label'], 'default label')
-        text(default['value'], 'default value')
+        simple(default['label'], 'default label', one_sentence=False)
+        simple(default['value'], 'default value', one_sentence=False)
     plans = data['plans']
     require(isinstance(plans, list) and 1 <= len(plans) <= 3, 'plans: 1 to 3 items required')
     require('direction_requires_explicit' not in data or len(plans) > 1,
@@ -536,7 +599,7 @@ def validate_research(data, base):
             plain(watch['means'], 'watch means')
     keys = []
     for question in listed(data, 'questions', 0, 12):
-        validate_question(question, story=False)
+        validate_question(question, decision=False)
         require(question['key'] not in keys, 'duplicate question key')
         keys.append(question['key'])
 
@@ -544,13 +607,16 @@ def validate_research(data, base):
 def validate(data, base):
     """Check a payload of either format. Returns its format name and the picture's root element, if it has one."""
     require(isinstance(data, dict) and 'schema' in data, 'payload: missing or unexpected fields')
+    require(data['schema'] != 'fm-plan-board.v2',
+            'fm-plan-board.v2 is retired: write the payload as fm-plan-board.v3, a plain list of changes and '
+            'yes-or-no questions with footnotes (see --help)')
     require(data['schema'] in FORMATS, 'unsupported schema')
     FORMATS[data['schema']][0](data, base)
     text(data['ticket'], 'ticket')
     require(re.fullmatch(TICKET, data['ticket']), 'ticket: an id such as TOOL-112 is required')
     for key in ('title', 'builder_detail'):
         text(data[key], key)
-    return validate_picture(data['picture'], base) if 'picture' in data else None
+    return validate_picture(data['picture'], base, data['schema'] == DECISION) if 'picture' in data else None
 
 
 class BoardLint(HTMLParser):
@@ -571,9 +637,20 @@ class BoardLint(HTMLParser):
         self.arts = 0
         self.shot = False
         self.style = []
+        self.kind = 'plan'
+        self.unfooted = []
+        self.plainly = []
 
     def inside(self, name):
         return any(tag == name for tag, _ in self.stack)
+
+    def within(self, name):
+        return any(name in (attrs.get('class') or '').split() for _, attrs in self.stack)
+
+    def read_plainly(self):
+        """True where the reading rule holds: a decision board outside its footnotes and his quoted words, and
+        the question pane of any board."""
+        return (self.kind == 'plan' or self.within('bd-answer')) and not (self.within('bd-foot') or self.within('bd-words'))
 
     def hidden(self):
         return self.inside('script') or self.inside('style') or any('hidden' in attrs for _, attrs in self.stack) or (
@@ -590,6 +667,8 @@ class BoardLint(HTMLParser):
             self.builder += 1
         if attrs.get('id') == 'tldr':
             self.tldr += 1
+        if tag == 'main' and 'data-board' in attrs:
+            self.kind = attrs['data-board']
         if tag == 'figure':
             self.figures += 1
             require('style' not in attrs, 'the picture frame is fixed; no inline style')
@@ -610,6 +689,9 @@ class BoardLint(HTMLParser):
             for name in ('placeholder', 'aria-label'):
                 if attrs.get(name):
                     self.visible.append(attrs[name])
+                    self.unfooted.append(attrs[name])
+                    if self.read_plainly():
+                        self.plainly.append(attrs[name])
 
     def handle_endtag(self, tag):
         if tag in self.voids:
@@ -628,6 +710,10 @@ class BoardLint(HTMLParser):
             if self.first is None:
                 self.first = ('text', None)
             self.visible.append(value)
+            if not self.within('bd-foot'):
+                self.unfooted.append(value)
+            if self.read_plainly():
+                self.plainly.append(value)
 
 
 def lint(board):
@@ -652,17 +738,19 @@ def lint(board):
     visible = re.sub(BRANDS, ' ', ' '.join(parser.visible))
     words = len(visible.split())
     terms = r'\b(?:API|JSON|YAML|HTML|CSS|JavaScript|TypeScript|SQL|CLI|SDK|DOM|payload|schema|backend|frontend|worktree|metadata|function|variable|localhost|argv|stdout|stderr)\b'
-    code = re.search(terms, visible, re.I) or re.search(
+    code = re.search(terms, re.sub(BRANDS, ' ', ' '.join(parser.unfooted)), re.I) or re.search(
         r'`|(?<!\w)--[a-zA-Z]|\b\w+_\w+\b|\b[a-z]+[A-Z][a-zA-Z]*\b|(?:[/\\][\w.-]+){2,}|\b[\w.-]+\.(?:sh|py|js|ts|json|yaml|html|css)\b', visible)
     require(code is None, 'code words above the fold' + (f': {code.group()}' if code else ''))
+    used = named(' '.join(parser.plainly))
+    require(not used, 'tool or model names outside a footnote: ' + ', '.join(used))
+    opener = next((' '.join(line.split()) for line in parser.plainly if ordered(line)), None)
+    require(opener is None, 'an order word opens a line' + (f': {opener[:48]}' if opener else ''))
     return words
 
 
 esc = html.escape
 TICK = ('<svg class="bd-tick" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.4l2.5 2.5 5.1-5.6" fill="none" '
         'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>')
-CHEVRON = ('<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.2 1.6L6.8 5 3.2 8.4" fill="none" stroke="currentColor" '
-           'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>')
 END_ICON = ('<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8.25" fill="none" stroke="currentColor" '
             'stroke-width="1.5"/><path d="M6.4 10.4l2.5 2.5 4.8-5.3" fill="none" stroke="currentColor" stroke-width="1.7" '
             'stroke-linecap="round" stroke-linejoin="round"/></svg>')
@@ -670,13 +758,9 @@ WRITE = ('<button type="button" class="bd-write" aria-expanded="false">%s</butto
          '<textarea class="bd-write-box" rows="2" hidden aria-label="%s"></textarea>')
 
 
-def lead(position, total):
-    """The story word for a step, so no payload text carries an order word."""
-    if position == 0:
-        return 'First,'
-    if position == total - 1:
-        return 'Last,'
-    return ('Then,', 'Next,', 'After that,')[(position - 1) % 3]
+def foot_html(note):
+    """The small print under a question or a change: the one place for names, numbers and technical detail."""
+    return '<p class="bd-foot" role="note">%s</p>' % esc(note) if note else ''
 
 
 def items(values):
@@ -687,11 +771,11 @@ def way_attrs(plan, shown):
     return (' data-way="' + esc(plan['key']) + '"' if 'key' in plan else '') + ('' if shown else ' hidden')
 
 
-def pick(name, value, option_say, option_does, recommended, label, picked=False):
-    data = ' data-say="%s" data-does="%s"' % (esc(option_say), esc(option_does)) if option_say else ''
-    return ('<label class="bd-pick"><input type="radio" name="%s" value="%s"%s%s%s><span class="bd-dot"></span>'
+def pick(name, value, says, recommended, label, picked=False, waiting=False):
+    return ('<label class="bd-pick"><input type="radio" name="%s" value="%s"%s%s%s%s><span class="bd-dot"></span>'
             '<span class="sr">Pick: %s</span></label>'
-            % (esc(name), esc(value), data, ' data-rec' if recommended else '', ' checked' if picked else '', esc(label)))
+            % (esc(name), esc(value), ' data-say="%s"' % esc(says) if says else '', ' data-rec' if recommended else '',
+               ' checked' if picked else '', ' disabled' if waiting else '', esc(label)))
 
 
 def picture_html(picture, root):
@@ -716,29 +800,27 @@ def picture_html(picture, root):
 
 
 def plan_html(plan, note, offset, first, shown):
-    """What the worker will do, told start to finish. offset is the board-wide index of this plan's
-    first question; first is the number that question shows."""
+    """What changes for him if he says go: a plain list, in no order. offset is the board-wide index of this
+    plan's first question; first is the number that question shows."""
     index = {question['key']: number for number, question in enumerate(plan['questions'])}
     by_key = {question['key']: question for question in plan['questions']}
     out = ['<section class="bd-part bd-plan"%s><div class="bd-plan-main"><h2 class="bd-h">If you say go</h2>'
-           '<p class="bd-note">%s</p><ol class="bd-steps">' % (way_attrs(plan, shown), note)]
-    for position, step in enumerate(plan['steps']):
-        if 'question' in step:
-            question = by_key[step['question']]
+           '<p class="bd-note">%s</p><ul class="bd-steps">' % (way_attrs(plan, shown), note)]
+    for change in plan['changes']:
+        if 'question' in change:
+            question = by_key[change['question']]
             option = next(o for o in question['options'] if o['value'] == question['recommended'])
             shown_option = next(o for o in question['options'] if o['value'] == question.get('picked', question['recommended']))
             number = offset + index[question['key']]
-            attrs = ' data-q="%d" data-say="%s" data-does="%s"' % (number, esc(option['say']), esc(option['does']))
+            waiting = question.get('waiting')
+            attrs = ' data-q="%d" data-say="%s"%s' % (number, esc(waiting or option['detail']), ' class="is-waiting"' if waiting else '')
             tag = ('<button type="button" class="bd-step-q" data-q="%d">%s<span>Question %d</span></button>'
                    % (number, TICK, first + index[question['key']]))
-            said, does = shown_option['say'], shown_option['does']
+            said, foot = waiting or shown_option['detail'], ''
         else:
-            attrs, tag, said, does = '', '', step['say'], step['does']
-        out.append('<li%s><p class="bd-step-say"><b class="bd-step-lead">%s</b> <span class="bd-step-text">%s</span></p>'
-                   '<button type="button" class="bd-step-more" aria-expanded="false">%s<span>Details</span></button>%s'
-                   '<p class="bd-step-detail" hidden>%s</p></li>'
-                   % (attrs, lead(position, len(plan['steps'])), esc(said), CHEVRON, tag, esc(does)))
-    out.append('</ol><p class="bd-end">%s<span><b>When it is done,</b> %s</span></p></div>'
+            attrs, tag, said, foot = '', '', change['say'], foot_html(change.get('note'))
+        out.append('<li%s><p class="bd-step-say"><span class="bd-step-text">%s</span></p>%s%s</li>' % (attrs, esc(said), tag, foot))
+    out.append('</ul><p class="bd-end">%s<span><b>When it is done,</b> %s</span></p></div>'
                '<div class="bd-scope"><div class="bd-list bd-does"><h3>Touches</h3>%s</div>'
                '<div class="bd-list bd-wont"><h3>Will not</h3>%s</div></div></section>'
                % (END_ICON, esc(plan['seen']), items(plan['touches']), items(plan['wont'])))
@@ -755,25 +837,29 @@ def safe_html(plan, shown):
 
 
 def questions_html(plan, offset, first, shown):
-    step_of = {step['question']: number + 1 for number, step in enumerate(plan['steps']) if 'question' in step}
+    """Each question the same way: one plain sentence, every answer as "Label: what happens", "My pick:", and
+    under them the footnote. A question that waits on something else says so and cannot be picked yet."""
     out = []
     for number, question in enumerate(plan['questions']):
         key = question['key']
         name = plan['key'] + ':' + key if 'key' in plan else key
-        out.append('<fieldset class="bd-q" data-lavish-question="%s" data-i="%d"%s><legend><span class="bd-n">%d</span>'
-                   '<span class="bd-qt">%s</span></legend><div class="bd-opts">'
-                   % (esc(key), offset + number, way_attrs(plan, shown), first + number, esc(question['question'])))
+        waiting = question.get('waiting')
+        out.append('<fieldset class="bd-q" data-lavish-question="%s" data-i="%d"%s%s><legend><span class="bd-n">%d</span>'
+                   '<span class="bd-qt">%s</span></legend>%s<div class="bd-opts">'
+                   % (esc(key), offset + number, ' data-wait' if waiting else '', way_attrs(plan, shown), first + number,
+                      esc(question['question']), '<p class="bd-wait"><b>On hold:</b> %s</p>' % esc(waiting) if waiting else ''))
         for option in question['options']:
             recommended = option['value'] == question['recommended']
-            out.append('<div class="bd-opt">%s<div class="bd-opt-body"><span class="bd-opt-label">%s</span>'
-                       '<span class="bd-opt-detail">%s</span>%s</div></div>'
-                       % (pick(name, option['value'], option.get('say', ''), option.get('does', ''), recommended, option['label'],
-                               option['value'] == question.get('picked')),
-                          esc(option['label']), esc(option['detail']),
-                          '<span class="bd-rec">Recommended</span>' if recommended else ''))
-        step = ('<button type="button" class="bd-q-step" data-q="%d" title="Show the step this changes">Step %d</button>'
-                % (offset + number, step_of[key]) if key in step_of else '')
-        out.append('</div>%s%s</fieldset>' % (step, WRITE % ('Write it instead', 'Your words: ' + esc(question['question']))))
+            if recommended:
+                mine = option['label']
+            out.append('<div class="bd-opt">%s<p class="bd-opt-body"><b class="bd-opt-label">%s:</b> '
+                       '<span class="bd-opt-detail">%s</span></p></div>'
+                       % (pick(name, option['value'], option['detail'], recommended, option['label'],
+                               option['value'] == question.get('picked'), bool(waiting)),
+                          esc(option['label']), esc(option['detail'])))
+        out.append('</div><p class="bd-mine"><b>My pick:</b> %s.%s</p>%s%s</fieldset>'
+                   % (esc(mine), ' ' + esc(question['why']) if 'why' in question else '', foot_html(question.get('note')),
+                      WRITE % ('Write it instead', 'Your words: ' + esc(question['question']))))
     return ''.join(out)
 
 
@@ -786,8 +872,8 @@ def directions_html(plans):
         out.append('<div class="bd-opt bd-way"><div class="bd-way-top">%s%s</div><span class="bd-way-name">%s</span>'
                    '<span class="bd-way-story">%s</span><span class="bd-way-row"><b>Risk</b>%s</span>'
                    '<span class="bd-way-row"><b>Cost</b>%s</span></div>'
-                   % (pick('direction', plan['key'], '', '', recommended, plan['name']),
-                      '<span class="bd-rec">Recommended</span>' if recommended else '',
+                   % (pick('direction', plan['key'], '', recommended, plan['name']),
+                      '<span class="bd-rec">My pick</span>' if recommended else '',
                       esc(plan['name']), esc(plan['story']), esc(plan['risk'][0]), esc(plan['cost'])))
     out.append('</div>')
     for plan in plans:
@@ -816,7 +902,7 @@ def call_html(total, picks):
                    '<button type="button" class="bd-jump">See the question%s</button>'
                    '<button type="button" class="bd-all">%s</button>'
                    '<button type="button" class="bd-send-btn">Send pick%s</button></div></div>'
-                   % (total, '' if total == 1 else 's', 'Pick the recommended' if total == 1 else 'Pick all recommended',
+                   % (total, '' if total == 1 else 's', 'Use my pick' if total == 1 else 'Use my picks',
                       '' if total == 1 else 's'))
     else:
         out.append('<div class="bd-none" data-lavish-question="go"><p class="bd-none-t">Nothing to decide, say go.</p>'
@@ -848,11 +934,11 @@ def render_plan_board(data, picture):
     picks, offset = [], 1 if several else 0
     for plan in plans:
         if several:
-            note = 'The story for <b>%s</b>. Pick another direction and the whole story changes.' % esc(plan['name'])
+            note = 'What changes with <b>%s</b>. Pick another direction and the whole list changes.' % esc(plan['name'])
         elif plan['questions']:
-            note = 'The story with the recommended picks. Pick differently and that line changes.'
+            note = 'What changes for you. Change a pick and its line changes with it.'
         else:
-            note = 'The whole story. No line waits on a pick.'
+            note = 'What changes for you. Nothing here waits on a pick.'
         first = 2 if several else 1
         out.append(plan_html(plan, note, offset, first, plan is opening))
         picks.append(questions_html(plan, offset, first, plan is opening))
@@ -913,18 +999,33 @@ def render_research(data, picture):
     out.append('<section class="bd-part bd-extra">' + detail_html(data, 'Full notes and sources'))
     questions = data.get('questions', [])
     if questions:
-        out.append(call_html(len(questions), questions_html({'questions': questions, 'steps': []}, 0, 1, True)))
+        out.append(call_html(len(questions), questions_html({'questions': questions}, 0, 1, True)))
     return ('research-pick' if questions else 'research'), ''.join(out)
 
 
-FORMATS = {'fm-plan-board.v2': (validate_plan_board, render_plan_board),
+DECISION = 'fm-plan-board.v3'
+FORMATS = {DECISION: (validate_plan_board, render_plan_board),
            'fm-research-brief.v1': (validate_research, render_research)}
+
+
+def decided(data):
+    """The payload as the round policy sees it: a question that waits on something else is not his to pick yet,
+    so no round may settle it and the board does not wait on it."""
+    def open_only(questions):
+        return [question for question in questions if 'waiting' not in question]
+
+    out = dict(data)
+    if 'plans' in data:
+        out['plans'] = [dict(plan, questions=open_only(plan['questions'])) for plan in data['plans']]
+    if 'questions' in data:
+        out['questions'] = open_only(data['questions'])
+    return out
 
 
 def render(data, root, template):
     picture = picture_html(data['picture'], root) if 'picture' in data else ''
     kind, board = FORMATS[data['schema']][1](data, picture)
-    board += '<script type="application/json" id="fm-board-policy">' + json_text(policy(data)) + '</script>'
+    board += '<script type="application/json" id="fm-board-policy">' + json_text(policy(decided(data))) + '</script>'
     board += '<script type="application/json" id="fm-board-answers">{}</script><div id="fm-board-settled"></div>'
     replacements = {'TITLE': esc(data['ticket'] + ': ' + data['title']), 'BOARD': board, 'KIND': kind}
     for key in replacements:
