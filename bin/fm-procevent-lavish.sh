@@ -7,6 +7,11 @@
 #   fm-procevent-lavish.sh terminal <result-file>
 #   fm-procevent-lavish.sh silent <result-file>
 #   fm-procevent-lavish.sh answers <result-file>
+#   fm-procevent-lavish.sh round-json <result-file>
+#   fm-procevent-lavish.sh apply-round <result-file> <source-id> <task-id>
+# apply-round runs under the source publication lock, before owner notification.
+# Only boards carrying the builder's round policy participate; legacy/live
+# unmarked boards are unchanged. fm_board_rounds.py owns counting and records.
 #   fm-procevent-lavish.sh reconciles <result-file>
 #   fm-procevent-lavish.sh read <result-file>
 #   fm-procevent-lavish.sh attention <source-id>
@@ -295,6 +300,21 @@ cmd_arm() {
     FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-procevent.sh" register lavish "$id" \
       -- "${listener[@]}" || exit $?
   fi
+  # A completed decision board uses the author's existing finish path. The
+  # registration above acknowledges its last answer; this listener captures End.
+  if [ -n "$task" ]; then
+    local finished_rc=0
+    fm_procevent_source_lock_acquire "$id" || return 1
+    python3 "$SCRIPT_DIR/fm-board.py" refresh-round "${FM_STATE_OVERRIDE:-$FM_HOME/state}" "$id" "$real" "$task" || finished_rc=$?
+    fm_procevent_source_lock_release "$id"
+    [ "$finished_rc" -eq 0 ] || return "$finished_rc"
+    python3 "$SCRIPT_DIR/fm-board.py" round-finished "${FM_STATE_OVERRIDE:-$FM_HOME/state}" "$id" "$real" || finished_rc=$?
+    case "$finished_rc" in
+      0) cmd_finish "$real" --for "$task" || return $? ;;
+      3) ;;
+      *) return "$finished_rc" ;;
+    esac
+  fi
   # Registration is not a running listener. Readiness is the process-event
   # owner's evidence for this generation; a miss retires a source that never
   # started so arm does not leave it registered.
@@ -347,6 +367,17 @@ cmd_finish() {
   [ -n "$owner" ] && [ "$owner" = "$3" ] || die 'only the registered author may finish this board'
   apply_session_port "$1"
   lavish-axi end "$1"
+}
+
+cmd_apply_round() {
+  [ "$#" -eq 3 ] || usage
+  local state artifact record
+  state=${FM_STATE_OVERRIDE:-$FM_HOME/state}
+  record="$state/procevent/$2.source"
+  [ -f "$record" ] || return 0
+  artifact=$(sed -n '/^argv:$/,$p' "$record" | sed -n '4p')
+  [ -f "$artifact" ] || return 0
+  python3 "$SCRIPT_DIR/fm-board.py" answer-round "$state" "$artifact" "$1" "$2" "$3"
 }
 
 # The same recovery-grade backend verdict is used by attention and the fleet
@@ -901,6 +932,7 @@ cmd_choice_rows() {
     my ($form, $want, $items, $malformed) = lavish_result($path, "prompts");
     defined $form or exit 1;
     my %seen;
+    my %submissions;
     my @choices;
     for my $item (@$items) {
       my %f = %$item;
@@ -939,6 +971,9 @@ cmd_choice_rows() {
         next;
       }
       next unless $key =~ /\A[A-Za-z0-9._-]{1,128}\z/;
+      if (defined($data->{submission}) && !ref($data->{submission}) && $data->{submission} =~ /\A[A-Za-z0-9._-]{1,128}\z/) {
+        $submissions{$data->{submission}} = 1;
+      }
       my $mode = "";
       if (exists $data->{close}) {
         next if !defined($data->{close}) || ref($data->{close})
@@ -954,6 +989,11 @@ cmd_choice_rows() {
         key => $key, selection => $selected, note => $note, legacy => $legacy,
         answer => $answer, label => $label, mode => $mode
       };
+    }
+    if ($selection eq "round-json") {
+      exit 3 if $malformed || @$items != $want;
+      print encode_json({count => $want, choices => [grep { defined } @choices], submissions => [sort keys %submissions]}), "\n";
+      exit 0;
     }
     for my $choice (grep { defined } @choices) {
       if ($selection eq "reconciles") {
@@ -1093,6 +1133,8 @@ case "${1-}" in
   terminal)  shift; cmd_terminal "$@" ;;
   silent)    shift; cmd_silent "$@" ;;
   answers)   shift; cmd_answers "$@" ;;
+  round-json) shift; cmd_choice_rows round-json "$@" ;;
+  apply-round) shift; cmd_apply_round "$@" ;;
   reconciles) shift; cmd_reconciles "$@" ;;
   read)      shift; cmd_read "$@" ;;
   ''|-h|--help|help) usage ;;

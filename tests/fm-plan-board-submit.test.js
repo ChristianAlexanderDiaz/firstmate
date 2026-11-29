@@ -36,7 +36,9 @@ title = 'Long question '.repeat(100);
 assert.strictEqual(send([['decision.one', 'pick', 'review again']]).sent, 1);
 assert.deepStrictEqual(JSON.parse(JSON.stringify(queued[0].context.data)), {
   schema: 'fm-bearings-answer.v1', question: 'decision.one', selection: 'pick', note: 'review again',
+  submission: queued[0].context.data.submission,
 });
+assert.match(queued[0].context.data.submission, /^[a-z0-9]+-[a-z0-9]+$/);
 assert.strictEqual(queued[0].context.queueKey, 'decision.one');
 assert.strictEqual(sends, 1);
 checkReader(queued[0], 'decision.one', 'pick', 'pick - review again');
@@ -70,6 +72,8 @@ assert.strictEqual(all.sent, 4);
 assert.strictEqual(all.message, 'Sent.');
 assert.strictEqual(sends, 1);
 const batch = queued.slice(3);
+assert.strictEqual(new Set(batch.map(item => item.context.data.submission)).size, 1);
+assert.notStrictEqual(batch[0].context.data.submission, queued[0].context.data.submission);
 assert.deepStrictEqual(batch.map(item => item.context.data.question), ['direction', 'review-length', 'defaults', 'go']);
 checkReader(batch[0], 'direction', 'overview', 'overview');
 checkReader(batch[2], 'defaults', 'use list price', 'use list price');

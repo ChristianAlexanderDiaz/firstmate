@@ -8,14 +8,14 @@ set -eu
 . "$ROOT/tests/herdr-test-safety.sh"
 herdr_forget_inherited_pane
 unset FM_ROOT_OVERRIDE FM_DATA_OVERRIDE FM_CONFIG_OVERRIDE FM_PROJECTS_OVERRIDE
-fm_live_gate default-on FM_BOARD_LIVE herdr codex lavish-axi jq python3
+fm_live_gate default-on FM_BOARD_LIVE herdr codex lavish-axi jq python3 curl
 HERDR_LAB_HELPER=${HERDR_LAB_HELPER:-$ROOT/bin/fm-herdr-lab.sh}
 LAB_HOME_HELPER=${LAB_HOME_HELPER:-$ROOT/bin/fm-lab-home.sh}
 TMP_ROOT=$(mktemp -d /tmp/fm-board-live.XXXXXX)
 FM_HOME=$("$LAB_HOME_HELPER" create "$TMP_ROOT/home")
 export FM_HOME FM_STATE_OVERRIDE="$FM_HOME/state" FM_PROCEVENT_CLAIM_ROOT="$TMP_ROOT/claims"
 export LAVISH_AXI_STATE_DIR="$TMP_ROOT/lavish" LAVISH_AXI_NO_OPEN=1 LAVISH_AXI_HOST=127.0.0.1
-HERDR_LAB_SESSION=$("$HERDR_LAB_HELPER" name tool-133)
+HERDR_LAB_SESSION=$("$HERDR_LAB_HELPER" name tool-138)
 HERDR_ORIGINAL_PATH=$PATH
 export HERDR_LAB_HELPER HERDR_LAB_SESSION HERDR_ORIGINAL_PATH
 BOARD="$FM_HOME/board.html"
@@ -121,14 +121,47 @@ if [ "$alive" != alive ]; then
 fi
 LAVISH_AXI_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 export LAVISH_AXI_PORT
-printf '<!doctype html><title>Throwaway lifetime proof</title><h1>Throwaway lifetime proof</h1>\n' > "$BOARD"
+cp "$ROOT/tests/assets/plan-board-sample-picture.svg" "$FM_HOME/"
+cp "$ROOT/tests/assets/plan-board-sample.json" "$FM_HOME/payload.json"
+FM_BOARD_ANSWER_ROUNDS=2 bash "$ROOT/bin/fm-plan-board.sh" build "$FM_HOME/payload.json" "$BOARD" >/dev/null
 lavish-axi "$BOARD" >/dev/null
 BOARD_ID=$("$ROOT/bin/fm-procevent-lavish.sh" source-id "$BOARD")
 "$ROOT/bin/fm-procevent-lavish.sh" arm "$BOARD" --for author >/dev/null
 if "$ROOT/bin/fm-control.sh" author exit > "$TMP_ROOT/exit" 2>&1; then fail 'live board author was closed'; fi
 [ "$("$ROOT/bin/fm-procevent-lavish.sh" author-state "$FM_HOME/state" author)" = alive ] || fail 'refused exit changed live author'
 python3 "$ROOT/bin/fm-board.py" snapshot "$FM_HOME/state" --liveness | jq -e 'any(.[]; .task == "author" and .author == "alive")' >/dev/null
-"$ROOT/bin/fm-procevent-lavish.sh" finish "$BOARD" --for author >/dev/null
+session_key=$(jq -er '.sessions | keys | if length == 1 then .[0] else error("expected one private board") end' "$LAVISH_AXI_STATE_DIR/state.json")
+round_record="$FM_HOME/state/board-answers/$BOARD_ID.json"
+for round in 1 2; do
+  if [ "$round" = 1 ]; then
+    jq -n '{prompts:[{uid:"first-pick",tag:"choice",text:"The full explanation",prompt:("Context data: " + ({schema:"fm-bearings-answer.v1",question:"review-length",selection:"full",note:""}|tojson))}]}' > "$TMP_ROOT/send.json"
+  else
+    printf '%s\n' '{"prompts":[{"uid":"second-round","tag":"message","prompt":"Please keep the rest short."}]}' > "$TMP_ROOT/send.json"
+  fi
+  curl -fsS -H 'content-type: application/json' -H "Origin: http://127.0.0.1:$LAVISH_AXI_PORT" --data-binary "@$TMP_ROOT/send.json" \
+    "http://127.0.0.1:$LAVISH_AXI_PORT/api/$session_key/prompts" >/dev/null
+  captured=0
+  for _ in $(seq 1 120); do
+    if [ -f "$round_record" ] && jq -e --argjson round "$round" '.rounds | length == $round' "$round_record" >/dev/null \
+      && { [ "$round" = 1 ] || grep -q 'Board .* round 2:' "$FM_HOME/state/author.status" 2>/dev/null; }; then
+      captured=1
+      break
+    fi
+    sleep 0.5
+  done
+  [ "$captured" = 1 ] || fail "answer round $round was not recorded"
+  if [ "$round" = 1 ]; then
+    jq -e '.finished == false and .answers["review-length"].selection == "full" and (.answers | has("rollout") | not)' "$round_record" >/dev/null
+    "$ROOT/bin/fm-procevent-lavish.sh" arm "$BOARD" --for author >/dev/null
+  fi
+done
+jq -e '.finished and .answers.rollout.origin == "recommended" and .answers.rollout.selection == "next" and .answers["review-length"].selection == "full"' "$round_record" >/dev/null
+grep -q 'You did not pick this one, so we went with my pick: The next review' "$BOARD" || fail 'settled choice is not shown'
+grep -q 'Board .* round 2:' "$FM_HOME/state/author.status" || fail 'supervisor has no settlement status'
+# A completed board still protects its author until the normal finish/End/ack
+# path runs. Re-arming deterministically finishes it instead of asking again.
+if python3 "$ROOT/bin/fm-board.py" guard "$FM_HOME/state" author >/dev/null 2>&1; then fail 'finished picks bypassed terminal acknowledgement'; fi
+"$ROOT/bin/fm-procevent-lavish.sh" arm "$BOARD" --for author >/dev/null
 finished=0
 for _ in $(seq 1 60); do
   for result in "$FM_HOME/state/procevent-inbox/$BOARD_ID".*.result; do
@@ -147,5 +180,6 @@ done
 python3 "$ROOT/bin/fm-board.py" guard "$FM_HOME/state" author
 python3 "$ROOT/bin/fm-board.py" snapshot "$FM_HOME/state" --liveness | jq -e 'any(.[]; .task == "author" and .status == "closed")' >/dev/null
 printf 'ok - real Lavish listener protects a live Codex author until terminal acknowledgement\n'
+printf 'ok - two real answer submissions settle open picks and release the author through finish and terminal acknowledgement\n'
 herdr_version=$(lab status --json | jq -er '.client.version')
 printf 'versions: lavish=%s herdr=%s codex=%s\n' "$(lavish-axi --version)" "$herdr_version" "$(codex --version)"

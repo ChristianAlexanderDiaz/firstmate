@@ -300,9 +300,10 @@ window.fmPlanBoard = {
       items.push({ one: one, text: text });
     }
     if (!lavish || !lavish.queuePrompt) return { sent: 0, message: "Preview only. Share your picks in the conversation." };
+    var submission = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
     items.forEach(function (item) {
       lavish.queuePrompt(item.one.title + ": " + item.text, { tag: "choice", text: item.text, element: item.one.element, queueKey: item.one.question,
-        data: { schema: "fm-bearings-answer.v1", question: item.one.question, selection: item.one.selection, note: item.one.note } });
+        data: { schema: "fm-bearings-answer.v1", question: item.one.question, selection: item.one.selection, note: item.one.note, submission: submission } });
     });
     if (lavish.sendQueuedPrompts) { lavish.sendQueuedPrompts(); return { sent: items.length, message: "Sent." }; }
     return { sent: items.length, message: "Queued for sending." };
@@ -518,6 +519,28 @@ window.fmPlanBoard = {
     }, { rootMargin: "0px 0px -120px 0px" }).observe(picks);
   }
   /* Picks the board was built with, or that the browser kept across a reload, count from the start. */
+  var savedNode = document.getElementById("fm-board-answers");
+  var saved = savedNode ? JSON.parse(savedNode.textContent) : {};
+  var messages = [];
+  board.querySelectorAll(".bd-q").forEach(function (q) {
+    var key = q.dataset.lavishQuestion;
+    var identity = q.dataset.way ? q.dataset.way + ":" + key : key;
+    var answer = (saved.answers || {})[identity];
+    if (!answer) return;
+    q.querySelectorAll("input[type=radio]").forEach(function (input) { input.checked = input.value === answer.selection; });
+    var box = q.querySelector(".bd-write-box");
+    if (answer.note) { box.hidden = false; box.value = answer.note; }
+    if (answer.message && (key === "direction" || (saved.active || []).indexOf(identity) >= 0)) messages.push(answer.message);
+  });
+  var settled = document.getElementById("fm-board-settled");
+  if (settled && messages.length) {
+    settled.textContent = "";
+    messages.forEach(function (message) {
+      var line = document.createElement("p");
+      line.textContent = message;
+      settled.appendChild(line);
+    });
+  }
   refresh();
   follow();
 })();

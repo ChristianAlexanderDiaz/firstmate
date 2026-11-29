@@ -145,6 +145,15 @@
 # Picks already made. A question may carry "picked": an option value he already
 # chose. The board then opens with that option picked and its step told that way,
 # so a rebuilt board never loses an answer.
+# New boards allow two answer submissions, then open ordinary picks take their
+# recommendation. FM_BOARD_ANSWER_ROUNDS sets a positive build-time limit.
+# Mark each protected question with "requires_explicit":["destructive", ...]
+# using destructive, irreversible, security-sensitive or merge as applicable.
+# Such picks always wait for an explicit option; recommendations remain required
+# for question story previews. For several plans, direction_requires_explicit
+# applies the same flags to the direction pick; otherwise exactly one plan must
+# be recommended. The adapter records rounds and settles picks automatically.
+# Rebuilding a marked board preserves its answer display and frozen round limit.
 #
 # Answers. Each question is a keyed Lavish question, and one send delivers every
 # answer in the fm-bearings-answer.v1 shape: the picked value, his own words, or
@@ -182,6 +191,10 @@ import stat
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(sys.argv[1]).parents[4] / 'bin'))
+from fm_board_rounds import embedded, json_text, policy, validate_policy
 
 TICKET = r'[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}'
 FRAME_RULE = '.bd-frame { height: 216px;'
@@ -253,7 +266,7 @@ def say(value, label):
 
 
 def validate_question(question, story=True):
-    fields(question, 'key question options recommended', 'question', 'picked')
+    fields(question, 'key question options recommended', 'question', 'picked requires_explicit')
     slug(question['key'], 'question key')
     require(question['key'] not in RESERVED_KEYS, 'question key ' + question['key'] + ' is reserved')
     text(question['question'], 'question')
@@ -450,7 +463,7 @@ def validate_picture(picture, base):
 
 
 def validate_plan_board(data, base):
-    fields(data, 'schema ticket title tldr plans builder_detail', 'payload', 'words picture defaults')
+    fields(data, 'schema ticket title tldr plans builder_detail', 'payload', 'words picture defaults direction_requires_explicit')
     plain(data['tldr'], 'tldr', one_sentence=False, most=60)
     require('say go' not in data['tldr'].lower(), 'plain words: tldr is the ticket at a glance, not the plan')
     if 'words' in data:
@@ -463,6 +476,8 @@ def validate_plan_board(data, base):
         text(default['value'], 'default value')
     plans = data['plans']
     require(isinstance(plans, list) and 1 <= len(plans) <= 3, 'plans: 1 to 3 items required')
+    require('direction_requires_explicit' not in data or len(plans) > 1,
+            'direction_requires_explicit needs several plans')
     for plan in plans:
         validate_plan(plan, len(plans) > 1)
     if len(plans) > 1:
@@ -614,6 +629,9 @@ class BoardLint(HTMLParser):
 
 
 def lint(board):
+    rules = embedded(board, 'fm-board-policy')
+    require(rules is not None, 'board round policy is required; rebuild with the shipped template')
+    validate_policy(rules)
     parser = BoardLint()
     parser.feed(board)
     parser.close()
@@ -904,6 +922,8 @@ FORMATS = {'fm-plan-board.v2': (validate_plan_board, render_plan_board),
 def render(data, root, template):
     picture = picture_html(data['picture'], root) if 'picture' in data else ''
     kind, board = FORMATS[data['schema']][1](data, picture)
+    board += '<script type="application/json" id="fm-board-policy">' + json_text(policy(data)) + '</script>'
+    board += '<script type="application/json" id="fm-board-answers">{}</script><div id="fm-board-settled"></div>'
     replacements = {'TITLE': esc(data['ticket'] + ': ' + data['title']), 'BOARD': board, 'KIND': kind}
     for key in replacements:
         require(template.count('__FM_PLAN_' + key + '__') == 1, 'invalid template slot: ' + key)
@@ -919,8 +939,17 @@ try:
     else:
         data = json.loads(Path(args[1]).read_text(encoding='utf-8'))
         board = render(data, validate(data, Path(args[1]).resolve().parent), Path(template).read_text(encoding='utf-8'))
-        words = lint(board)
         target = Path(args[2])
+        if target.exists():
+            previous = target.read_text(encoding='utf-8')
+            old_rules = embedded(previous, 'fm-board-policy')
+            if old_rules and old_rules.get('ticket') == data['ticket']:
+                rules = embedded(board, 'fm-board-policy')
+                rules['limit'] = old_rules['limit']
+                for name, value in [('fm-board-policy', rules), ('fm-board-answers', embedded(previous, 'fm-board-answers') or {})]:
+                    board = re.sub(r'(<script type="application/json" id="' + name + r'">).*?(</script>)',
+                                   lambda m: m[1] + json_text(value) + m[2], board, flags=re.S)
+        words = lint(board)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=target.parent, delete=False) as output:

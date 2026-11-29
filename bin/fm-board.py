@@ -2,6 +2,9 @@
 """Lavish board inventory and author protection; no board capacity limit.
 
 Usage: fm-board.py record STATE SOURCE
+       fm-board.py answer-round STATE ARTIFACT RESULT SOURCE TASK
+       fm-board.py round-finished STATE SOURCE ARTIFACT
+       fm-board.py refresh-round STATE SOURCE ARTIFACT TASK
        fm-board.py snapshot STATE [--liveness]
        fm-board.py guard STATE TASK
        fm-board.py pressure-guard STATE TASK
@@ -214,6 +217,30 @@ def pressure_guard(state, task):
 def main():
     command, state, *args = sys.argv[1:]
     state = str(Path(state).resolve())
+    if command == "answer-round":
+        sys.dont_write_bytecode = True
+        from fm_board_rounds import apply_round
+        print(apply_round(state, *args))
+        return 0
+    if command == "refresh-round":
+        source, artifact, task = args
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", source):
+            raise ValueError("invalid source identifier")
+        sys.dont_write_bytecode = True
+        from fm_board_rounds import apply_round, embedded
+        value = read_json(Path(state) / "board-answers" / (source + ".json"), {})
+        rules = embedded(Path(artifact).read_text(), "fm-board-policy")
+        if rules and value.get("captures") and value.get("policy", {}).get("ticket") == rules.get("ticket"):
+            apply_round(state, artifact, value["captures"][-1], source, task)
+        return 0
+    if command == "round-finished":
+        source, artifact = args
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", source):
+            raise ValueError("invalid source identifier")
+        sys.dont_write_bytecode = True
+        from fm_board_rounds import embedded
+        value = read_json(Path(state) / "board-answers" / (source + ".json"), {})
+        return 0 if value.get("finished") and value.get("policy") == embedded(Path(artifact).read_text(), "fm-board-policy") else 3
     if command == "pressure-lock":
         print(root() / ".board-pressure.lock")
         return 0
@@ -240,6 +267,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
         print(f"board inventory unavailable: {error}", file=sys.stderr)
         sys.exit(1)
