@@ -687,9 +687,9 @@ fi
 
 BOARD_INSTRUCTIONS="Board required: $NEEDS_BOARD
 
-Before putting any question on a board, read the project vision document and the full task ticket, including its recorded decisions. Ask only about forks those sources leave open; do not ask again about settled choices.
+Before putting any question on a board, read the project vision document and the full task ticket, including its recorded decisions. Settle what the vision answers by citing its line, make the obvious and easy-to-undo calls yourself, and list both on the board as decided, beside every call the captain already made; a decided call is never asked again, so ask only what is still open and is a matter of taste or carries risk, and build a board with no questions when nothing is.
 While your board is open, stay available in this same session and answer its feedback within a minute. Do not exit or treat an unanswered board as completed work.
-New decision boards use the builder's two-round policy and requires_explicit flags; follow bin/fm-plan-board.sh --help, mark destructive, irreversible, security-sensitive and merge picks, and conclude when the adapter reports all picks answered or settled.
+New decision boards use the builder's two-round policy and requires_explicit flags; follow bin/fm-plan-board.sh --help, mark destructive, irreversible, security-sensitive and merge picks, act on any decided line the captain marks wrong, and conclude when the adapter reports all picks answered or settled.
 When the plan is accepted, end its session with bin/fm-procevent-lavish.sh finish <artifact.html> --for $ID, read and acknowledge the terminal round, and conclude the review before reporting completion. A session ended by the user follows the same terminal acknowledgement path."
 
 if [ "$KIND" = scout ]; then
@@ -707,6 +707,7 @@ $BOARD_INSTRUCTIONS
 
 For a plan review board or a research brief board, use \`$FM_ROOT/bin/fm-plan-board.sh\` and its shipped template; its \`--help\` owns payload composition and the required pre-show lint.
 Write every word a decision board shows at a fifth-grade reading level: plain sentences, yes-or-no questions, and tool names, model names and numbers only in a footnote; that \`--help\` owns the rule and the lint refuses a board that breaks it.
+The captain reads the top line and then the questions, so write the one or two facts that decide a question into that question, explain with one picture instead of paragraphs, keep everything else in the closed footer, and drop what a round settled when you rebuild; that \`--help\` owns the order and the lint refuses a board with a long middle section.
 
 $HERDR_SECTION
 
@@ -783,6 +784,7 @@ $BOARD_INSTRUCTIONS
 
 For a plan review board or a research brief board, use \`$FM_ROOT/bin/fm-plan-board.sh\` and its shipped template; its \`--help\` owns payload composition and the required pre-show lint.
 Write every word a decision board shows at a fifth-grade reading level: plain sentences, yes-or-no questions, and tool names, model names and numbers only in a footnote; that \`--help\` owns the rule and the lint refuses a board that breaks it.
+The captain reads the top line and then the questions, so write the one or two facts that decide a question into that question, explain with one picture instead of paragraphs, keep everything else in the closed footer, and drop what a round settled when you rebuild; that \`--help\` owns the order and the lint refuses a board with a long middle section.
 
 $HERDR_SECTION
 

@@ -13,7 +13,7 @@ Use its scaffold as the contract, then fill `## Captain's intent` (`{TASK}`) wit
 Fill `## Firstmate spec` (`{FIRSTMATE_SPEC}`) with only the build instructions that ask requires, naming what stays out of scope when the ask is narrow; a generalization, consistency sweep, or extra hardening the captain did not ask for is follow-up work to note, not scope to add.
 `bin/fm-dod-lib.sh` owns intent authoring without added speaker labels or direct address, its provenance markers, what a no-mistakes worker may pass as `--intent`, and the string's self-sufficiency rule.
 Keep additions task-specific rather than repeating lifecycle instructions, and alter generated sections only when the task genuinely differs from the standard shape.
-For plan review boards and research brief boards, point workers to [`bin/fm-plan-board.sh`](../../../bin/fm-plan-board.sh) and its shipped template instead of asking them to hand-build a page; its header owns the payload, the fifth-grade reading rule for decision boards, and the pre-show lint contract.
+For plan review boards and research brief boards, point workers to [`bin/fm-plan-board.sh`](../../../bin/fm-plan-board.sh) and its shipped template instead of asking them to hand-build a page; its header owns the payload, the fixed order that keeps each reason inside its question, the decided list, the fifth-grade reading rule for decision boards, and the pre-show lint contract.
 Record the choices already settled at intake in the ticket, and scaffold work needing a new board with `--needs-board` to declare its resident author at dispatch.
 
 Every ship brief must retain the worktree-isolation assertion and stop if launched in the primary checkout.

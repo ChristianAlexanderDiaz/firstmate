@@ -1,54 +1,54 @@
 {
-  "schema": "fm-plan-board.v3",
+  "schema": "fm-plan-board.v4",
   "ticket": "TOOL-1",
   "title": "make the next choice easier",
-  "tldr": "Reviews take too long to answer. This ticket makes each one open on a short overview and a clear recommendation.",
-  "words": {"quote": "I just want to see the choice and why", "from": "You, when you sent this ticket"},
+  "tldr": "Reviews take too long to answer. Two picks decide how short they get.",
   "picture": {
     "caption": "Words before the first choice",
     "alt": "Today a review runs 640 words before the first choice, and after the change it runs 120.",
     "file": "plan-board-sample-picture.svg",
     "facts": [{"big": "5", "label": "reviews looked at"}]
   },
-  "plans": [
+  "decided": [
+    {"key": "look", "say": "Every review keeps the same look.", "why": "It is easy to change later."},
+    {"key": "old-reviews", "say": "Old reviews keep the long form.",
+     "vision": {"line": 12, "quote": "Ship the small change first, then polish."}}
+  ],
+  "questions": [
     {
-      "changes": [
-        {"question": "review-length"},
-        {"say": "The long explanation moves behind one closed section.", "note": "Renders supporting detail inside the collapsed builder section; no token cost."},
-        {"question": "rollout"}
+      "key": "review-length",
+      "question": "Should a review open on a short overview?",
+      "facts": [
+        "Today you read 640 words before the first choice.",
+        "A short overview can leave out something you wanted to know."
       ],
-      "seen": "you will see a review you can answer in under a minute.",
-      "touches": ["The review page"],
-      "wont": ["Change what a review asks"],
-      "risk": ["A short overview can leave out something you wanted to know.", "Old reviews keep the long form."],
-      "undo": ["The old form comes back with one change."],
-      "done": ["The next review opens on the overview", "The full explanation is one tap away"],
-      "proof": "The next review, in the new form.",
-      "questions": [
-        {
-          "key": "review-length",
-          "question": "Should a review open on a short overview?",
-          "options": [
-            {"value": "short", "label": "Yes", "detail": "Each review opens on a short overview."},
-            {"value": "full", "label": "No", "detail": "Each review opens on the full explanation."}
-          ],
-          "recommended": "short",
-          "why": "The last five reviews made you read a lot before the first choice.",
-          "note": "The last 5 reviews ran 640 words before the first choice; Opus wrote 4 of them."
-        },
-        {
-          "key": "rollout",
-          "question": "Should we try this on one review before all of them?",
-          "options": [
-            {"value": "next", "label": "Yes", "detail": "Only the next review uses the new form."},
-            {"value": "all", "label": "No", "detail": "Every review switches to the new form at once."}
-          ],
-          "recommended": "next",
-          "why": "One review is enough to see if it reads well."
-        }
-      ]
+      "options": [
+        {"value": "short", "label": "Yes", "detail": "Each review opens on a short overview."},
+        {"value": "full", "label": "No", "detail": "Each review opens on the full explanation."}
+      ],
+      "recommended": "short",
+      "why": "The last five reviews made you read a lot before the first choice.",
+      "taste": true,
+      "note": "The last 5 reviews ran 640 words before the first choice; Opus wrote 4 of them."
+    },
+    {
+      "key": "rollout",
+      "question": "Should we try this on one review before all of them?",
+      "facts": ["One review is enough to see if the short form reads well."],
+      "options": [
+        {"value": "next", "label": "Yes", "detail": "Only the next review uses the new form."},
+        {"value": "all", "label": "No", "detail": "Every review switches to the new form at once."}
+      ],
+      "recommended": "next",
+      "why": "A tryout costs one review and nothing else.",
+      "taste": true
     }
   ],
-  "defaults": [{"label": "Look", "value": "The same on every review"}],
-  "builder_detail": "Implementation notes\nThe JSON payload uses schema fm-plan-board.v3. The filler escapes text before rendering HTML.\n\nVerification\nThe pre-show lint checks the first content block, the page title, and technical vocabulary. The builder writes only after all checks pass."
+  "detail": [
+    {"title": "What could go wrong", "lines": ["The short form can hide a detail on a hard review.", "A tryout on one review can look better than it is."]},
+    {"title": "How to undo it", "lines": ["The old form comes back with one change."]},
+    {"title": "Done when", "lines": ["The next review opens on the overview", "The full explanation is one tap away"]},
+    {"title": "Your words", "text": "I just want to see the choice and why"}
+  ],
+  "builder_detail": "Implementation notes\nThe JSON payload uses schema fm-plan-board.v4. The filler escapes text before rendering HTML.\n\nVerification\nThe pre-show lint checks the first content block, the page title, and technical vocabulary. The builder writes only after all checks pass."
 }

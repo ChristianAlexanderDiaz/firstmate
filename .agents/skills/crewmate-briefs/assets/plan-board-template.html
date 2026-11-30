@@ -22,24 +22,23 @@ body { margin: 0; background: var(--page); }
 .bd :where(legend) + * { clear: both; }
 .bd :where(button, textarea) { font: inherit; color: inherit; }
 .bd :where(button) { cursor: pointer; }
-.bd-opt:has(input:focus-visible), .bd button:focus-visible, .bd-more summary:focus-visible, .bd-write-box:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.bd-title, .bd-h, .bd h3, .bd legend, .bd figcaption, .bd-facts strong, .bd-words p { font-family: ui-serif, "New York", "Iowan Old Style", "Palatino Linotype", Georgia, serif; }
-.bd-page { margin: 0 auto; max-width: 720px; padding: 30px 18px 0; }
-.bd-part { min-width: 0; margin-top: 46px; }
-.bd-ask { margin-top: 0; }
-.bd-lead, .bd-plan-main, .bd-call, .bd-picks, .bd-q { min-width: 0; }
+.bd-opt:has(input:focus-visible), .bd button:focus-visible, .bd-more summary:focus-visible, .bd-write-box:focus-visible, .bd-wrong-box:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.bd-title, .bd-h, .bd h3, .bd-ask, .bd figcaption, .bd-facts strong, .bd-words p { font-family: ui-serif, "New York", "Iowan Old Style", "Palatino Linotype", Georgia, serif; }
+.bd-page { margin: 0 auto; max-width: 760px; padding: 30px 18px 0; }
+.bd-part { min-width: 0; margin-top: 44px; }
+.bd-top { margin-top: 0; }
+.bd-call, .bd-picks, .bd-q, .bd-made-main { min-width: 0; }
 
-/* 1 to 3: title, TL;DR and the one risk line, his words, the picture */
+/* The page is one column at every width, read in this order and no other: the top line, the picture, what was
+   decided for him, the questions, and one closed footer. Nothing else sits between the top line and the questions. */
+/* 1: the top line. What this is, then the bottom line. */
 .bd-title { font-size: 29px; line-height: 1.12; font-weight: 600; letter-spacing: -0.01em; text-wrap: balance; }
 .bd-id { color: var(--soft); }
-.bd-gist { margin-top: 14px; font-size: 17px; line-height: 1.5; text-wrap: pretty; }
-.bd-warn { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px 16px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 15.5px; line-height: 1.45; }
-.bd-warn b { font-weight: 650; }
-.bd-warn span { text-wrap: pretty; }
-.bd-warn-more { justify-self: start; padding: 8px 0; border: 0; background: none; font-size: 14.5px; line-height: 1.45; color: var(--soft); text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; white-space: nowrap; }
+.bd-gist { margin-top: 14px; font-size: 18px; line-height: 1.45; text-wrap: pretty; }
 .bd-words { margin-top: 26px; padding-left: 18px; border-left: 2px solid var(--ink); }
 .bd-words p { font-size: 18.5px; line-height: 1.42; text-wrap: pretty; }
 .bd-words footer { margin-top: 8px; font-size: 14px; line-height: 1.4; color: var(--soft); }
+/* 2: the picture. */
 .bd-pic { container: pic / inline-size; margin-top: 28px; padding: 20px 18px; border-radius: 18px; background: var(--wash); }
 .bd figcaption { margin-bottom: 20px; font-size: 19px; line-height: 1.25; font-weight: 600; }
 /* One frame, the same size on every board. The picture inside is drawn by hand for that ticket, 640 by 216, and
@@ -63,73 +62,38 @@ body { margin: 0; background: var(--page); }
 .bd-facts strong { font-size: 24px; line-height: 1.2; font-weight: 600; font-variant-numeric: tabular-nums; }
 .bd-facts span { margin-top: 2px; font-size: 14px; line-height: 1.4; color: var(--soft); }
 
-/* 4: what changes for him if he says go. A plain list, one change to a line, in no order. The line being read
-   gets a band; an answered line gets a tick. In this file a "step" is one line of that list. */
+/* 3: decided for him. One line and its reason to a row, and a control to say the line is wrong. */
 .bd-h { font-size: 24px; line-height: 1.2; font-weight: 600; letter-spacing: -0.005em; }
-.bd-h-n { margin-left: 12px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14.5px; font-weight: 400; letter-spacing: 0; color: var(--soft); }
+.bd-h-n { margin-left: 12px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14.5px; font-weight: 400; letter-spacing: 0; color: var(--soft); white-space: nowrap; }
 .bd-note { margin-top: 8px; max-width: 64ch; font-size: 14.5px; line-height: 1.45; color: var(--soft); }
-.bd-steps { margin-top: 18px; border-bottom: 1px solid var(--line); }
-.bd-steps > li { position: relative; display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; column-gap: 10px; row-gap: 6px; align-items: baseline; padding: 14px 0; border-top: 1px solid var(--line); scroll-margin-top: calc(var(--top, 0px) + 24px); transition: background-color 160ms ease-out, box-shadow 160ms ease-out; }
-.bd-steps > li::before { content: ""; align-self: start; width: 7px; height: 7px; margin: 0.62em 0 0 2px; border-radius: 50%; background: currentColor; }
-.bd-steps > li.is-active { background: var(--wash); box-shadow: -14px 0 0 var(--wash), 14px 0 0 var(--wash); }
-.bd-steps > li.is-active::after { content: ""; position: absolute; left: -14px; top: -1px; bottom: 0; width: 3px; background: var(--ink); }
-.bd-steps > li.is-flash { animation: bd-flash 1500ms ease-out; }
-@keyframes bd-flash { 0%, 28% { background-color: var(--accent); box-shadow: -14px 0 0 var(--accent), 14px 0 0 var(--accent); color: var(--on-accent); } }
-/* One change: one plain sentence, with no order word in front of it. */
-.bd-step-say { grid-column: 2 / -1; grid-row: 1; font-size: 16.5px; line-height: 1.45; text-wrap: pretty; }
-/* A change that waits on something else is told in a quieter voice, under a ring instead of a dot. */
-.bd-steps > li.is-waiting::before { width: 9px; height: 9px; margin-left: 1px; border: 1.5px solid var(--ring); background: transparent; }
-.bd-steps > li.is-waiting .bd-step-say { color: var(--soft); }
-.bd-steps .bd-foot { grid-column: 2 / -1; margin-top: 0; }
-.bd-steps > li.is-flash .bd-foot, .bd-steps > li.is-flash .bd-step-say { color: inherit; }
-/* The footnote: the one place for numbers, tool and model names and technical detail. Small, under a short rule,
-   so the plain sentence above it can be read alone. */
-.bd-foot { margin-top: 12px; font-size: 13px; line-height: 1.45; color: var(--soft); text-wrap: pretty; }
-.bd-foot::before { content: ""; display: block; width: 44px; height: 1px; margin-bottom: 7px; background: var(--ring); }
-/* The close of the list: what he will see. Bleeds like the active band so its mark sits under the list dots. */
-.bd-end { display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 10px; align-items: start; margin: 14px -14px 0; padding: 16px 14px; border-radius: 16px; background: var(--wash); font-size: 16.5px; line-height: 1.45; text-wrap: pretty; }
-.bd-end svg { width: 20px; height: 20px; margin-top: 2px; }
-.bd-end b { font-weight: 650; }
-.bd-step-q, .bd-q-plan { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 3px 12px; border: 1px solid var(--ring); border-radius: 999px; background: transparent; font-size: 13px; line-height: 1.4; white-space: nowrap; transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }
-.bd-step-q { grid-column: 2; grid-row: 2; justify-self: start; }
-.bd-tick { display: none; width: 12px; height: 12px; flex: none; }
-.bd-steps > li.is-picked .bd-step-q { border-color: var(--ink); }
-.bd-steps > li.is-picked .bd-tick { display: block; }
-.bd-steps > li.is-active .bd-step-q { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
-.bd-scope { display: grid; gap: 24px; margin-top: 26px; }
 .bd h3 { font-size: 18px; line-height: 1.3; font-weight: 600; }
-.bd-list ul { display: grid; gap: 8px; margin-top: 10px; }
-.bd-list li { position: relative; padding-left: 20px; font-size: 15px; line-height: 1.45; text-wrap: pretty; }
-.bd-list li::before { content: ""; position: absolute; left: 2px; top: 0.56em; width: 6px; height: 6px; border-radius: 50%; background: var(--ink); }
-.bd-wont li::before { left: 0; top: 0.68em; width: 10px; height: 2px; border-radius: 1px; background: var(--ring); }
-.bd-done li { padding-left: 26px; }
-.bd-done li::before { left: 0; top: 0.2em; width: 15px; height: 15px; border: 1.5px solid var(--ring); border-radius: 4px; background: transparent; }
+.bd-made { margin-top: 14px; border-bottom: 1px solid var(--line); }
+.bd-made-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; align-items: start; padding: 12px 0; border-top: 1px solid var(--line); }
+.bd-made-say { font-size: 16px; line-height: 1.45; text-wrap: pretty; }
+.bd-made-why { margin-top: 2px; font-size: 14px; line-height: 1.45; color: var(--soft); text-wrap: pretty; }
+/* A line the project's vision already answers shows the line it stands on. */
+.bd-cite b { margin-right: 8px; color: var(--ink); font-weight: 650; white-space: nowrap; }
+.bd-wrong { min-height: 44px; margin: -6px 0; padding: 0 4px; border: 0; background: none; font-size: 14px; line-height: 1.4; color: var(--soft); text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; white-space: nowrap; }
+.bd-made-row.is-wrong .bd-wrong { color: var(--ink); font-weight: 650; text-decoration: none; }
+.bd-made-row.is-wrong .bd-made-say { text-decoration: line-through; text-decoration-color: var(--ring); }
+.bd-wrong-box { grid-column: 1 / -1; margin-top: 10px; }
 
-/* 5 to 7: risk and undo, done-when and proof, already decided */
-.bd-safe { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; scroll-margin-top: calc(var(--top, 0px) + 8px); }
-.bd-tile { min-width: 0; padding: 20px 20px 22px; border-radius: 18px; background: var(--wash); }
-.bd-proof { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 14.5px; line-height: 1.45; color: var(--soft); }
-.bd-proof b { display: block; color: var(--ink); font-weight: 650; }
-.bd-extra { margin-top: 22px; }
-.bd-defaults { min-width: 0; scroll-margin-top: calc(var(--top, 0px) + 24px); }
-.bd-defaults dl { display: grid; margin-top: 10px; border-bottom: 1px solid var(--line); }
-.bd-defaults dl > div { display: grid; grid-template-columns: 104px minmax(0, 1fr); column-gap: 14px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 15px; line-height: 1.45; }
-.bd-defaults dt { font-weight: 650; }
-.bd-defaults dd { color: var(--soft); }
-.bd-defaults + .bd-more { margin-top: 14px; }
-.bd-more { border-radius: 14px; background: var(--wash); }
-.bd-more summary { padding: 14px 18px; font-size: 14.5px; color: var(--soft); cursor: pointer; }
-.bd-more-body { padding: 0 18px 18px; font-size: 14px; line-height: 1.5; color: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; }
-
-/* 8: the questions. Each is a quiet card; the one that matches the line being read gets the outline. */
-.bd-picks { display: grid; gap: 6px; margin-top: 12px; }
-.bd-q { position: relative; margin: 0 -16px; padding: 14px; border: 2px solid transparent; border-radius: 22px; scroll-margin-top: calc(var(--top, 0px) + 24px); transition: border-color 160ms ease-out; }
-.bd-q.is-active { border-color: var(--ink); }
-.bd legend { padding: 0 0 12px 0; font-size: 20px; line-height: 1.25; font-weight: 600; text-wrap: balance; }
-.bd-q:has(.bd-q-plan) legend { padding-right: 84px; }
+/* 4: the questions. Each card holds everything he needs to answer it: why it is his, the question, the one or
+   two facts that decide it, the answers, the recommendation and a footnote. */
+.bd-picks { display: grid; gap: 14px; margin-top: 16px; }
+.bd-q { position: relative; padding: 18px 18px 6px; border: 1px solid var(--line); border-radius: 22px; scroll-margin-top: calc(var(--top, 0px) + 24px); transition: border-color 160ms ease-out; }
+.bd-q.is-picked { border-color: var(--ink); }
+.bd legend { padding: 0 0 12px 0; }
+/* Why this one is asked at all: a matter of his taste, or a risk that waits for his own pick. */
+.bd-kind { display: inline-block; padding: 2px 10px; border: 1px solid var(--ring); border-radius: 999px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; line-height: 1.4; font-weight: 600; color: var(--soft); }
+.bd-q[data-kind="risk"] .bd-kind { border-color: var(--ink); color: var(--ink); }
+.bd-ask { display: block; margin-top: 10px; font-size: 21px; line-height: 1.25; font-weight: 600; text-wrap: balance; }
 .bd-n { margin-right: 10px; color: var(--soft); font-weight: 400; }
-.bd-q-plan { position: absolute; top: 12px; right: 14px; }
-/* Question 1 on a board whose plans differ in shape: one card per direction. Stacked on a phone; side by side
+/* The facts that decide it sit in the card, above the answers, in the ink of the question. */
+.bd-know { display: grid; gap: 6px; margin-bottom: 14px; }
+.bd-fact { position: relative; padding-left: 18px; font-size: 16px; line-height: 1.45; text-wrap: pretty; }
+.bd-fact::before { content: ""; position: absolute; left: 2px; top: 0.6em; width: 6px; height: 6px; border-radius: 50%; background: var(--ink); }
+/* Question 1 on a board with several directions: one card per direction. Stacked on a phone; side by side
    with the rows lined up (mark, name, story, risk, cost) from 620 px, so the differences read across. */
 .bd-ways { --ways: 2; }
 .bd-opt.bd-way { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 8px; align-content: start; padding: 0 14px 14px; }
@@ -141,10 +105,7 @@ body { margin: 0; background: var(--page); }
 .bd-way-row b { display: block; font-size: 12.5px; line-height: 1.4; font-weight: 650; opacity: 0.72; }
 .bd-way-why { margin-top: 10px; padding: 0 2px; font-size: 14px; line-height: 1.45; color: var(--soft); text-wrap: pretty; }
 .bd-way-why b { margin-right: 8px; color: var(--ink); font-weight: 650; }
-.bd-plan { scroll-margin-top: calc(var(--top, 0px) + 8px); }
 .bd-note b { color: var(--ink); font-weight: 650; }
-.bd-plan.is-swapped .bd-plan-main { animation: bd-swap 320ms ease-out; }
-@keyframes bd-swap { from { opacity: 0; transform: translateY(6px); } }
 .bd-opts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 /* An option tile is words plus a small pick control. Only the control is a native input, so a click on the
    words leaves a Lavish note instead of picking. The words are the answer and what happens: "Yes: ..." */
@@ -160,22 +121,42 @@ body { margin: 0; background: var(--page); }
 /* Under the options: his recommendation in one line, then the footnote. */
 .bd-mine { margin-top: 12px; padding: 0 2px; font-size: 15.5px; line-height: 1.45; text-wrap: pretty; }
 .bd-mine b, .bd-wait b { font-weight: 650; }
+/* The footnote: the one place for tool and model names, numbers with units and technical detail. Small, under a
+   short rule, so the plain words above it can be read alone. */
+.bd-foot { margin-top: 12px; padding: 0 2px; font-size: 13px; line-height: 1.45; color: var(--soft); text-wrap: pretty; }
+.bd-foot::before { content: ""; display: block; width: 44px; height: 1px; margin-bottom: 7px; background: var(--ring); }
 /* A question that waits on something else: it says so first, and its options cannot be picked yet. */
-.bd-wait { margin-bottom: 10px; padding: 11px 14px; border: 1px dashed var(--ring); border-radius: 14px; font-size: 15px; line-height: 1.45; text-wrap: pretty; }
+.bd-wait { margin-bottom: 12px; padding: 11px 14px; border: 1px dashed var(--ring); border-radius: 14px; font-size: 15px; line-height: 1.45; text-wrap: pretty; }
 .bd-q[data-wait] .bd-opt { opacity: 0.6; }
 .bd-q[data-wait] .bd-pick { cursor: default; }
-.bd-write { display: block; min-height: 44px; margin-top: 2px; padding: 10px 16px; border: 0; background: none; text-align: left; font-size: 14.5px; color: var(--soft); text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; }
-.bd-q > .bd-write { margin-bottom: -10px; }
-.bd-defaults .bd-write { padding-left: 0; }
-.bd-write-box { display: block; width: 100%; margin-top: 2px; padding: 12px 16px; border: 1px solid var(--ring); border-radius: 14px; background: var(--page); font-size: 16px; resize: vertical; }
-.bd-q > .bd-write-box { margin-top: 12px; }
-.bd-none { margin-top: 22px; }
+.bd-write { display: block; min-height: 44px; margin-top: 2px; padding: 10px 2px; border: 0; background: none; text-align: left; font-size: 14.5px; color: var(--soft); text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; }
+.bd-write-box, .bd-wrong-box { display: block; width: 100%; padding: 12px 16px; border: 1px solid var(--ring); border-radius: 14px; background: var(--page); font-size: 16px; resize: vertical; }
+.bd-q > .bd-write-box { margin: 2px 0 12px; }
+#fm-board-settled:not(:empty) { margin-top: 12px; padding: 12px 16px; border-radius: 14px; background: var(--wash); font-size: 15px; line-height: 1.45; }
+.bd-none { margin-top: 18px; }
 .bd-none-t { font-family: ui-serif, "New York", "Iowan Old Style", "Palatino Linotype", Georgia, serif; font-size: 26px; line-height: 1.2; font-weight: 600; text-wrap: balance; }
 .bd-none-d { margin-top: 10px; font-size: 15.5px; line-height: 1.45; color: var(--soft); }
-.bd-none-more { min-height: 44px; margin-top: 4px; padding: 0; border: 0; background: none; font-size: 14.5px; text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; }
+
+/* 5: the one closed footer. Everything he does not need in order to answer waits here. */
+.bd-extra { margin-top: 28px; }
+.bd-more { border-radius: 14px; background: var(--wash); }
+.bd-more summary { padding: 14px 18px; font-size: 14.5px; color: var(--soft); cursor: pointer; }
+.bd-more-body { padding: 0 18px 18px; font-size: 14.5px; line-height: 1.5; color: var(--soft); overflow-wrap: anywhere; }
+.bd-more-body h3 { margin-top: 16px; font-size: 15.5px; color: var(--ink); }
+.bd-more-body h3:first-child { margin-top: 0; }
+.bd-more-body ul { display: grid; gap: 6px; margin-top: 8px; }
+.bd-more-body li { position: relative; padding-left: 18px; }
+.bd-more-body li::before { content: ""; position: absolute; left: 2px; top: 0.62em; width: 5px; height: 5px; border-radius: 50%; background: var(--ring); }
+.bd-more-text { margin-top: 8px; white-space: pre-wrap; }
+.bd-more-body > .bd-more-text:last-child { margin-top: 16px; font-size: 14px; }
+.bd-more-body > .bd-more-text:first-child { margin-top: 0; }
+
+/* The one send stays on the bottom edge. */
+.bd-send { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; margin: 30px -18px 0; padding: 10px 18px; border-top: 1px solid var(--line); background: var(--page); }
 .bd-count { margin-right: auto; font-size: 14.5px; color: var(--soft); font-variant-numeric: tabular-nums; }
 .bd-all, .bd-jump { min-height: 44px; padding: 0; border: 0; background: none; font-size: 14.5px; text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; white-space: nowrap; }
 .bd-send-btn { min-height: 48px; padding: 0 28px; border: 0; border-radius: 14px; background: var(--accent); color: var(--on-accent); font-size: 16px; font-weight: 650; white-space: nowrap; }
+.bd.is-answering .bd-jump { display: none; }
 
 /* ---- The research brief: the answer, his question, one picture, then what we found, expect, could not check
    and will watch. Every claim is its own row. The mark says how sure: a dot was seen, a dashed ring is a guess,
@@ -205,11 +186,7 @@ body { margin: 0; background: var(--page); }
 .rb-when { font-size: 15px; line-height: 1.45; font-weight: 650; font-variant-numeric: tabular-nums; }
 .bd[data-board="research"] .bd-page { padding-bottom: 56px; }
 
-/* ---- Under 980 px (a phone): the Scroll order. One column, questions last, send bar on the bottom edge. ---- */
-.bd-answer { display: contents; }
-.bd-call { margin-top: 46px; scroll-margin-top: calc(var(--top, 0px) + 24px); }
-.bd-send { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; margin: 30px -18px 0; padding: 10px 18px; border-top: 1px solid var(--line); background: var(--page); }
-.bd.is-answering .bd-jump { display: none; }
+/* ---- Narrow and wide. The order never changes; only the type and the room around it do. ---- */
 @container bd (max-width: 520px) {
   .bd-send { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 12px; padding: 8px 18px; }
   .bd-count { grid-column: 1; grid-row: 1; align-self: end; }
@@ -217,49 +194,32 @@ body { margin: 0; background: var(--page); }
   .bd:not(.is-answering) .bd-all { display: none; }
   .bd-send-btn { grid-column: 2; grid-row: 1 / span 2; padding: 0 22px; }
 }
-
 @container bd (min-width: 620px) {
   .bd-ways { grid-template-columns: repeat(var(--ways), minmax(0, 1fr)); grid-template-rows: repeat(5, auto); row-gap: 0; }
   .bd-opt.bd-way { grid-row: span 5; grid-template-rows: subgrid; row-gap: 8px; }
 }
-
-/* ---- 980 px and wider (a laptop): Split. The brief scrolls on the left; the questions and the send stay put on the right. ---- */
 @container bd (min-width: 980px) {
-  .bd-page { display: grid; grid-template-columns: minmax(0, 1fr) minmax(430px, 41%); align-items: start; max-width: none; padding: 0; }
-  /* Three cards side by side need more room than a list of options, so a Ways board gives the pane half. */
-  .bd:has(.bd-q-way) .bd-page { grid-template-columns: minmax(0, 1fr) minmax(520px, 50%); }
-  .bd:has(.bd-q-way) .bd-call { padding-left: 30px; padding-right: 30px; }
-  .bd-part { grid-column: 1; margin-top: 0; padding: 56px 56px 0 48px; }
-  .bd-ask { padding-top: 44px; }
+  .bd-page { padding-top: 48px; }
+  .bd-part { margin-top: 52px; }
+  .bd-top { margin-top: 0; }
+  .bd-extra { margin-top: 32px; }
   .bd-title { font-size: 38px; line-height: 1.08; }
-  .bd-gist { margin-top: 16px; font-size: 18px; }
-  .bd-warn { grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; margin-top: 20px; }
-  .bd-warn-more { padding: 0; }
+  .bd-gist { margin-top: 16px; font-size: 20px; }
   .bd-words { margin-top: 30px; padding-left: 22px; }
-  .bd-pic { padding: 24px; border-radius: 20px; }
+  .bd-pic { margin-top: 32px; padding: 24px; border-radius: 20px; }
   .bd-h { font-size: 27px; }
-  .bd-steps > li { grid-template-columns: 30px minmax(0, 1fr) auto; column-gap: 12px; }
-  .bd-step-say { grid-column: 2; font-size: 17px; }
-  .bd-step-q { grid-column: 3; grid-row: 1; justify-self: end; align-self: baseline; }
-  .bd-end { grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; font-size: 17px; }
-  .bd-scope { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; margin-top: 28px; }
-  .bd-safe { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-  .bd-done { grid-column: 1 / -1; }
-  .bd-extra { padding-top: 22px; padding-bottom: 56px; }
-  .bd-done ul { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 28px; }
-  .bd-answer { grid-column: 2; grid-row: 1 / span 4; position: sticky; top: var(--top, 0px); display: flex; flex-direction: column; height: calc(100vh - var(--top, 0px)); height: calc(100dvh - var(--top, 0px)); padding: 0; background: var(--wash); }
-  .bd-call { flex: 1 1 auto; min-height: 0; margin-top: 0; overflow-y: auto; overscroll-behavior: contain; padding: 40px 34px 28px; }
-  .bd-opt, .bd-write-box { background: var(--page); }
-  .bd-opt:has(input:checked) { background: var(--accent); }
-  .bd-send { position: static; flex: none; margin: 0; padding: 12px 34px; background: transparent; }
-  .bd-jump { display: none; }
+  .bd-made-say { font-size: 16.5px; }
+  .bd-q { padding: 24px 24px 10px; }
+  .bd-ask { font-size: 23px; }
+  .bd-fact { font-size: 16.5px; }
+  .bd-opt-body { font-size: 16px; }
+  .bd-mine { font-size: 16px; }
 }
-/* A research brief that asks for a pick borrows the split above. One with nothing to pick has no right pane:
-   a single column from 980 px, and from 1160 px the answer sits beside its picture and each source beside its fact. */
+/* A research brief that asks nothing has no send bar: a single column from 980 px, and from 1160 px the answer
+   sits beside its picture and each source beside its fact. A brief that asks keeps the one column above. */
 @container bd (min-width: 980px) {
-  .bd[data-board="research-pick"] .bd-answer { grid-row: 1 / span 6; }
-  .bd[data-board="research"] .bd-page { display: block; max-width: 808px; padding: 44px 48px 72px; }
-  .bd[data-board="research"] .bd-part { margin-top: 54px; padding: 0; }
+  .bd[data-board="research"] .bd-page { max-width: 808px; padding: 44px 48px 72px; }
+  .bd[data-board="research"] .bd-part { margin-top: 54px; }
   .bd[data-board="research"] .rb-top { margin-top: 0; }
   .bd[data-board="research"] .bd-extra { margin-top: 28px; }
   .rb-top .bd-title { font-size: 23px; }
@@ -319,152 +279,63 @@ window.fmPlanBoard = {
   "use strict";
   var board = document.querySelector(".bd");
   var count = board.querySelector(".bd-count");
-  var pane = board.querySelector(".bd-answer");
+  var send = board.querySelector(".bd-send-btn");
   var calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   function glide() { return calm ? "auto" : "smooth"; }
 
-  /* True when the questions sit in their own pane on the right (a laptop). False in the one-column order. */
-  function split() { return !!pane && window.getComputedStyle(pane).position === "sticky"; }
-  function stepOf(q) { return board.querySelector('.bd-steps li[data-q="' + q + '"]'); }
-  function questionOf(q) { return board.querySelector('.bd-q[data-i="' + q + '"]'); }
-
-  /* One step and its question are "active" at a time: the pair being read, clicked or answered. */
-  function activate(q) {
-    board.querySelectorAll(".bd-steps li[data-q]").forEach(function (step) { step.classList.toggle("is-active", Number(step.dataset.q) === q); });
-    board.querySelectorAll(".bd-q").forEach(function (node) { node.classList.toggle("is-active", Number(node.dataset.i) === q); });
-  }
-  /* While the page is moving because of a click, reading-follow keeps its hands off. */
-  var followHold = 0;
-  var followLine;
-  function hold() { followHold = Date.now() + 900; }
-  /* Bring a question to the top of the right pane. Only the pane moves, never the reading column. */
-  function showQuestion(q) {
-    var node = questionOf(q);
-    if (!split()) { hold(); node.scrollIntoView({ block: "center", behavior: glide() }); return; }
-    var pane = board.querySelector(".bd-call");
-    var top = pane.scrollTop + node.getBoundingClientRect().top - pane.getBoundingClientRect().top - 18;
-    pane.scrollTo({ top: Math.max(0, top), behavior: glide() });
-  }
-  function flash(step) {
-    step.classList.remove("is-flash");
-    void step.offsetWidth;
-    step.classList.add("is-flash");
-    window.clearTimeout(step.flashTimer);
-    step.flashTimer = window.setTimeout(function () { step.classList.remove("is-flash"); }, 1600);
-  }
-
-  /* Reading-follow. The reading line starts a quarter of the way down the window and drifts to 70% by the
-     end of the page, so every step crosses it. When a step with a question crosses the line, that question
-     comes to the top of the right pane. */
-  function follow() {
-    if (!split()) return;
-    var box = board.getBoundingClientRect();
-    var tall = window.innerHeight;
-    var travel = box.height - tall;
-    var done = travel > 0 ? Math.min(1, Math.max(0, -box.top / travel)) : 0;
-    var line = tall * (0.25 + 0.45 * done);
-    var hit = null;
-    board.querySelectorAll(".bd-steps li[data-q]").forEach(function (step) {
-      var row = step.getBoundingClientRect();
-      if (row.top <= line && line < row.bottom) hit = Number(step.dataset.q);
-    });
-    if (hit === followLine) return;
-    followLine = hit;
-    if (hit === null || Date.now() < followHold) return;
-    activate(hit);
-    showQuestion(hit);
-  }
-  /* Pointing follows too: rest the pointer on a step and its question comes up. Only a pointer that really
-     moved counts, so a page scrolling under a still pointer changes nothing. */
-  var lastPoint = "";
-  var pointTimer = 0;
-  board.addEventListener("mousemove", function (event) {
-    var point = event.clientX + "," + event.clientY;
-    if (point === lastPoint) return;
-    lastPoint = point;
-    var step = event.target.closest(".bd-steps li[data-q]");
-    window.clearTimeout(pointTimer);
-    if (!step || !split() || step.classList.contains("is-active")) return;
-    pointTimer = window.setTimeout(function () {
-      activate(Number(step.dataset.q));
-      showQuestion(Number(step.dataset.q));
-    }, 140);
-  });
-  var queued = false;
-  function onScroll() {
-    if (queued) return;
-    queued = true;
-    window.requestAnimationFrame(function () { queued = false; follow(); });
-  }
-  window.addEventListener("scroll", onScroll, { passive: true });
-  window.addEventListener("resize", onScroll);
-
-  /* A board with several plans holds one per direction. Show the one that was picked; hide the rest. */
+  /* A board with several directions holds one set of questions per direction. Show the picked one; hide the rest. */
   function setWay(id) {
     board.querySelectorAll("[data-way]").forEach(function (node) { node.hidden = node.dataset.way !== id; });
-    var plan = board.querySelector(".bd-plan:not([hidden])");
-    plan.classList.remove("is-swapped");
-    void plan.offsetWidth;
-    plan.classList.add("is-swapped");
-    followLine = undefined;
   }
-  /* Keep the list in step with the picks: a line says what its question's picked answer says. A question that
-     waits on something else is not his to pick yet, so it is counted apart. */
+  function written(box) { return box && !box.hidden ? box.value.trim() : ""; }
+  /* Count what he has answered. A question that waits on something else is not his to pick yet, so it is counted
+     apart, and a decided line he marked wrong is counted beside the picks. */
   function refresh() {
     var way = board.querySelector(".bd-q-way input:checked");
-    if (way && board.querySelector(".bd-plan:not([hidden])").dataset.way !== way.value) setWay(way.value);
+    if (way) setWay(way.value);
+    if (!count) return;
     var questions = board.querySelectorAll(".bd-q:not([hidden])");
     var done = 0;
     var waiting = 0;
     questions.forEach(function (q) {
-      var box = q.querySelector(".bd-write-box");
-      var checked = q.querySelector("input:checked");
-      var words = !box.hidden && box.value.trim();
+      var words = written(q.querySelector(".bd-write-box"));
       var waits = q.hasAttribute("data-wait") && !words;
+      var picked = !waits && !!(q.querySelector("input:checked") || words);
       if (waits) waiting += 1;
-      else if (checked || words) done += 1;
-      var step = stepOf(Number(q.dataset.i));
-      if (!step) return;
-      var text = words ? "This one follows what you wrote for question " + q.querySelector(".bd-n").textContent + "."
-        : checked ? checked.dataset.say : step.dataset.say;
-      var line = step.querySelector(".bd-step-text");
-      if (line.textContent !== text) { line.textContent = text; flash(step); }
-      step.classList.toggle("is-waiting", waits);
-      step.classList.toggle("is-picked", !waits && !!(checked || words));
+      else if (picked) done += 1;
+      q.classList.toggle("is-picked", picked);
     });
-    if (!questions.length) return;
-    count.textContent = done + " of " + (questions.length - waiting) + " picked";
-    board.querySelector(".bd-h-n").textContent = questions.length + (questions.length === 1 ? " question" : " questions") + (waiting ? ", " + waiting + " on hold" : "");
+    var wrong = board.querySelectorAll(".bd-made-row.is-wrong").length;
+    var marked = wrong ? wrong + " marked wrong" : "";
+    if (!questions.length) {
+      count.textContent = marked || "Nothing to decide";
+      send.textContent = wrong ? "Send" : "Say go";
+      return;
+    }
+    count.textContent = done + " of " + (questions.length - waiting) + " picked" + (marked ? ", " + marked : "");
+    board.querySelector(".bd-call .bd-h-n").textContent = questions.length + (questions.length === 1 ? " question" : " questions") + (waiting ? ", " + waiting + " on hold" : "");
   }
-  function answered(event) {
-    refresh();
-    var q = event.target.closest(".bd-q");
-    if (!q) return;
-    var i = Number(q.dataset.i);
-    activate(i);
-    var step = stepOf(i);
-    if (event.type === "change" && step) flash(step);
-  }
-  board.addEventListener("change", answered);
-  board.addEventListener("input", answered);
+  board.addEventListener("change", refresh);
+  board.addEventListener("input", refresh);
 
-  /* Every answer on the board, ready to send: the picks, the written answers, and a change to a default. */
+  /* Every answer on the board, ready to send: the picks, the written answers, and each decided line he marked
+     wrong. A board with nothing to decide sends "go", unless he marked a line wrong instead. */
   function answers() {
     var list = [];
     board.querySelectorAll(".bd-q:not([hidden])").forEach(function (q) {
       var checked = q.querySelector("input:checked");
-      var box = q.querySelector(".bd-write-box");
-      var note = box.hidden ? "" : box.value.trim();
+      var note = written(q.querySelector(".bd-write-box"));
       if (!checked && !note) return;
       list.push({ question: q.dataset.lavishQuestion, title: q.querySelector(".bd-qt").textContent.trim(),
         selection: checked ? checked.value : "", note: note, element: q });
     });
+    var wrong = board.querySelectorAll(".bd-made-row.is-wrong");
     var none = board.querySelector(".bd-none");
-    if (none) list.push({ question: "go", title: "Nothing to decide", selection: "go", note: "", element: none });
-    var change = board.querySelector(".bd-defaults .bd-write-box");
-    if (change && !change.hidden && change.value.trim()) {
-      list.push({ question: "defaults", title: "Already decided, change one", selection: "", note: change.value.trim(), element: change.closest(".bd-defaults") });
-    }
+    if (none && !wrong.length) list.push({ question: "go", title: "Nothing to decide", selection: "go", note: "", element: none });
+    wrong.forEach(function (row) {
+      list.push({ question: row.dataset.lavishQuestion, title: row.querySelector(".bd-made-say").textContent.trim(),
+        selection: "wrong", note: written(row.querySelector(".bd-wrong-box")), element: row });
+    });
     return list;
   }
   board.addEventListener("click", function (event) {
@@ -472,23 +343,21 @@ window.fmPlanBoard = {
     if (!button) return;
     var kind = button.classList;
     if (kind.contains("bd-write")) {
-      var box = button.closest(".bd-q, .bd-defaults").querySelector(".bd-write-box");
+      var box = button.closest(".bd-q").querySelector(".bd-write-box");
       box.hidden = !box.hidden;
       button.setAttribute("aria-expanded", String(!box.hidden));
       if (!box.hidden) box.focus();
       refresh();
-    } else if (kind.contains("bd-step-q")) {
-      activate(Number(button.dataset.q));
-      showQuestion(Number(button.dataset.q));
-    } else if (kind.contains("bd-q-plan")) {
-      hold();
-      board.querySelector(".bd-plan:not([hidden])").scrollIntoView({ block: "start", behavior: glide() });
-    } else if (kind.contains("bd-warn-more")) {
-      hold();
-      board.querySelector(".bd-safe:not([hidden])").scrollIntoView({ block: "start", behavior: glide() });
-    } else if (kind.contains("bd-none-more")) {
-      hold();
-      board.querySelector(".bd-extra").scrollIntoView({ block: "start", behavior: glide() });
+    } else if (kind.contains("bd-wrong")) {
+      /* Mark a decided line wrong, and open a box for what it should be. A second press takes the mark back. */
+      var row = button.closest(".bd-made-row");
+      var marked = row.classList.toggle("is-wrong");
+      var words = row.querySelector(".bd-wrong-box");
+      button.setAttribute("aria-pressed", String(marked));
+      button.textContent = marked ? "Marked wrong" : "Wrong?";
+      words.hidden = !marked;
+      if (marked) words.focus();
+      refresh();
     } else if (kind.contains("bd-jump")) {
       board.querySelector(".bd-call").scrollIntoView({ block: "start", behavior: glide() });
     } else if (kind.contains("bd-all")) {
@@ -500,16 +369,15 @@ window.fmPlanBoard = {
       }
       /* Only a question he has not answered takes the recommended pick, so an answer he gave is never undone. */
       board.querySelectorAll(".bd-q:not([hidden]):not(.bd-q-way):not([data-wait])").forEach(function (q) {
-        var box = q.querySelector(".bd-write-box");
         var pick = q.querySelector("input[data-rec]");
-        if (pick && !q.querySelector("input:checked") && !(!box.hidden && box.value.trim())) pick.checked = true;
+        if (pick && !q.querySelector("input:checked") && !written(q.querySelector(".bd-write-box"))) pick.checked = true;
       });
       refresh();
     } else if (kind.contains("bd-send-btn")) {
       count.textContent = window.fmPlanBoard.send(window.lavish, answers()).message;
     }
   });
-  /* One-column order: hide "See the questions" once they are on screen. */
+  /* Hide "See the questions" once they are on screen. */
   var picks = board.querySelector(".bd-picks");
   if (window.IntersectionObserver && picks) {
     new IntersectionObserver(function (entries) {
@@ -540,7 +408,6 @@ window.fmPlanBoard = {
     });
   }
   refresh();
-  follow();
 })();
 </script>
 </body>

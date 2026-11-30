@@ -67,16 +67,17 @@ console.log('ok - generated board queues versioned choices and enforces the answ
 
 // One send carries every answer, each under its own key, and a bad answer holds the whole send back.
 sends = 0;
-const all = send([['direction', 'overview', ''], ['review-length', 'short', ''], ['defaults', '', 'use list price'], ['go', 'go', '']]);
+const all = send([['direction', 'overview', ''], ['review-length', 'short', ''], ['decided.look', 'wrong', 'use list price'], ['go', 'go', '']]);
 assert.strictEqual(all.sent, 4);
 assert.strictEqual(all.message, 'Sent.');
 assert.strictEqual(sends, 1);
 const batch = queued.slice(3);
 assert.strictEqual(new Set(batch.map(item => item.context.data.submission)).size, 1);
 assert.notStrictEqual(batch[0].context.data.submission, queued[0].context.data.submission);
-assert.deepStrictEqual(batch.map(item => item.context.data.question), ['direction', 'review-length', 'defaults', 'go']);
+assert.deepStrictEqual(batch.map(item => item.context.data.question), ['direction', 'review-length', 'decided.look', 'go']);
 checkReader(batch[0], 'direction', 'overview', 'overview');
-checkReader(batch[2], 'defaults', 'use list price', 'use list price');
+// A decided line he marked wrong reads back under its own key, with his words beside the mark.
+checkReader(batch[2], 'decided.look', 'wrong', 'wrong - use list price');
 checkReader(batch[3], 'go', 'go', 'go');
 assert.strictEqual(send([['review-length', 'short', ''], ['rollout', '', 'reconcile']]).sent, 0);
 assert.strictEqual(queued.length, 7);

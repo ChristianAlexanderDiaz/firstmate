@@ -1087,6 +1087,16 @@ test_ship_and_scout_teach_validation_round_pause() {
       "$kind brief did not require lint before showing a plan board"
     assert_grep 'fifth-grade reading level' "$brief" \
       "$kind brief did not tell workers to write decision boards in plain language"
+    assert_grep 'write the one or two facts that decide a question into that question' "$brief" \
+      "$kind brief did not tell workers to put each reason inside its question"
+    assert_grep 'refuses a board with a long middle section' "$brief" \
+      "$kind brief did not name the long-middle lint"
+    assert_grep 'Settle what the vision answers by citing its line' "$brief" \
+      "$kind brief did not tell workers to settle vision-answered choices instead of asking"
+    assert_grep 'list both on the board as decided' "$brief" \
+      "$kind brief did not tell workers to decide obvious calls and list them"
+    assert_grep 'a decided call is never asked again' "$brief" \
+      "$kind brief did not forbid asking a decided call a second time"
     assert_grep "your own validation round, which you declare once just before its blocking hold" "$brief" \
       "$kind brief did not teach workers to declare their validation-round wait before holding it"
     assert_grep "append \`paused:\` once just before its first blocking command, then stay in the command" "$brief" \
