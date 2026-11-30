@@ -617,6 +617,7 @@ class Budget:
         self.battery_last_uptime = None
         self.swap_bad = 0
         self.reason = "starting: reconciliation and recovery hysteresis required"
+        self.priority_hold = None
         self.telemetry = None
         self.portable = True
         self.metrics = collections.deque(maxlen=900)
@@ -1121,7 +1122,8 @@ class Budget:
         self.cpu_observations = {token: value for token, value in self.cpu_observations.items()
                                  if token in self.data["leases"]}
 
-    def headroom_allows(self, request, excluding=None):
+    def headroom_allows(self, request, excluding=None, extra_memory=0, memory_only=False):
+        # extra_memory counts a reservation about to be admitted ahead of request.
         if self.config.get("policyMode", "shadow") != "on":
             return True
         if not self.host or not self.telemetry:
@@ -1146,20 +1148,25 @@ class Budget:
                 pending += max(0, lease["memoryMiB"] - rss)
             if lease["class"] != "worker" and not lease.get("idleCPU"):
                 cpu += lease.get("cpuWorkers", 1)
-        if free - 100 * (pending + candidate) / self.host["memoryMiB"] < 30:
+        if free - 100 * (pending + extra_memory + candidate) / self.host["memoryMiB"] < 30:
             return False
-        if request["class"] == "worker":
+        if memory_only or request["class"] == "worker":
             return True
         load = self.host["load1"]
         return (math.isfinite(load) and
                 max(load, cpu) + self.cpu_workers() <= max(0, self.host["cores"] - 2))
 
-    def class_allowed(self, kind, excluding=None):
+    def class_policy_allows(self, kind):
+        # Level gates only; contention with running leases is class_allowed's.
         if not self.heavy_slots():
             return False
+        return not (self.config.get("policyMode", "shadow") == "on" and
+                    self.decision["smallOnly"] and kind not in SMALL_CLASSES)
+
+    def class_allowed(self, kind, excluding=None):
+        if not self.class_policy_allows(kind):
+            return False
         if self.config.get("policyMode", "shadow") == "on":
-            if self.decision["smallOnly"] and kind not in SMALL_CLASSES:
-                return False
             if any(l["class"] != "worker" and (kind == "exclusive" or l["class"] == "exclusive")
                     for token, l in self.data["leases"].items() if token != excluding):
                 return False
@@ -1179,35 +1186,62 @@ class Budget:
             return self.decision["cpuWorkers"] if self.decision else 0
         return 1 if self.portable else 2
 
+    def memory_fits(self, request, extra):
+        """Whether request still fits memory once extra MiB is admitted ahead of it."""
+        if self.config.get("policyMode", "shadow") != "on":
+            reserved = sum(l["memoryMiB"] for l in self.data["leases"].values())
+            return reserved + extra + request["memoryMiB"] <= self.config["memoryMiB"]
+        return self.headroom_allows(request, extra_memory=extra, memory_only=True)
+
+    def admissible(self, request):
+        leases = self.data["leases"]
+        worker = request["class"] == "worker"
+        if not worker and not self.class_allowed(request["class"]):
+            return False
+        active_heavy = sum(l["class"] != "worker" for l in leases.values())
+        resident = sum(l["class"] == "worker" for l in leases.values())
+        memory = sum(l["memoryMiB"] for l in leases.values())
+        adaptive = self.config.get("policyMode", "shadow") == "on"
+        if (worker and resident >= self.config["maxResidentWorkers"]) or (not worker and active_heavy >= self.heavy_slots()) or (not adaptive and memory + request["memoryMiB"] > self.config["memoryMiB"]):
+            return False
+        if not self.headroom_allows(request):
+            return False
+        if adaptive and not worker and time.monotonic() - self.last_admission < 30:
+            return False
+        # Resident CLIs need their own admission check even without compute.
+        if worker:
+            if adaptive:
+                return bool(self.decision and self.decision["workersAllowed"])
+            if (self.telemetry is None or self.telemetry["memory"]["pressure"] not in ("normal", "warning") or self.reason not in ("ready", MEMORY_WARNING, "battery below 30% admission reserve") and not self.reason.startswith("recovery hysteresis")):
+                return False
+        return True
+
     def admit(self):
         leases = self.data["leases"]
-        # Scan for work that fits; queued reservations do not consume capacity
-        # or prevent another class from using its independently available cap.
-        for request in list(self.data["queue"]):
+        # Scan priority requests first, FIFO within each group. Otherwise
+        # queued reservations do not consume capacity or prevent another class
+        # from using its independently available cap. The first waiting
+        # priority request the level policy could admit holds the next heavy
+        # start and the memory it needs: later non-priority heavy requests wait,
+        # and a worker waits if its reservation would leave that request short.
+        # A request above the memory cap or outside the current level's classes
+        # holds nothing, so it cannot starve other work. Running leases are
+        # never touched.
+        protected = None
+        for request in sorted(self.data["queue"], key=lambda r: not r.get("priority")):
             worker = request["class"] == "worker"
             if request.get("automaticReservation"):
                 request["memoryMiB"] = self.reservation(request["class"])
             if request["memoryMiB"] > self.config["memoryMiB"]:
                 continue
-            if not worker and not self.class_allowed(request["class"]):
+            if protected is not None and not request.get("priority") and (
+                    not worker or not self.memory_fits(protected, request["memoryMiB"])):
                 continue
-            active_heavy = sum(l["class"] != "worker" for l in leases.values())
-            resident = sum(l["class"] == "worker" for l in leases.values())
-            memory = sum(l["memoryMiB"] for l in leases.values())
-            adaptive = self.config.get("policyMode", "shadow") == "on"
-            if (worker and resident >= self.config["maxResidentWorkers"]) or (not worker and active_heavy >= self.heavy_slots()) or (not adaptive and memory + request["memoryMiB"] > self.config["memoryMiB"]):
+            if not self.admissible(request):
+                if (protected is None and request.get("priority") and not worker and
+                        self.class_policy_allows(request["class"])):
+                    protected = request
                 continue
-            if not self.headroom_allows(request):
-                continue
-            if adaptive and not worker and time.monotonic() - self.last_admission < 30:
-                continue
-            # Resident CLIs need their own admission check even without compute.
-            if worker:
-                if self.config.get("policyMode", "shadow") == "on":
-                    if not self.decision or not self.decision["workersAllowed"]:
-                        continue
-                elif (self.telemetry is None or self.telemetry["memory"]["pressure"] not in ("normal", "warning") or self.reason not in ("ready", MEMORY_WARNING, "battery below 30% admission reserve") and not self.reason.startswith("recovery hysteresis")):
-                    continue
             lease = dict(request, acquired=time.monotonic(), heartbeat=time.monotonic(),
                          cpuWorkers=self.cpu_workers())
             leases[request["token"]] = lease
@@ -1217,6 +1251,7 @@ class Budget:
                 self.data["lastAdmission"] = self.last_admission
                 self.data["admissionBoot"] = boot_id()
             self.save()  # Reservation reaches durable storage before response.
+        self.priority_hold = protected
         self.notify_stuck()
 
     def notify_stuck(self):
@@ -1240,7 +1275,11 @@ class Budget:
                 continue
             names = "; ".join(f"pid={owner['pid']} task={l.get('task', 'unknown')} class={l['class']}"
                 for l in holders for owner in ([l["group"], *l.get("browserGroups", [])]
-                    if l.get("group") else [l["controller"]])) or "none (admission policy: " + self.reason + ")"
+                    if l.get("group") else [l["controller"]]))
+            hold = self.priority_hold
+            if hold is not None and not request.get("priority"):
+                names = "; ".join(filter(None, [names, f"queued priority request={hold['token']} task={hold['task']} class={hold['class']}"]))
+            names = names or "none (admission policy: " + self.reason + ")"
             cause = "self-held lease" if self_held else "queue wait exceeded 10 minutes"
             reason = (f"request={request['token']} task={request['task']} class={request['class']} "
                 f"waited={int(waited)}s: {cause}; holder: {names}")
@@ -1387,10 +1426,13 @@ class Budget:
                 memory = minimum if memory is None else memory
                 if type(memory) is not int or not minimum <= memory <= self.config["memoryMiB"]:
                     raise Refusal("invalid or oversized reservation")
+                priority = request.get("priority", False)
+                if type(priority) is not bool or priority and kind == "worker":
+                    raise Refusal("priority applies only to compute classes")
                 self.data["queue"].append({"token": token, "controller": controller,
                     "parent": parent, "class": kind, "memoryMiB": memory,
                     "automaticReservation": request.get("memoryMiB") is None,
-                    "restartProtocol": request.get("restartProtocol", 0),
+                    "priority": priority, "restartProtocol": request.get("restartProtocol", 0),
                     "task": request.get("task", "ad-hoc"), "queued": time.monotonic()})
             elif existing["controller"] != controller:
                 raise Refusal("nonce belongs to another controller")
@@ -1754,7 +1796,7 @@ def tool_job(args, name, config, digest):
         kind = "browser"
     args.argv = [args.executable, *argv]
     args.resource_class, args.memory_mib = kind, None
-    args.manifest, args.wait_seconds = None, 0
+    args.manifest, args.wait_seconds, args.priority = None, 0, False
     args.task = os.environ.get("FM_TASK_ID", "ad-hoc")
     return run_job(args, name, config, digest)
 
@@ -2027,6 +2069,8 @@ def run_job(args, config_name, config, digest):
     if args.manifest:
         validate_manifest(args.manifest, command, args.task)
     kind = args.resource_class
+    if args.priority and kind == "worker":
+        raise Refusal("priority applies only to compute classes")
     memory = args.memory_mib
     if memory is None and config.get("policyMode", "shadow") == "shadow":
         memory = CLASSES[kind]  # Also understood by owners predating level policy.
@@ -2069,7 +2113,7 @@ def run_job(args, config_name, config, digest):
                     print("fm-resource-run: held: queue deadline reached; retry later", file=sys.stderr)
                 return 130 if interrupted else 75
             result = request(op="acquire", token=token, controller=owner, parent=parent,
-                **{"class": kind, "memoryMiB": memory, "task": args.task})
+                priority=args.priority, **{"class": kind, "memoryMiB": memory, "task": args.task})
             if interrupted or deadline and time.monotonic() >= deadline:
                 raise InterruptedError("budget wait cancelled")
             if result["state"] == "leased":
@@ -2305,6 +2349,8 @@ def parser():
     q.add_argument("--task", default=os.environ.get("FM_TASK_ID", "ad-hoc"))
     q.add_argument("--manifest")
     q.add_argument("--wait-seconds", type=float, default=0, help="queue deadline; exit 75 on expiry, 0 waits indefinitely")
+    q.add_argument("--priority", action="store_true",
+        help="compute classes only, for merge-gating check jobs: the owner considers queued priority requests first (FIFO among them). While one waits, non-priority compute stays queued and a worker lease stays queued if its reservation would leave that request short of memory, unless the request exceeds memoryMiB or its class is outside the current level. Every limit and gate still applies; running leases are never preempted")
     q.add_argument("argv", nargs=argparse.REMAINDER)
     return p
 
