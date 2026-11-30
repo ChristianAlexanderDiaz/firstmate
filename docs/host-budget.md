@@ -74,7 +74,7 @@ bin/fm-resource-run run --class browser -- ./task-owned-browser-and-server.sh
 bin/fm-resource-stage.sh -- ./unknown-local-validation.sh
 ```
 
-Queue holds and delayed owner replies keep commands waiting; `bin/fm-resource-run run --help` owns interruption and optional queue-deadline behavior.
+Queue holds and delayed owner replies keep commands waiting; `bin/fm-resource-run run --help` owns interruption, optional queue-deadline behavior, and `--priority` admission for merge-gating check jobs.
 
 When configured, worker dispatch validates a restore manifest before starting the model CLI, reserves resident CLI memory separately from compute, and supplies task-owned PATH adapters for common package, compiler, graph, browser and Nix entry points.
 The wrapper surrounds the existing launch command after account resolution and before backend delivery, so it applies to every harness and runtime backend without driving their lifecycle.
@@ -203,7 +203,7 @@ During shadow observation, heavy and exclusive jobs remain held under warning pr
 A closed lid holds new compute and resident workers on battery, UPS or draining AC; steady AC permits admission subject to the other telemetry checks.
 A missing or non-boolean lid reading still holds admission.
 A closed lid on battery, UPS or draining AC cancels running heavy leases through the ordinary SIGTERM then SIGKILL path after `graceSeconds`, leaving resident worker leases running.
-The queue admits requests that fit the available capacity without reserving memory for waiting requests, so a queued exclusive job cannot block workers or smaller compute jobs behind it.
+The queue admits requests that fit the available capacity without reserving memory for waiting non-priority requests, so a queued ordinary exclusive job cannot block workers or smaller compute jobs behind it; a waiting `--priority` request is the one exception, under the rule `bin/fm-resource-run run --help` owns.
 Reconciliation drops queued requests whose controller identity is dead or whose controller was reparented to process 1 after it started waiting; such a controller cannot queue again.
 A controller whose parent was already process 1 when it first asked, such as one started by launchd, is admitted normally.
 A request from a client or ledger that predates parent tracking records the controller's observed parent when the owner first sees it, so only a later transition to process 1 drops it.

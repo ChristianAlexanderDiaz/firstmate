@@ -230,9 +230,10 @@ class ResourceTests(unittest.TestCase):
         except (OSError, ValueError, resource.Refusal):
             return {"reason": "not ready"}
 
-    def job(self, code, kind="test", wait=0, env=None):
+    def job(self, code, kind="test", wait=0, env=None, priority=False):
         child = subprocess.Popen([CLI, "--config", str(self.root / "config.json"), "run",
-            "--class", kind, "--wait-seconds", str(wait), "--", "/bin/sh", "-c", code],
+            "--class", kind, "--wait-seconds", str(wait), *(["--priority"] if priority else []),
+            "--", "/bin/sh", "-c", code],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.children.append(child)
         return child
@@ -845,6 +846,30 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         job.communicate(timeout=12)
         self.assertEqual(job.returncode, 0)
         self.assertEqual(started.read_text().splitlines(), ["started"])
+
+    def test_priority_check_job_starts_before_earlier_queued_job(self):
+        marker = self.root / "finish"
+        order = self.root / "order"
+        holder = self.job(f'while [ ! -e {marker} ]; do sleep 0.1; done')
+        held = wait_for(lambda: next((l for l in self.status().get("leases", {}).values()
+                                     if l.get("group")), None))
+        plain = self.job(f'echo plain >> {order}')
+        wait_for(lambda: len(self.status().get("queue", [])) == 1)
+        check = self.job(f'echo priority >> {order}', priority=True)
+        queue = wait_for(lambda: len(self.status().get("queue", [])) == 2 and self.status()["queue"])
+        self.assertEqual([q["priority"] for q in queue], [False, True])
+        self.assertEqual(self.status()["leases"][held["token"]], held)
+        marker.touch()
+        for child in (holder, check, plain):
+            child.communicate(timeout=12)
+            self.assertEqual(child.returncode, 0)
+        self.assertEqual(order.read_text().splitlines(), ["priority", "plain"])
+
+    def test_worker_class_cannot_request_priority(self):
+        result = self.call("run", "--class", "worker", "--priority", "--", "/usr/bin/true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("priority applies only to compute classes", result.stderr)
+        self.assertFalse(self.status().get("queue"))
 
     def test_install_exec_preserves_socket_lock_and_live_lease_then_activates(self):
         marker = self.root / "finish"
@@ -3187,6 +3212,98 @@ class LevelOwnerTests(unittest.TestCase):
         self.assertEqual(self.budget.data["leases"][token]["reservationUpdated"], increased)
         self.step(92)
         self.assertTrue(any(l["class"] == "browser" for l in self.budget.data["leases"].values()))
+
+    def fill_heavy_slots(self):
+        tokens = []
+        for _ in range(2):
+            token, state = self.acquire("build")
+            self.assertEqual(state, "leased")
+            tokens.append(token)
+            self.step(30)
+        return tokens
+
+    def test_priority_request_is_admitted_ahead_of_earlier_request(self):
+        first, second = self.fill_heavy_slots()
+        plain, state = self.acquire("test")
+        self.assertEqual(state, "queued")
+        check, state = self.acquire("test", priority=True)
+        self.assertEqual(state, "queued")
+        running = copy.deepcopy(self.budget.data["leases"][second])
+        self.request("release", token=first)
+        self.step(30)
+        leases = self.request("status")["leases"]
+        self.assertIn(check, leases)
+        self.assertTrue(leases[check]["priority"])
+        self.assertNotIn(plain, leases)
+        self.assertEqual(self.budget.data["leases"][second], running)
+
+    def test_waiting_priority_request_holds_heavy_start_but_not_running_leases(self):
+        self.config["maxHeavyJobs"] = 3
+        self.step()
+        tokens = self.fill_heavy_slots()
+        exclusive, state = self.acquire("exclusive", priority=True)
+        self.assertEqual(state, "queued")
+        plain, state = self.acquire("test")
+        self.assertEqual(state, "queued")
+        self.step(30)
+        self.assertNotIn(plain, self.request("status")["leases"])
+        self.assertEqual(sorted(self.budget.data["leases"]), sorted(tokens))
+        # Fixture leases share one controller, so the held request reports at once.
+        self.assertIn(f"queued priority request={exclusive}", json.dumps(self.budget.data["events"]))
+        for token in tokens:
+            self.request("release", token=token)
+        self.step(30)
+        self.assertEqual(list(self.request("status")["leases"]), [exclusive])
+
+    def test_worker_waits_when_it_would_take_priority_memory(self):
+        self.fill_heavy_slots()
+        self.step(62)  # Running reservations are resident; only free memory counts.
+        check, state = self.acquire("test", priority=True)
+        self.assertEqual(state, "queued")
+        # 1024 MiB of 32768 leaves 30.875% free; another 512 MiB would not.
+        self.sample["memory"]["freePercent"] = 34
+        self.step()
+        worker, state = self.acquire("worker")
+        self.assertEqual(state, "queued")
+        self.request("cancel-queued", token=check)
+        self.step()
+        self.assertIn(worker, self.request("status")["leases"])
+
+    def test_worker_is_admitted_when_priority_memory_still_fits(self):
+        self.fill_heavy_slots()
+        check, state = self.acquire("test", priority=True)
+        self.assertEqual(state, "queued")
+        worker, state = self.acquire("worker")
+        self.assertEqual(state, "leased")
+        self.assertIn(check, [q["token"] for q in self.request("status")["queue"]])
+
+    def test_oversize_priority_request_does_not_block_others(self):
+        token, state = self.acquire("test")
+        self.assertEqual(state, "leased")
+        check, state = self.acquire("test", priority=True)
+        self.assertEqual(state, "queued")
+        self.bind_nested(token, 9216)
+        self.step(32)
+        status = self.request("status")
+        self.assertEqual(status["reservationsMiB"]["test"], 11520)
+        self.assertIn(check, [q["token"] for q in status["queue"]])
+        self.assertEqual(self.acquire("graph")[1], "leased")
+        self.assertEqual(self.acquire("worker")[1], "leased")
+
+    def test_priority_class_outside_level_does_not_block_others(self):
+        self.sample["memory"]["pressure"] = "warning"
+        self.step(30)
+        self.assertTrue(self.budget.decision["smallOnly"])
+        build, state = self.acquire("build", priority=True)
+        self.assertEqual(state, "queued")
+        self.assertEqual(self.acquire("test")[1], "leased")
+        self.assertIn(build, [q["token"] for q in self.request("status")["queue"]])
+
+    def test_priority_is_refused_for_worker_leases(self):
+        with self.assertRaisesRegex(resource.Refusal, "priority applies only to compute classes"):
+            self.acquire("worker", priority=True)
+        with self.assertRaisesRegex(resource.Refusal, "priority applies only to compute classes"):
+            self.acquire("test", priority="yes")
 
     def test_exclusive_jobs_exclude_all_other_heavy_classes(self):
         for kind in ("test", "graph", "browser", "build", "exclusive"):
