@@ -1949,12 +1949,8 @@ confirm_launched_runners() {  # <source-id><TAB><registration-identity><TAB><lau
       rest=${entry#*$'\t'}
       identity=${rest%%$'\t'*}
       before=${rest#*$'\t'}
-      state=1
-      if fm_procevent_source_lock_try_acquire "$id"; then
-        fm_procevent_claim_state_locked "$id"
-        state=$?
-        fm_procevent_source_lock_release "$id"
-      fi
+      state=0
+      fm_procevent_claim_state_observe "$id" || state=$?
       if [ "$state" -eq 0 ]; then
         continue
       fi
@@ -1977,18 +1973,14 @@ confirm_launched_runners() {  # <source-id><TAB><registration-identity><TAB><lau
 }
 
 # 0 when this registration generation holds a live claim, 3 when another
-# generation does, 1 otherwise.
+# generation does, 1 otherwise. Observed without the source lock, which the
+# runner it waits for needs in order to claim.
 generation_is_listening() {  # <source-id> <registration-identity>
-  local id=$1 identity=$2 state result=1
-  fm_procevent_source_lock_try_acquire "$id" || return 1
-  fm_procevent_claim_state_locked "$id"
-  state=$?
-  if [ "$state" -eq 0 ]; then
-    result=3
-    [ "$FM_PROCEVENT_CLAIM_REG_IDENTITY" != "$identity" ] || result=0
-  fi
-  fm_procevent_source_lock_release "$id"
-  return "$result"
+  local id=$1 identity=$2 state=0
+  fm_procevent_claim_state_observe "$id" || state=$?
+  [ "$state" -eq 0 ] || return 1
+  [ "$FM_PROCEVENT_CLAIM_REG_IDENTITY" = "$identity" ] || return 3
+  return 0
 }
 
 # 0 when no live, uncertain, leaderless, terminal, or undisplaceable claim

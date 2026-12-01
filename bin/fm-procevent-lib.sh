@@ -798,6 +798,22 @@ fm_procevent_claim_state_locked() {
   fm_procevent_pid_state "$FM_PROCEVENT_CLAIM_PID" "$FM_PROCEVENT_CLAIM_IDENTITY"
 }
 
+# fm_procevent_claim_state_observe <source-id>
+# The same states and FM_PROCEVENT_CLAIM_* fields as
+# fm_procevent_claim_state_locked, read WITHOUT the source lock, for a poller
+# that only waits to see a runner's claim. It is sound because the read changes
+# nothing and every claim write publishes by atomic rename, so a reader sees a
+# whole record or none; the answer is a snapshot that can change as it returns,
+# exactly as a locked read can once the lock drops. Never decide a claim, launch
+# or retirement on it.
+# A poller must not take the lock it is waiting for the runner to take: the
+# runner's blocking acquire retries only every 0.1 s, so under host load a
+# poller re-locking every pass won nearly every race and starved a healthy
+# runner past the launch confirm window.
+fm_procevent_claim_state_observe() {
+  fm_procevent_claim_state_locked "$1"
+}
+
 # fm_procevent_claim_acquire_locked <source-id> <home> <pid> <registration> <state-root>
 # 0 acquired, 1 error, 2 held by a live owner (possibly another home).
 fm_procevent_claim_acquire_locked() {
