@@ -1541,7 +1541,7 @@ def serve(config, digest):
         while not stopping:
             if time.monotonic() >= next_tick:
                 budget.tick()
-                next_tick = time.monotonic() + 2
+                next_tick = time.monotonic() + float(os.environ.get("FM_RESOURCE_TEST_TICK_INTERVAL", "2"))
             if not select.select([server], [], [], 0.2)[0]:
                 continue
             connection, _ = server.accept()
@@ -1601,7 +1601,8 @@ def rpc(config, digest, *, wait=None, **request):
                 raise Refusal("budget owner unavailable for restart recovery; compute is held") from None
             if not wait():
                 raise InterruptedError("budget wait cancelled") from None
-            time.sleep(min(2, max(0, deadline - time.monotonic())))
+            retry_interval = float(os.environ.get("FM_RESOURCE_TEST_RETRY_INTERVAL", "2"))
+            time.sleep(min(retry_interval, max(0, deadline - time.monotonic())))
 
 
 def rpc_once(config, digest, *, wait=None, **request):
