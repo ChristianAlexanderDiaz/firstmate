@@ -1181,6 +1181,25 @@ class Budget:
             return max(64, math.ceil(peak * 1.25 / 64) * 64)
         return CLASSES[kind]
 
+    def reservation_refusal(self, prefix, kind, memory):
+        # The floor is the class's measured minimum, so an explicit reservation
+        # that once fit can stop fitting after a larger peak is recorded.
+        minimum, limit = self.reservation(kind), self.config["memoryMiB"]
+        if minimum > limit:
+            return Refusal(f"{prefix}: the {kind} class's measured minimum of {minimum} MiB exceeds "
+                           f"the individual reservation limit of {limit} MiB, so no {kind} reservation fits")
+        shown = f"{memory} MiB" if type(memory) is int else f"{memory!r}"
+        return Refusal(f"{prefix}: {shown} is outside the allowed {kind} range of {minimum}-{limit} MiB "
+                       f"(the class's measured minimum up to the individual reservation limit)")
+
+    def nested_refusal(self, kind, why):
+        # A nested upgrade never waits while holding its lease: two upgrades
+        # waiting on each other's leases would deadlock, and an outer stage
+        # cannot queue behind itself. The caller re-queues at top level.
+        return Refusal(f"nested {kind} upgrade refused, not queued: {why}; exit this stage and re-run "
+                       f"that work as its own top-level `fm-resource-run run --class {kind}` job "
+                       f"so it waits its turn in the queue")
+
     def cpu_workers(self):
         if self.config.get("policyMode", "shadow") == "on":
             return self.decision["cpuWorkers"] if self.decision else 0
@@ -1425,7 +1444,7 @@ class Budget:
                 minimum = self.reservation(kind)
                 memory = minimum if memory is None else memory
                 if type(memory) is not int or not minimum <= memory <= self.config["memoryMiB"]:
-                    raise Refusal("invalid or oversized reservation")
+                    raise self.reservation_refusal("invalid or oversized reservation", kind, memory)
                 priority = request.get("priority", False)
                 if type(priority) is not bool or priority and kind == "worker":
                     raise Refusal("priority applies only to compute classes")
@@ -1478,19 +1497,26 @@ class Budget:
             if kind not in CLASSES or kind == "worker":
                 raise Refusal("invalid nested workload class")
             if self.config.get("policyMode", "shadow") == "on" and not self.class_allowed(kind, excluding=token):
-                raise Refusal("nested workload class is held by admission policy")
+                if not self.class_policy_allows(kind):
+                    decision = self.decision or {}
+                    raise self.nested_refusal(kind, "the current admission level holds new "
+                        f"{kind} work ({decision.get('level', 'Stop')}: {decision.get('reason', self.reason)})")
+                others = sum(l["class"] != "worker" for k, l in self.data["leases"].items() if k != token)
+                raise self.nested_refusal(kind, f"exclusive work runs alone and {others} other heavy "
+                    f"lease{'s' if others != 1 else ''} {'are' if others != 1 else 'is'} running")
             memory = request.get("memoryMiB")
             minimum = self.reservation(kind)
             memory = minimum if memory is None else memory
             if type(memory) is not int or not minimum <= memory <= self.config["memoryMiB"]:
-                raise Refusal("invalid nested reservation")
+                raise self.reservation_refusal("invalid nested reservation", kind, memory)
             if memory > lease["memoryMiB"]:
                 # Atomic in-place upgrade, never acquire a second slot while
-                # holding one. Fail rather than wait if it cannot fit.
+                # holding one. Refuse rather than wait if it cannot fit.
                 others = sum(l["memoryMiB"] for k, l in self.data["leases"].items() if k != token)
                 if ((self.config.get("policyMode", "shadow") != "on" and others + memory > self.config["memoryMiB"]) or
                     not self.headroom_allows({"class": kind, "memoryMiB": memory}, excluding=token)):
-                    raise Refusal("nested lease upgrade cannot fit; declare composite reservation at outer stage")
+                    raise self.nested_refusal(kind, f"growing this lease from {lease['memoryMiB']} to "
+                        f"{memory} MiB does not fit beside the running jobs")
                 lease["memoryMiB"] = memory
                 lease["reservationUpdated"] = time.monotonic()
             if (self.config.get("policyMode", "shadow") == "on" and
