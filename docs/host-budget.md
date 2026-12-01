@@ -132,7 +132,9 @@ The reservations are planning budgets, with live memory pressure providing the a
 An oversized project must request a larger `--memory-mib` reservation.
 
 Nested stages inherit and, if necessary, atomically upgrade the outer reservation.
-An upgrade that cannot fit refuses instead of holding one slot while waiting for another.
+An upgrade that cannot be admitted at once, because the admission level holds its class, exclusive work would run beside other heavy leases, or the larger reservation does not fit, is refused with a message to re-run the work as its own top-level job of that class.
+It never waits inside the lease: a waiting upgrade keeps its own lease while waiting for others to drain, so two such upgrades could wait on each other forever.
+Start heavy or Nix work as its own top-level job instead of nesting it; `bin/fm-resource-run run --help` owns that rule.
 Do not launch independent parallel stages behind a single composite token.
 Keep the parent stage alive until all owned resources finish; detached sessions other than verified browser bridge groups need their own explicit leased lifetime.
 In particular, a browser automation CLI's short connection request is not proof that its persistent browser or bridge stopped.
@@ -187,10 +189,12 @@ Adapter wattage changes alone on wall power do not restart recovery.
 Thermal critical and emergency-sleep signals latch until explicit evidence-based clearing, including across owner recovery; critical memory, battery cancellation and lid cancellation do not create thermal latches.
 After clearing a thermal latch, each recovery rung still requires the heat dwell.
 
-Enabled reservations use the largest recorded per-class process-tree RSS peak plus 25% headroom, rounded up to 64 MiB; unmeasured classes retain their defaults and resident sessions retain 512 MiB.
-For example, a recorded 1,591 MiB exclusive peak reserves 2,048 MiB, and a 2,048 MiB browser peak reserves 2,560 MiB.
-Peaks accumulate in the durable ledger and are recovered from available metrics; status reports the resulting reservations for every class.
-An explicit reservation must meet that class's current measured minimum without exceeding the configured individual reservation limit.
+Enabled reservations use the largest process-tree RSS peak recorded for the same task in the same class, plus 25% headroom, rounded up to 64 MiB; a task without history in that class uses the class default, and resident sessions retain 512 MiB.
+One task's large peak never raises another task's reservation.
+For example, a task whose exclusive job peaked at 1,591 MiB reserves 2,048 MiB for its next exclusive job, while another task's exclusive job still reserves the 4,096 MiB default.
+Per-task peaks accumulate in the durable ledger, bounded to the most recently observed tasks per class, and are recovered from available metrics; older class-wide peaks are dropped rather than carried over as every task's floor.
+Status reports the class defaults and each learned task's reservations.
+An explicit reservation must meet the task's current measured minimum, or the class default without history, without exceeding the configured individual reservation limit; a refused reservation names that allowed range.
 These observed peaks are planning estimates, not memory ceilings or proof that a different job of the same class will fit; request a larger reservation for a larger workload.
 Enabled aggregate admission uses live headroom rather than the legacy total reservation budget; measured pressure and swap growth remain independent safety inputs.
 

@@ -811,6 +811,37 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self.acquire("worker")[1], "leased")
         self.assertEqual(self.acquire("test")[1], "queued")
 
+    def test_nested_whole_mac_upgrade_beside_running_job_exits_with_requeue_message(self):
+        # End to end: a build stage starts Nix-class work nested inside its
+        # lease while another heavy job runs. The nested command is refused at
+        # once with a re-queue instruction, and the outer stage keeps running.
+        sample = copy.deepcopy(SAMPLE)
+        sample["power"].update(source="ac", adapterWatts=94, isCharging=True)
+        self.write("input.json", sample)
+        self.stop()
+        self.config.update(policyMode="on", fullLevelEnabled=True, maxHeavyJobs=2)
+        self.write("config.json", self.config)
+        self.start()
+        wait_for(lambda: self.status().get("policy", {}).get("nextStepUp"))
+        clock = self.root / "clock"
+        for level in ("Reduced", "Normal", "Full"):
+            clock.write_text(str(int(clock.read_text()) + 31))
+            wait_for(lambda: self.status().get("policy", {}).get("level") == level)
+        other, state = self.acquire("browser")
+        self.assertEqual(state, "leased")
+        clock.write_text(str(int(clock.read_text()) + 31))
+        nested = f"{CLI} --config {self.root / 'config.json'} run --class exclusive -- /bin/echo UNSAFE"
+        job = self.job(f"{nested}; echo outer-rc=$?", kind="build")
+        out, err = job.communicate(timeout=15)
+        self.assertEqual(job.returncode, 0, err)
+        self.assertIn("outer-rc=75", out)
+        self.assertNotIn("UNSAFE", out)
+        self.assertIn("nested exclusive upgrade refused, not queued: exclusive work runs alone and "
+                      "1 other heavy lease is running", err)
+        self.assertIn("re-run that work as its own top-level `fm-resource-run run --class exclusive` job", err)
+        self.assertEqual(list(self.status()["leases"]), [other])
+        self.assertFalse(self.status()["queue"])
+
     def test_client_survives_missing_and_refusing_socket_with_same_lease(self):
         marker = self.root / "finished"
         job = self.job(f'while [ ! -e {marker} ]; do sleep 0.1; done; echo survived')
@@ -2381,7 +2412,7 @@ class PowerLogTests(unittest.TestCase):
     """Deterministic wake/boot clocks and pmset failures, using only lab state."""
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="fm-power-log-")
+        self.temp = tempfile.TemporaryDirectory(prefix="fm-power-log-", dir="/tmp")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.now = datetime.datetime.fromisoformat("2026-11-10T22:51:55-05:00").timestamp()
@@ -3158,7 +3189,8 @@ class LevelOwnerTests(unittest.TestCase):
         self.bind_nested(token, 0)
         with self.assertRaises(resource.Refusal):
             self.acquire("test", memoryMiB=12288)
-        with self.assertRaisesRegex(resource.Refusal, "invalid nested reservation"):
+        with self.assertRaisesRegex(resource.Refusal, "invalid nested reservation: 12288 MiB is outside "
+                                    "the allowed test range of 1024-10240 MiB"):
             self.nested(token, "test", 12288)
         self.assertEqual(self.budget.data["leases"][token]["memoryMiB"], 1024)
         self.assertTrue(self.nested(token, "test", 10240)["ok"])
@@ -3173,10 +3205,12 @@ class LevelOwnerTests(unittest.TestCase):
         self.step(32)
         status = self.request("status")
         self.assertEqual(status["policy"]["level"], "Full")
-        self.assertEqual(status["reservationsMiB"]["test"], 11520)
+        self.assertEqual(status["taskReservationsMiB"]["test"]["fixture"], 11520)
+        self.assertEqual(status["reservationsMiB"]["test"], 1024)
         self.assertNotIn(queued, status["leases"])
         self.assertIn(queued, [q["token"] for q in status["queue"]])
-        with self.assertRaisesRegex(resource.Refusal, "invalid nested reservation"):
+        with self.assertRaisesRegex(resource.Refusal, "invalid nested reservation: task fixture's measured test "
+                                    "minimum of 11520 MiB exceeds the individual reservation limit of 10240 MiB"):
             self.nested(token, "test", None)
         self.assertEqual(self.acquire("graph")[1], "leased")
 
@@ -3285,7 +3319,7 @@ class LevelOwnerTests(unittest.TestCase):
         self.bind_nested(token, 9216)
         self.step(32)
         status = self.request("status")
-        self.assertEqual(status["reservationsMiB"]["test"], 11520)
+        self.assertEqual(status["taskReservationsMiB"]["test"]["fixture"], 11520)
         self.assertIn(check, [q["token"] for q in status["queue"]])
         self.assertEqual(self.acquire("graph")[1], "leased")
         self.assertEqual(self.acquire("worker")[1], "leased")
@@ -3482,9 +3516,11 @@ class LevelOwnerTests(unittest.TestCase):
                                            "uptime": self.now, "boot": "fixture-boot"})
 
     def test_measured_peaks_and_defaults_are_exposed(self):
-        self.budget.data["classPeakMiB"] = {"exclusive": 1591, "browser": 2048}
+        self.budget.data["taskPeakMiB"] = {"exclusive": {"fixture": {"peakMiB": 1591, "observed": 0}},
+                                           "browser": {"fixture": {"peakMiB": 2048, "observed": 0}}}
         status = self.request("status")
-        self.assertEqual(status["reservationsMiB"], dict(resource.CLASSES, exclusive=2048, browser=2560))
+        self.assertEqual(status["reservationsMiB"], resource.CLASSES)
+        self.assertEqual(status["taskReservationsMiB"], {"exclusive": {"fixture": 2048}, "browser": {"fixture": 2560}})
         token, state = self.acquire("exclusive")
         self.assertEqual(state, "leased")
         self.assertEqual(self.budget.data["leases"][token]["memoryMiB"], 2048)
@@ -3510,7 +3546,8 @@ class LevelOwnerTests(unittest.TestCase):
         self.request("bind", token=token, group={"boot": "fixture-boot", "pid": 101, "start": "fixture-child"})
         self.step()
         self.assertEqual(self.budget.data["leases"][token]["peakMiB"], 1000)
-        self.assertEqual(self.budget.reservation("test"), 1280)
+        self.assertEqual(self.budget.reservation("test", "fixture"), 1280)
+        self.assertEqual(self.budget.reservation("test", "another-task"), 1024)
         self.rows.pop(101)
         with mock.patch.object(resource, "group_exists", return_value=False):
             self.step()
@@ -3518,7 +3555,59 @@ class LevelOwnerTests(unittest.TestCase):
         self.budget.lock.close()
         replacement = resource.Budget(self.config, resource.config_digest(self.config))
         self.addCleanup(replacement.lock.close)
-        self.assertEqual(replacement.reservation("test"), 1280)
+        self.assertEqual(replacement.reservation("test", "fixture"), 1280)
+        self.assertEqual(replacement.reservation("test"), 1024)
+
+    def test_one_task_peak_does_not_raise_other_tasks_reservations(self):
+        # One large test run used to set every test job's floor. Each task
+        # now pays only for its own history.
+        big, state = self.acquire("test", task="big-suite")
+        self.assertEqual(state, "leased")
+        self.bind_nested(big, 6156)
+        self.step()
+        self.assertEqual(self.budget.reservation("test", "big-suite"), 7744)
+        self.assertEqual(self.budget.reservation("test", "small-suite"), 1024)
+        self.step(30)
+        small, state = self.acquire("test", task="small-suite")
+        self.assertEqual(state, "leased")
+        self.assertEqual(self.budget.data["leases"][small]["memoryMiB"], 1024)
+        # The fixture's emergency cap of two heavy leases is now full, so an
+        # accepted explicit request queues with the reservation it asked for.
+        explicit, state = self.acquire("test", task="small-suite", memoryMiB=2048)
+        self.assertEqual(state, "queued")
+        self.assertIn((explicit, 2048), [(q["token"], q["memoryMiB"]) for q in self.budget.data["queue"]])
+        with self.assertRaisesRegex(resource.Refusal, "invalid or oversized reservation: 4096 MiB is outside the "
+                                    "allowed test range of 7744-10240 MiB for task big-suite"):
+            self.acquire("test", task="big-suite", memoryMiB=4096)
+        self.assertEqual(self.acquire("test", task="big-suite", memoryMiB=7744)[1], "queued")
+
+    def test_class_wide_peaks_are_dropped_and_queued_jobs_admit_at_task_default(self):
+        self.budget.data["classPeakMiB"] = {"test": 6156}
+        self.budget.data["queue"].append({"token": uuid.uuid4().hex,
+            "controller": {"boot": "fixture-boot", "pid": 100, "start": "fixture-start"}, "parent": 99,
+            "class": "test", "memoryMiB": 7744, "automaticReservation": True, "priority": False,
+            "restartProtocol": 1, "task": "queued-task", "queued": self.now})
+        self.budget.save()
+        self.budget.lock.close()
+        self.budget = resource.Budget(self.config, resource.config_digest(self.config))
+        self.addCleanup(self.budget.lock.close)
+        self.assertNotIn("classPeakMiB", self.budget.data)
+        self.assertEqual(self.budget.reservation("test", "queued-task"), 1024)
+        self.step(92)
+        leases = list(self.budget.data["leases"].values())
+        self.assertEqual([(l["task"], l["memoryMiB"]) for l in leases], [("queued-task", 1024)])
+        self.assertNotIn("classPeakMiB", json.loads((self.root / "state/ledger.json").read_text()))
+
+    def test_learned_task_peaks_are_bounded(self):
+        for n in range(resource.TASK_PEAK_LIMIT + 3):
+            self.budget.learn_peak("test", f"task-{n}", 100 + n, observed=n)
+        tasks = self.budget.data["taskPeakMiB"]["test"]
+        self.assertEqual(len(tasks), resource.TASK_PEAK_LIMIT)
+        self.assertNotIn("task-0", tasks)
+        self.assertIn(f"task-{resource.TASK_PEAK_LIMIT + 2}", tasks)
+        for kind, task, peak in (("worker", "t", 100), ("test", None, 100), ("test", "t", 0), ("nope", "t", 1)):
+            self.budget.learn_peak(kind, task, peak)
+        self.assertNotIn("t", tasks)
 
     def test_critical_cancels_only_compute_and_latch_requires_clear(self):
         token, _ = self.acquire("test")
@@ -3542,9 +3631,65 @@ class LevelOwnerTests(unittest.TestCase):
         self.step(30)
         token, _ = self.acquire("test")
         self.budget.data["leases"][token]["group"] = {"pid": 100, "boot": "fixture-boot", "start": "fixture-start"}
-        with self.assertRaisesRegex(resource.Refusal, "nested workload class"):
+        with self.assertRaisesRegex(resource.Refusal, "nested exclusive upgrade refused, not queued"):
             self.request("inherit", token=token, controller={"boot": "fixture-boot", "pid": 100,
                          "start": "fixture-start"}, **{"class": "exclusive"})
+
+    def assert_requeue_refusal(self, token, kind, memory, why):
+        before = copy.deepcopy(self.budget.data["leases"][token])
+        queue = copy.deepcopy(self.budget.data["queue"])
+        with self.assertRaises(resource.Refusal) as caught:
+            self.nested(token, kind, memory)
+        message = str(caught.exception)
+        self.assertIn(f"nested {kind} upgrade refused, not queued: {why}", message)
+        self.assertIn(f"re-run that work as its own top-level `fm-resource-run run --class {kind}` job", message)
+        # Refused, not parked: the lease is unchanged and nothing waits on it.
+        self.assertEqual(self.budget.data["leases"][token], before)
+        self.assertEqual(self.budget.data["queue"], queue)
+
+    def test_nested_exclusive_beside_other_heavy_leases_is_refused_with_requeue_message(self):
+        # A build stage asks for whole-Mac Nix work while a browser job runs.
+        # The fixture's emergency cap allows two heavy leases.
+        token, _ = self.acquire("build")
+        self.bind_nested(token, 0)
+        self.step(30)
+        self.assertEqual(self.acquire("browser")[1], "leased")
+        self.assert_requeue_refusal(token, "exclusive", None,
+                                    "exclusive work runs alone and 1 other heavy lease is running")
+        # The refused stage's lease still covers its own class.
+        self.assertTrue(self.nested(token, "build", None)["ok"])
+
+    def test_nested_upgrade_held_by_level_is_refused_with_requeue_message(self):
+        token, _ = self.acquire("build")
+        self.bind_nested(token, 0)
+        self.sample["memory"]["pressure"] = "warning"
+        self.step()
+        self.assertEqual(self.budget.decision["level"], "Reduced")
+        self.assert_requeue_refusal(token, "exclusive", None, "the current admission level holds new exclusive work (Reduced: ")
+
+    def test_nested_upgrade_without_headroom_is_refused_with_requeue_message(self):
+        token, _ = self.acquire("build")
+        self.bind_nested(token, 3072)
+        self.sample["memory"]["freePercent"] = 40
+        self.step(62)
+        self.assert_requeue_refusal(token, "build", 8192,
+                                    "growing this lease from 3072 to 8192 MiB does not fit beside the running jobs")
+
+    def test_explicit_reservation_below_measured_minimum_names_allowed_range(self):
+        # A recorded 3,500 MiB exclusive peak sets a 4,416 MiB floor, so the
+        # explicit 4,096 MiB retry is below it.
+        self.budget.data["taskPeakMiB"] = {"exclusive": {"fixture": {"peakMiB": 3500, "observed": 0}}}
+        self.assertEqual(self.budget.reservation("exclusive", "fixture"), 4416)
+        token, _ = self.acquire("exclusive")
+        self.bind_nested(token, 0)
+        range_text = "4096 MiB is outside the allowed exclusive range of 4416-10240 MiB"
+        with self.assertRaisesRegex(resource.Refusal, "invalid nested reservation: " + range_text):
+            self.nested(token, "exclusive", 4096)
+        with self.assertRaisesRegex(resource.Refusal, "invalid or oversized reservation: " + range_text):
+            self.acquire("exclusive", memoryMiB=4096)
+        with self.assertRaisesRegex(resource.Refusal, "'4096' is outside the allowed exclusive range"):
+            self.nested(token, "exclusive", "4096")
+        self.assertTrue(self.nested(token, "exclusive", 4416)["ok"])
 
     def test_config_validation_and_relaxation_direction(self):
         path = self.root / "config.json"
