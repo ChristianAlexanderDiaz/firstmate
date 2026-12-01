@@ -35,6 +35,8 @@ CLASSES = {"test": 1024, "build": 3072, "browser": 2048, "graph": 512,
 CAPACITY_FIELDS = ("maxResidentWorkers", "memoryMiB", "maxHeavyJobs")
 LEVELS = ("Stop and cancel", "Stop", "Reduced", "Normal", "Full")
 SMALL_CLASSES = ("test", "graph", "browser")
+# Learned per-task peaks kept per class; the least recently observed go first.
+TASK_PEAK_LIMIT = 256
 LARGE_CLASSES = ("build", "exclusive")
 MEMORY_WARNING = "memory warning: heavy compute held"
 STUCK_QUEUE_SECONDS = 10 * 60
@@ -626,12 +628,17 @@ class Budget:
             for sample in json.loads(metrics_file.read_text()):
                 if time.time() - 1800 <= sample["timestamp"] <= time.time() + 1:
                     self.metrics.append(sample)
-        peaks = self.data.setdefault("classPeakMiB", {})
+        # Class-wide peaks made every job of a class pay for the largest one
+        # ever seen. They are dropped, not carried over as anyone's floor.
+        self.data.pop("classPeakMiB", None)
+        self.data.setdefault("taskPeakMiB", {})
         for metric in self.metrics:
             for job in metric.get("jobs", []):
                 rss = job.get("rssKiB", 0)
-                if job.get("class") in CLASSES and type(rss) in (int, float) and math.isfinite(rss) and rss > 0:
-                    peaks[job["class"]] = max(peaks.get(job["class"], 0), math.ceil(rss / 1024))
+                if type(rss) in (int, float) and math.isfinite(rss) and rss > 0:
+                    self.learn_peak(job.get("class"), job.get("task"), math.ceil(rss / 1024), metric.get("timestamp"))
+        for lease in self.data["leases"].values():
+            self.learn_peak(lease["class"], lease.get("task"), lease.get("peakMiB", 0))
         self.exception = None
         self.hold_since = None
         self.hold_notified = False
@@ -1000,16 +1007,15 @@ class Budget:
                 self.signal_lease(lease, signal.SIGKILL if time.monotonic() - lease["cancelAt"] >= self.config["graceSeconds"] else signal.SIGTERM)
         self.admit()
         self.event(self.reason)
-        usage = [{"lease": token, "class": lease["class"], "rssKiB": sum(
+        usage = [{"lease": token, "class": lease["class"], "task": lease.get("task"), "rssKiB": sum(
             self.table[m["pid"]]["rssKiB"] for m in lease.get("members", []) if matches(m, self.table)),
             "cpu": [self.table[m["pid"]].get("cpuSeconds")
                     for m in lease.get("members", []) if matches(m, self.table)]}
             for token, lease in self.data["leases"].items()]
-        peaks = self.data.setdefault("classPeakMiB", {})
         for job in usage:
             if job["rssKiB"] > 0:
                 peak = math.ceil(job["rssKiB"] / 1024)
-                peaks[job["class"]] = max(peaks.get(job["class"], 0), peak)
+                self.learn_peak(job["class"], job["task"], peak)
                 self.data["leases"][job["lease"]]["peakMiB"] = max(
                     self.data["leases"][job["lease"]].get("peakMiB", 0), peak)
         policy_record = {"timestamp": time.time(), "mode": self.config.get("policyMode", "shadow"),
@@ -1172,25 +1178,43 @@ class Budget:
                 return False
         return True
 
-    def reservation(self, kind):
-        peak = self.data.get("classPeakMiB", {}).get(kind)
+    def learn_peak(self, kind, task, peak, observed=None):
+        if (kind not in CLASSES or kind == "worker" or not isinstance(task, str) or not task or
+                type(peak) not in (int, float) or not math.isfinite(peak) or peak <= 0):
+            return
+        tasks = self.data.setdefault("taskPeakMiB", {}).setdefault(kind, {})
+        entry = tasks.get(task)
+        if not isinstance(entry, dict):
+            entry = tasks[task] = {"peakMiB": 0, "observed": 0}
+        entry["peakMiB"] = max(entry.get("peakMiB", 0), math.ceil(peak))
+        stamp = time.time() if observed is None else observed
+        entry["observed"] = max(entry.get("observed", 0), stamp if type(stamp) in (int, float) else 0)
+        if len(tasks) > TASK_PEAK_LIMIT:
+            for stale in sorted(tasks, key=lambda name: tasks[name].get("observed", 0))[:len(tasks) - TASK_PEAK_LIMIT]:
+                del tasks[stale]
+
+    def reservation(self, kind, task=None):
+        entry = self.data.get("taskPeakMiB", {}).get(kind, {}).get(task) if isinstance(task, str) else None
+        peak = entry.get("peakMiB") if isinstance(entry, dict) else None
         if (self.config.get("policyMode", "shadow") == "on" and kind != "worker" and
                 type(peak) in (int, float) and math.isfinite(peak) and peak > 0):
             # 25% headroom, rounded up to 64 MiB, from the largest observed
-            # process-tree RSS for this class. Unmeasured classes keep defaults.
+            # process-tree RSS for this task in this class. A task without
+            # history keeps the class default, never another task's peak.
             return max(64, math.ceil(peak * 1.25 / 64) * 64)
         return CLASSES[kind]
 
-    def reservation_refusal(self, prefix, kind, memory):
-        # The floor is the class's measured minimum, so an explicit reservation
-        # that once fit can stop fitting after a larger peak is recorded.
-        minimum, limit = self.reservation(kind), self.config["memoryMiB"]
+    def reservation_refusal(self, prefix, kind, memory, task):
+        # The floor is this task's measured minimum, so an explicit reservation
+        # that once fit can stop fitting after the task records a larger peak.
+        minimum, limit = self.reservation(kind, task), self.config["memoryMiB"]
         if minimum > limit:
-            return Refusal(f"{prefix}: the {kind} class's measured minimum of {minimum} MiB exceeds "
+            return Refusal(f"{prefix}: task {task}'s measured {kind} minimum of {minimum} MiB exceeds "
                            f"the individual reservation limit of {limit} MiB, so no {kind} reservation fits")
         shown = f"{memory} MiB" if type(memory) is int else f"{memory!r}"
         return Refusal(f"{prefix}: {shown} is outside the allowed {kind} range of {minimum}-{limit} MiB "
-                       f"(the class's measured minimum up to the individual reservation limit)")
+                       f"for task {task} (its measured minimum, or the class default without history, "
+                       f"up to the individual reservation limit)")
 
     def nested_refusal(self, kind, why):
         # A nested upgrade never waits while holding its lease: two upgrades
@@ -1250,7 +1274,7 @@ class Budget:
         for request in sorted(self.data["queue"], key=lambda r: not r.get("priority")):
             worker = request["class"] == "worker"
             if request.get("automaticReservation"):
-                request["memoryMiB"] = self.reservation(request["class"])
+                request["memoryMiB"] = self.reservation(request["class"], request.get("task"))
             if request["memoryMiB"] > self.config["memoryMiB"]:
                 continue
             if protected is not None and not request.get("priority") and (
@@ -1376,6 +1400,8 @@ class Budget:
             return {"ok": True, "reason": self.reason, "portable": self.portable,
                 "policy": decision, "summary": summary, "cpuWorkers": self.cpu_workers(),
                 "reservationsMiB": {kind: self.reservation(kind) for kind in CLASSES},
+                "taskReservationsMiB": {kind: {task: self.reservation(kind, task) for task in tasks}
+                                        for kind, tasks in self.data.get("taskPeakMiB", {}).items()},
                 "availableHeavySlots": None if math.isinf(self.heavy_slots()) else max(0, self.heavy_slots() - sum(l["class"] != "worker" for l in self.data["leases"].values())),
                 "restartProtocol": 1, "headroom": self.host,
                 "pendingPolicy": self.data.get("pendingPolicy"),
@@ -1440,11 +1466,12 @@ class Budget:
                 kind = request["class"]
                 if kind not in CLASSES:
                     raise Refusal("invalid workload class")
+                task = request.get("task", "ad-hoc")
                 memory = request.get("memoryMiB")
-                minimum = self.reservation(kind)
+                minimum = self.reservation(kind, task)
                 memory = minimum if memory is None else memory
                 if type(memory) is not int or not minimum <= memory <= self.config["memoryMiB"]:
-                    raise self.reservation_refusal("invalid or oversized reservation", kind, memory)
+                    raise self.reservation_refusal("invalid or oversized reservation", kind, memory, task)
                 priority = request.get("priority", False)
                 if type(priority) is not bool or priority and kind == "worker":
                     raise Refusal("priority applies only to compute classes")
@@ -1452,7 +1479,7 @@ class Budget:
                     "parent": parent, "class": kind, "memoryMiB": memory,
                     "automaticReservation": request.get("memoryMiB") is None,
                     "priority": priority, "restartProtocol": request.get("restartProtocol", 0),
-                    "task": request.get("task", "ad-hoc"), "queued": time.monotonic()})
+                    "task": task, "queued": time.monotonic()})
             elif existing["controller"] != controller:
                 raise Refusal("nonce belongs to another controller")
             self.admit()
@@ -1505,10 +1532,10 @@ class Budget:
                 raise self.nested_refusal(kind, f"exclusive work runs alone and {others} other heavy "
                     f"lease{'s' if others != 1 else ''} {'are' if others != 1 else 'is'} running")
             memory = request.get("memoryMiB")
-            minimum = self.reservation(kind)
+            minimum = self.reservation(kind, lease.get("task"))
             memory = minimum if memory is None else memory
             if type(memory) is not int or not minimum <= memory <= self.config["memoryMiB"]:
-                raise self.reservation_refusal("invalid nested reservation", kind, memory)
+                raise self.reservation_refusal("invalid nested reservation", kind, memory, lease.get("task"))
             if memory > lease["memoryMiB"]:
                 # Atomic in-place upgrade, never acquire a second slot while
                 # holding one. Refuse rather than wait if it cannot fit.
@@ -2336,7 +2363,7 @@ def install_owner(args, config_name, config, digest):
 
 def parser():
     p = argparse.ArgumentParser(description="One per-user atomic host budget. No auto-start or unlimited fallback.",
-        epilog="Config schemaVersion=1: absolute stateDirectory (0700), socketPath (private directory), monitorPath; memoryMiB=10240 (legacy aggregate and individual reservation limit), maxResidentWorkers=12, recoverySeconds=120 (legacy dwell), graceSeconds=5. maxHeavyJobs is an optional positive emergency cap, omitted by default. policyMode=shadow|on defaults to shadow; fullLevelEnabled is boolean, defaults to true, and false limits enabled admission to one. Shadow preserves legacy decisions and logs proposed levels each tick in policy.jsonl. On admits by headroom: more than one heavy job needs nominal thermal and AC without battery discharge; fair thermal or battery admits at most one, warning memory admits small classes only, serious heat stops, critical/emergency heat cancels and latches. Battery below 30% stops and below 15% or closed lid on battery cancels. Swap growth >=256 MiB/60s stops admission. Free memory minus candidate reservation and the unresident part of reservations admitted or increased within 60s must remain >=30% of physical RAM. max(load1, non-idle leased CPU workers) plus candidate workers must be <= cores minus 2. Exclusive jobs run without other heavy jobs; at most one new heavy admission every 30s. A heavy lease below 2% CPU for 10 minutes stops reserving CPU and emits one possibly-hung alert; its memory and process ownership remain. Recovery uses 240s heat, 60s memory, 30s missing/source dwell per level; AC wattage alone does not reset it. Class reservations use recorded RSS peaks plus 25%, rounded to 64 MiB, otherwise class defaults. Status includes headroom, clocked summary and reservationsMiB; availableHeavySlots=null means no count ceiling, not unlimited resources. Capacity increases can carry live leases; mode changes also allow resident-only leases with an empty queue and no capacity decrease. Other decreases require empty queue and ledger. Emergency evidence survives. install --help owns cooperative upgrade and activation. All homes must select the same config via --config or FM_RESOURCE_CONFIG; default ~/.config/firstmate/host-budget.json. Monitor: dotfiles mac-workload schema 1. Ledger and 30-minute metrics ring are private atomic JSON; metrics flush every 30s, transitions append to transitions.jsonl. register-check --directory STATE requires an existing home state directory and registers a host-budget check; transitions --cursor PATH relays alarms and holds over ten minutes once per cursor; --start-at-end initializes without replay. Missing/stale input holds compute. Read-only commands need no lease. Unknown local validation/Nix work uses exclusive. Nested compute inherits/atomically upgrades one lease; worker leases cover resident CLI memory only. prepare writes a task-owned manifest and PATH adapters; direct interpreter/absolute executable launches must use run explicitly. No no-mistakes daemon or backend lifecycle is managed here.")
+        epilog="Config schemaVersion=1: absolute stateDirectory (0700), socketPath (private directory), monitorPath; memoryMiB=10240 (legacy aggregate and individual reservation limit), maxResidentWorkers=12, recoverySeconds=120 (legacy dwell), graceSeconds=5. maxHeavyJobs is an optional positive emergency cap, omitted by default. policyMode=shadow|on defaults to shadow; fullLevelEnabled is boolean, defaults to true, and false limits enabled admission to one. Shadow preserves legacy decisions and logs proposed levels each tick in policy.jsonl. On admits by headroom: more than one heavy job needs nominal thermal and AC without battery discharge; fair thermal or battery admits at most one, warning memory admits small classes only, serious heat stops, critical/emergency heat cancels and latches. Battery below 30% stops and below 15% or closed lid on battery cancels. Swap growth >=256 MiB/60s stops admission. Free memory minus candidate reservation and the unresident part of reservations admitted or increased within 60s must remain >=30% of physical RAM. max(load1, non-idle leased CPU workers) plus candidate workers must be <= cores minus 2. Exclusive jobs run without other heavy jobs; at most one new heavy admission every 30s. A heavy lease below 2% CPU for 10 minutes stops reserving CPU and emits one possibly-hung alert; its memory and process ownership remain. Recovery uses 240s heat, 60s memory, 30s missing/source dwell per level; AC wattage alone does not reset it. Reservations use the task's own recorded RSS peak for that class plus 25%, rounded to 64 MiB, otherwise the class default; one task's peak never raises another task's reservation. Status includes headroom, clocked summary, reservationsMiB (class defaults) and taskReservationsMiB; availableHeavySlots=null means no count ceiling, not unlimited resources. Capacity increases can carry live leases; mode changes also allow resident-only leases with an empty queue and no capacity decrease. Other decreases require empty queue and ledger. Emergency evidence survives. install --help owns cooperative upgrade and activation. All homes must select the same config via --config or FM_RESOURCE_CONFIG; default ~/.config/firstmate/host-budget.json. Monitor: dotfiles mac-workload schema 1. Ledger and 30-minute metrics ring are private atomic JSON; metrics flush every 30s, transitions append to transitions.jsonl. register-check --directory STATE requires an existing home state directory and registers a host-budget check; transitions --cursor PATH relays alarms and holds over ten minutes once per cursor; --start-at-end initializes without replay. Missing/stale input holds compute. Read-only commands need no lease. Unknown local validation/Nix work uses exclusive. Nested compute inherits/atomically upgrades one lease; worker leases cover resident CLI memory only. prepare writes a task-owned manifest and PATH adapters; direct interpreter/absolute executable launches must use run explicitly. No no-mistakes daemon or backend lifecycle is managed here.")
     p.add_argument("--config")
     sub = p.add_subparsers(dest="action", required=True)
     q = sub.add_parser("install", help="install by atomic owner handoff or an empty offline ledger; never signal a legacy owner",
@@ -2371,7 +2398,7 @@ def parser():
         description="Queue holds and delayed replies wait indefinitely by default. A delayed reply writes a held notice to non-terminal stderr, or to the private host-budget.log when stderr is a terminal; logging failure does not interrupt the wait. Missing/refusing/disconnected owner sockets retry the same idempotent request for up to 120s; unsafe sockets and explicit policy refusals stop compute. SIGINT/SIGTERM cancels the wait; --wait-seconds bounds queue admission only. Queued clients poll every 2s. Start each heavy or Nix job as its own top-level run with its class (Nix and unknown local validation use --class exclusive) and let it wait in the queue. Do not start heavy work nested inside another compute lease: a nested run only upgrades the lease it inherits, and an upgrade that cannot be admitted at once (class held by admission policy, exclusive beside other heavy leases, or not enough headroom) is refused rather than queued.")
     q.add_argument("--class", dest="resource_class", choices=CLASSES, default="exclusive",
         help="fallback reservation MiB: test=1024, build=3072, browser=2048, graph=512, exclusive=4096, worker=512")
-    q.add_argument("--memory-mib", type=int, help="explicit planning reservation; otherwise owner uses the class peak/default")
+    q.add_argument("--memory-mib", type=int, help="explicit planning reservation, at least this task's measured minimum (the class default without history); otherwise the owner uses that minimum")
     q.add_argument("--task", default=os.environ.get("FM_TASK_ID", "ad-hoc"))
     q.add_argument("--manifest")
     q.add_argument("--wait-seconds", type=float, default=0, help="queue deadline; exit 75 on expiry, 0 waits indefinitely")
