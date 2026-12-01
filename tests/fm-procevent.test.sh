@@ -4847,6 +4847,45 @@ PATH="$DELAY/bin:$PATH" FM_HOME="$DELAY/home" \
   "$ROOT/bin/fm-procevent-lavish.sh" retire "$delay_art" >/dev/null 2>&1 || true
 pass "arm waits out a delayed listener start before reporting ready"
 
+# Readiness is observed without the source lock. A poller that took that lock
+# on every pass starved the runner it was waiting for, which claims under the
+# same lock, so a busy host could miss the confirm window with a healthy
+# listener. Here the listener has already claimed and the lock stays held:
+# readiness must still see the claim, inside a one-second window.
+OBSERVE="$TMP_ROOT/observe-unlocked"
+mkdir -p "$OBSERVE/bin" "$OBSERVE/home/state"
+cp "$READY/bin/lavish-axi" "$OBSERVE/bin/lavish-axi"
+observe_art="$OBSERVE/board.html"
+printf '<h1>observe</h1>\n' > "$observe_art"
+lavish_session "$observe_art"
+observe_id=$("$ROOT/bin/fm-procevent-lavish.sh" source-id "$observe_art")
+fm_test_track_procevent_home "$OBSERVE/home"
+export READY_MARK="$OBSERVE/mark" READY_RELEASE="$OBSERVE/release"
+: > "$READY_MARK"
+PATH="$OBSERVE/bin:$PATH" FM_HOME="$OBSERVE/home" \
+  "$ROOT/bin/fm-procevent-lavish.sh" arm "$observe_art" > "$OBSERVE/arm.out" \
+  || fail "the observed listener could not be armed"
+[ -e "$FM_PROCEVENT_CLAIM_ROOT/$observe_id.claim" ] || fail "the observed listener holds no claim"
+observe_ready="$OBSERVE/lock-ready"
+observe_rel="$OBSERVE/lock-release"
+hold_source_lock "$observe_id" "$observe_ready" "$observe_rel"
+wait_for "$observe_ready" || fail "observe fixture could not hold the source lock"
+observe_rc=0
+FM_HOME="$OBSERVE/home" FM_PROCEVENT_LAUNCH_CONFIRM_SECONDS=1 \
+  "$ROOT/bin/fm-procevent.sh" ensure-listening "$observe_id" 2> "$OBSERVE/ensure.err" || observe_rc=$?
+# Release before asserting: cleanup after a failure needs this lock too.
+touch "$observe_rel" "$READY_RELEASE"
+wait "$HOLDER_PID" 2>/dev/null || true
+[ "$observe_rc" -eq 0 ] \
+  || fail "readiness needed the source lock to see a live claim (rc=$observe_rc): $(cat "$OBSERVE/ensure.err")"
+for _ in $(seq 1 50); do
+  [ -e "$FM_PROCEVENT_CLAIM_ROOT/$observe_id.claim" ] || break
+  sleep 0.05
+done
+PATH="$OBSERVE/bin:$PATH" FM_HOME="$OBSERVE/home" \
+  "$ROOT/bin/fm-procevent-lavish.sh" retire "$observe_art" >/dev/null 2>&1 || true
+pass "readiness sees a live listener's claim while another process holds the source lock"
+
 # A claim path that is a directory can never be owned, so the runner dies before
 # the listener command. Arm must not print ready, and it must remove the
 # registration it just published.

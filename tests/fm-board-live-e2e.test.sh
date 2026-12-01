@@ -156,7 +156,9 @@ for round in 1 2; do
   fi
 done
 jq -e '.finished and .answers.rollout.origin == "recommended" and .answers.rollout.selection == "next" and .answers["review-length"].selection == "full"' "$round_record" >/dev/null
-grep -q 'You did not pick this one, so we went with my pick: The next review' "$BOARD" || fail 'settled choice is not shown'
+# The settled wording names the recommended option's label from the sample.
+settled_label=$(jq -er '[.. | objects | select(.key? == "rollout" and has("options"))][0] | .recommended as $pick | .options[] | select(.value == $pick) | .label' "$FM_HOME/payload.json")
+grep -qF "You did not pick this one, so we went with my pick: $settled_label" "$BOARD" || fail 'settled choice is not shown'
 grep -q 'Board .* round 2:' "$FM_HOME/state/author.status" || fail 'supervisor has no settlement status'
 # A completed board still protects its author until the normal finish/End/ack
 # path runs. Re-arming deterministically finishes it instead of asking again.
