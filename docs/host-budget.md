@@ -133,6 +133,7 @@ An oversized project must request a larger `--memory-mib` reservation.
 
 Nested stages inherit and, if necessary, atomically upgrade the outer reservation.
 An upgrade that cannot fit refuses instead of holding one slot while waiting for another.
+Start heavy or Nix work as its own top-level job instead of nesting it; `bin/fm-resource-run run --help` owns that rule.
 Do not launch independent parallel stages behind a single composite token.
 Keep the parent stage alive until all owned resources finish; detached sessions other than verified browser bridge groups need their own explicit leased lifetime.
 In particular, a browser automation CLI's short connection request is not proof that its persistent browser or bridge stopped.
