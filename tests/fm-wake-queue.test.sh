@@ -217,6 +217,65 @@ test_atomic_double_drain() {
   pass "concurrent drains replay until one post-handling acknowledgement consumes records"
 }
 
+test_damaged_sequence_counter_does_not_reuse_granted_row() {
+  local dir state mode fresh_seq
+  for mode in empty missing malformed stale; do
+    dir=$(make_case "sequence-counter-$mode")
+    state="$dir/state"
+    append_wake "$state" stale old 'stale: old event' || fail "old event append failed"
+    FM_STATE_OVERRIDE="$state" "$GRANT" activate "$$" counter-recovery || fail "owner activation failed"
+    FM_STATE_OVERRIDE="$state" "$GRANT" publish counter-recovery 1 || fail "grant publication failed"
+    FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+      || fail "branch drain failed"
+    assert_grep 'stale: old event' "$dir/branch.out" "branch omitted the original event"
+    case "$mode" in
+      empty) : > "$state/.wake-queue.seq" ;;
+      missing) rm "$state/.wake-queue.seq" ;;
+      malformed) printf 'invalid\n' > "$state/.wake-queue.seq" ;;
+      stale) printf '0\n' > "$state/.wake-queue.seq" ;;
+    esac
+    append_wake "$state" check fresh 'check: fresh event' || fail "fresh event append failed"
+    fresh_seq=$(awk -F '\t' '$4 == "fresh" { print $2 }' "$state/.wake-queue")
+    FM_SUPERVISION_ACTOR=branch ack_drain_err "$state" "$dir/branch.err" || fail "branch acknowledgement failed"
+    assert_grep 'check: fresh event' "$state/.wake-queue" "$mode counter caused acknowledgement to delete the fresh event"
+    [ "$fresh_seq" -gt 1 ] || fail "$mode counter reused the granted sequence"
+    FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/main.out" 2> "$dir/main.err" || fail "main drain failed"
+    assert_grep 'check: fresh event' "$dir/main.out" "main omitted the recovered event"
+    ack_drain_err "$state" "$dir/main.err" || fail "fresh event acknowledgement failed"
+  done
+  pass "damaged counters recover beyond outstanding row identities without losing new events"
+}
+
+test_sequence_replacement_failure_preserves_counter_and_queue() {
+  local dir state real_mv
+  dir=$(make_case sequence-replacement-failure)
+  state="$dir/state"
+  real_mv=$(command -v mv) || fail "mv unavailable"
+  append_wake "$state" check old 'check: old event' || fail "old append failed"
+  cp "$state/.wake-queue" "$dir/queue.before"
+  cat > "$dir/fakebin/mv" <<'SH'
+#!/usr/bin/env bash
+if [ "${!#}" = "$FM_TEST_SEQUENCE_FILE" ]; then
+  cat "$FM_TEST_SEQUENCE_FILE" > "$FM_TEST_SEQUENCE_OBSERVED"
+  exit 1
+fi
+exec "$FM_TEST_REAL_MV" "$@"
+SH
+  chmod +x "$dir/fakebin/mv"
+  if PATH="$dir/fakebin:$PATH" FM_TEST_REAL_MV="$real_mv" \
+    FM_TEST_SEQUENCE_FILE="$state/.wake-queue.seq" FM_TEST_SEQUENCE_OBSERVED="$dir/observed" \
+    append_wake "$state" check refused 'check: refused event'; then
+    fail "append succeeded without committing its sequence replacement"
+  fi
+  [ "$(cat "$dir/observed")" = 1 ] || fail "counter was changed before replacement"
+  [ "$(cat "$state/.wake-queue.seq")" = 1 ] || fail "failed replacement changed the counter"
+  cmp -s "$state/.wake-queue" "$dir/queue.before" || fail "failed sequence replacement appended a row"
+  append_wake "$state" check fresh 'check: fresh event' || fail "append after replacement failure failed"
+  [ "$(awk -F '\t' '$4 == "fresh" { print $2 }' "$state/.wake-queue")" = 2 ] \
+    || fail "append after replacement failure reused a sequence"
+  pass "sequence replacement failure leaves the old counter and queue intact"
+}
+
 test_drain_dedupes_obvious_duplicates() {
   local dir state out count
   dir=$(make_case dedupe)
@@ -3732,6 +3791,8 @@ test_not_working_stale_enqueue_before_suppressor
 test_check_output_is_queued
 test_atomic_double_drain
 test_drain_dedupes_obvious_duplicates
+test_damaged_sequence_counter_does_not_reuse_granted_row
+test_sequence_replacement_failure_preserves_counter_and_queue
 test_drain_asserts_watcher_liveness
 test_structural_signal_enrichment_preserves_raw_rows
 test_enrichment_preserves_all_unread_lines_and_status_file_failures
