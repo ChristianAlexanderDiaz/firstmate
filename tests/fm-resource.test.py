@@ -1315,6 +1315,135 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         with self.assertRaisesRegex(resource.Refusal, "client policy differs"):
             resource.rpc(self.config, "unrelated-policy", op="status")
 
+    def linux_config(self, names):
+        self.stop()
+        # A fresh fixture ledger avoids changing an existing owner's policy.
+        self.config.update(stateDirectory=str(self.root / "linux-state"),
+                           telemetrySource="linux", policyMode="on", maxHeavyJobs=2,
+                           externalHeavyProcesses=names)
+        self.config.pop("monitorPath")
+        self.write("config.json", self.config)
+        self.write("input.json", {"_missing": True})
+        proc = self.root / "proc"
+        proc.mkdir()
+        (proc / "meminfo").write_text("MemTotal: 33554432 kB\nMemAvailable: 29360128 kB\n")
+        (proc / "loadavg").write_text("0.00 0.00 0.00 1/10 100\n")
+        self.start()
+        wait_for(lambda: self.status().get("policy", {}).get("level") == "Stop")
+        # Three independent recovery rungs, without waiting on real dwell time.
+        for offset, level in ((152, "Reduced"), (183, "Normal"), (214, "Full")):
+            (self.root / "clock").write_text(str(offset))
+            wait_for(lambda: self.status().get("policy", {}).get("level") == level)
+
+    def external_process(self, name):
+        ready = self.root / (name + ".ready")
+        release = self.root / (name + ".release")
+        signals = self.root / (name + ".signals")
+        code = """import ctypes, signal, sys, time
+from pathlib import Path
+name, ready, release, signals = sys.argv[1:]
+assert ctypes.CDLL(None).prctl(15, name.encode(), 0, 0, 0) == 0
+def received(sig, frame):
+    with open(signals, 'a') as stream: stream.write(str(sig) + '\\n')
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, received)
+Path(ready).touch()
+while not Path(release).exists(): time.sleep(0.05)
+"""
+        child = subprocess.Popen([sys.executable, "-c", code, name, str(ready), str(release), str(signals)],
+                                 start_new_session=True)
+        self.children.append(child)
+        wait_for(ready.exists)
+        self.assertEqual(Path(f"/proc/{child.pid}/comm").read_text().strip(), name)
+        return child, release, signals
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc process observation")
+    def test_external_heavy_slot_queues_until_exit_without_signalling(self):
+        name = "fmext" + uuid.uuid4().hex[:8]
+        external, release, signals = self.external_process(name)
+        self.linux_config([name])
+        first, state = self.acquire("test")
+        self.assertEqual(state, "leased")
+        (self.root / "clock").write_text("245")
+        second, state = self.acquire("test")
+        self.assertEqual(state, "queued")
+        snapshot = wait_for(lambda: self.status().get("externalHeavyProcesses") and self.status())
+        self.assertIn(str(external.pid), snapshot["externalHeavyProcesses"])
+        self.assertEqual(snapshot["availableHeavySlots"], 0)
+        self.assertIn(first, snapshot["leases"])
+        self.assertTrue(any(item["token"] == second for item in snapshot["queue"]))
+        self.assertIsNone(external.poll())
+        self.assertFalse(signals.exists())
+        release.touch()
+        self.assertEqual(external.wait(timeout=5), 0)
+        wait_for(lambda: second in self.status().get("leases", {}))
+        self.assertEqual(self.status()["externalHeavyProcesses"], {})
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc process observation")
+    def test_external_heavy_ignores_partial_names_and_survives_emergency(self):
+        name = "fmext" + uuid.uuid4().hex[:8]
+        external, release, signals = self.external_process(name)
+        self.linux_config([name[:-1]])
+        self.assertEqual(self.acquire("test")[1], "leased")
+        (self.root / "clock").write_text("245")
+        wait_for(lambda: self.status()["policy"]["level"] == "Full")
+        second, state = self.acquire("test")
+        if state == "queued":
+            wait_for(lambda: second in self.status().get("leases", {}))
+        self.assertEqual(self.status()["externalHeavyProcesses"], {})
+        self.request("emergency", evidence="synthetic emergency for external isolation")
+        wait_for(lambda: self.status()["policy"]["level"] == "Stop and cancel")
+        self.assertIsNone(external.poll())
+        self.assertFalse(signals.exists())
+        release.touch()
+        self.assertEqual(external.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc process observation")
+    def test_external_heavy_matching_process_is_never_cancelled(self):
+        name = "fmext" + uuid.uuid4().hex[:8]
+        external, release, signals = self.external_process(name)
+        self.linux_config([name])
+        managed = self.job("echo started; exec sleep 120")
+        wait_for(lambda: select.select([managed.stdout], [], [], 0)[0])
+        self.assertEqual(managed.stdout.readline().strip(), "started")
+        self.request("emergency", evidence="synthetic emergency for external isolation")
+        managed.communicate(timeout=12)
+        self.assertNotEqual(managed.returncode, 0)
+        snapshot = self.status()
+        self.assertEqual(snapshot["policy"]["level"], "Stop and cancel")
+        self.assertIn(str(external.pid), snapshot["externalHeavyProcesses"])
+        self.assertIsNone(external.poll())
+        self.assertNotEqual(Path(f"/proc/{external.pid}/stat").read_text().split(") ", 1)[1][0], "T")
+        self.assertFalse(signals.exists())
+        release.touch()
+        self.assertEqual(external.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux headroom source")
+    def test_linux_headroom_admission_without_monitor_and_invalid_readings_hold(self):
+        self.linux_config([])
+        wait_for(lambda: not (self.root / "monitor.json").exists())
+        self.assertNotIn("power", self.status()["telemetry"])
+        self.assertNotIn("thermalState", self.status()["telemetry"])
+        job = self.job("printf linux-admitted")
+        stdout, stderr = job.communicate(timeout=12)
+        self.assertEqual(job.returncode, 0, stderr)
+        self.assertEqual(stdout, "linux-admitted")
+        wait_for(lambda: not self.status().get("leases"))
+        (self.root / "clock").write_text("245")
+        (self.root / "proc/loadavg").write_text("9999 0 0 1/10 100\n")
+        queued, state = self.acquire("test")
+        self.assertEqual(state, "queued")
+        self.request("cancel-queued", token=queued)
+        (self.root / "proc/loadavg").write_text("0 0 0 1/10 100\n")
+        (self.root / "proc/meminfo").write_text("MemTotal: 33554432 kB\nMemAvailable: 1048576 kB\n")
+        queued, state = self.acquire("test")
+        self.assertEqual(state, "queued")
+        self.request("cancel-queued", token=queued)
+        (self.root / "proc/meminfo").write_text("MemTotal: 33554432 kB\n")
+        queued, state = self.acquire("test")
+        self.assertEqual(state, "queued")
+        self.assertEqual(self.status()["policy"]["level"], "Stop")
+        self.assertIn("unavailable", self.status()["reason"])
+
     def test_memory_relaxation_admits_existing_queue_and_new_larger_reservation(self):
         token, state = self.acquire("worker", memory=10240)
         self.assertEqual(state, "leased")
@@ -3515,6 +3644,21 @@ class LevelOwnerTests(unittest.TestCase):
         self.assertEqual(record["clock"], {"wall": self.now, "monotonic": self.now,
                                            "uptime": self.now, "boot": "fixture-boot"})
 
+    def test_shadow_reports_external_process_without_restricting_admission(self):
+        self.config.update(policyMode="shadow", externalHeavyProcesses=["Runner.Worker"])
+        observation = {123: {"name": "Runner.Worker", "start": "1"}}
+        with mock.patch.object(resource, "external_heavy_processes", return_value=observation):
+            self.step(122)
+            status = self.request("status")
+            self.assertEqual(status["externalHeavyProcesses"], observation)
+            self.assertEqual(status["availableHeavySlots"], 1)
+            token, state = self.acquire("exclusive")
+            self.assertEqual(state, "leased")
+            self.assertEqual(self.request("status")["availableHeavySlots"], 0)
+            self.assertEqual(self.acquire("test")[1], "queued")
+            self.request("release", token=token)
+            self.assertEqual(self.request("status")["availableHeavySlots"], 1)
+
     def test_measured_peaks_and_defaults_are_exposed(self):
         self.budget.data["taskPeakMiB"] = {"exclusive": {"fixture": {"peakMiB": 1591, "observed": 0}},
                                            "browser": {"fixture": {"peakMiB": 2048, "observed": 0}}}
@@ -3703,6 +3847,71 @@ class LevelOwnerTests(unittest.TestCase):
         self.assertFalse(resource.capacity_relaxation(self.config, previous))
         self.assertFalse(resource.capacity_relaxation(dict(previous, policyMode="shadow"), self.config))
         self.assertFalse(resource.capacity_relaxation(previous, dict(self.config, graceSeconds=2)))
+
+    def test_external_heavy_and_linux_config_validation(self):
+        path = self.root / "config.json"
+        for names in ("Runner.Worker", None, [1], [True], [{}], [""], ["/bin/job"],
+                      ["job\n"], ["job\0"], ["job", "job"]):
+            path.write_text(json.dumps(dict(self.config, externalHeavyProcesses=names)))
+            with self.subTest(names=names), self.assertRaisesRegex(resource.Refusal, "externalHeavyProcesses"):
+                resource.load_config(str(path))
+        for source, mode, platform in (("unknown", "on", "linux"), ("linux", "shadow", "linux"),
+                                       ("linux", "on", "darwin")):
+            path.write_text(json.dumps(dict(self.config, telemetrySource=source, policyMode=mode)))
+            with self.subTest(source=source, mode=mode, platform=platform), mock.patch.object(resource.sys, "platform", platform):
+                with self.assertRaises(resource.Refusal):
+                    resource.load_config(str(path))
+        linux = dict(self.config, telemetrySource="linux", externalHeavyProcesses=["Runner.Worker"])
+        linux.pop("monitorPath")
+        path.write_text(json.dumps(linux))
+        with mock.patch.object(resource.sys, "platform", "linux"):
+            self.assertEqual(resource.load_config(str(path))[1]["externalHeavyProcesses"], ["Runner.Worker"])
+        with mock.patch.object(resource.sys, "platform", "darwin"):
+            path.write_text(json.dumps(dict(self.config, externalHeavyProcesses=["Runner.Worker"])))
+            with self.assertRaisesRegex(resource.Refusal, "requires Linux"):
+                resource.load_config(str(path))
+        # The monitor default still requires its input path.
+        linux.pop("telemetrySource")
+        linux.pop("externalHeavyProcesses")
+        path.write_text(json.dumps(linux))
+        with self.assertRaisesRegex(resource.Refusal, "monitorPath"):
+            resource.load_config(str(path))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc process observation")
+    def test_external_heavy_ignores_matching_executable_basename(self):
+        name = "external-job-" + uuid.uuid4().hex
+        executable = self.root / name
+        shutil.copy2(shutil.which("sleep"), executable)
+        child = subprocess.Popen([str(executable), "60"], start_new_session=True)
+        try:
+            wait_for(lambda: os.readlink(f"/proc/{child.pid}/exe") == str(executable))
+            self.assertNotEqual(Path(f"/proc/{child.pid}/comm").read_text().strip(), name)
+            self.config["externalHeavyProcesses"] = [name]
+            self.step()
+            self.assertNotIn(child.pid, self.request("status")["externalHeavyProcesses"])
+            self.assertEqual(self.request("status")["availableHeavySlots"], 2)
+            token, state = self.acquire("exclusive")
+            self.assertEqual(state, "leased")
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+
+    def test_linux_install_preserves_external_heavy_cap(self):
+        self.config.update(telemetrySource="linux", externalHeavyProcesses=["Runner.Worker"])
+        self.config.pop("monitorPath")
+        path = self.root / "config.json"
+        path.write_text(json.dumps(self.config))
+        self.budget.digest = resource.config_digest(self.config)
+        self.budget.data["pendingPolicy"] = str(path)
+        with mock.patch.object(resource.sys, "platform", "linux"):
+            self.budget.activate_pending_policy()
+        self.assertEqual(json.loads(path.read_text())["maxHeavyJobs"], 2)
+        self.budget.lock.close()
+        destination = self.root / "installed"
+        args = types.SimpleNamespace(destination=str(destination), wait=False)
+        self.assertEqual(resource.install_owner(args, str(path), self.config, self.budget.digest), 0)
+        self.assertEqual(json.loads(path.read_text())["maxHeavyJobs"], 2)
+        self.assertEqual(json.loads(path.read_text())["externalHeavyProcesses"], ["Runner.Worker"])
 
     def test_empty_policy_change_preserves_latch_and_rejects_live_change(self):
         token, _ = self.acquire("test")
