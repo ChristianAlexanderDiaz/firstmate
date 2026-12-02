@@ -889,7 +889,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         check = self.job(f'echo priority >> {order}', priority=True)
         queue = wait_for(lambda: len(self.status().get("queue", [])) == 2 and self.status()["queue"])
         self.assertEqual([q["priority"] for q in queue], [False, True])
-        self.assertEqual(self.status()["leases"][held["token"]], held)
+        current = self.status()["leases"][held["token"]]
+        # Heartbeats and owner samples can advance while the jobs queue, and
+        # the holder's short-lived sleep children change its member list.
+        volatile = {"heartbeat", "idleSince", "idleCPU", "peakMiB", "quarantined", "members"}
+        for lease in (held, current):
+            self.assertIn(held["group"], lease["members"])
+        self.assertEqual({k: v for k, v in current.items() if k not in volatile},
+                         {k: v for k, v in held.items() if k not in volatile})
         marker.touch()
         for child in (holder, check, plain):
             child.communicate(timeout=12)
