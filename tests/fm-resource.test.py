@@ -1138,8 +1138,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         lock = self.root / "exclusive"
         code = f"mkdir {lock} || exit 99; sleep 0.15; rmdir {lock}"
         jobs = [self.job(code, env=dict(os.environ, FM_HOME=str(self.root / f"home-{n}"))) for n in range(6)]
+        deadline = time.monotonic() + 60
         for job in jobs:
-            out, err = job.communicate(timeout=15)
+            out, err = job.communicate(timeout=max(0, deadline - time.monotonic()))
             self.assertEqual(job.returncode, 0, out + err)
         self.assertFalse(self.status()["leases"])
 
