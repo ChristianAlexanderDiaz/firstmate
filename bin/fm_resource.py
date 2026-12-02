@@ -1645,6 +1645,7 @@ def rpc(config, digest, *, wait=None, **request):
     idempotent, including a restart after persistence but before acknowledgement.
     """
     deadline = time.monotonic() + 120
+    retries = 0
     while True:
         try:
             return rpc_once(config, digest, wait=wait, **request)
@@ -1654,6 +1655,10 @@ def rpc(config, digest, *, wait=None, **request):
                 raise Refusal("budget owner unavailable for restart recovery; compute is held") from None
             if not wait():
                 raise InterruptedError("budget wait cancelled") from None
+            retries += 1
+            retry_marker = os.environ.get("FM_RESOURCE_TEST_RETRY_MARKER")
+            if retry_marker and retries == 3:
+                Path(retry_marker).touch()
             retry_interval = float(os.environ.get("FM_RESOURCE_TEST_RETRY_INTERVAL", "2"))
             time.sleep(min(retry_interval, max(0, deadline - time.monotonic())))
 

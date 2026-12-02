@@ -876,7 +876,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(state, "leased")
         clock.write_text(str(int(clock.read_text()) + 31))
         nested = f"{CLI} --config {self.root / 'config.json'} run --class exclusive -- /bin/echo UNSAFE"
-        job = self.job(f"{nested}; echo outer-rc=$?", kind="build")
+        job = self.job(f"{nested}; echo outer-rc=$?", kind="build",
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         out, err = job.communicate(timeout=15)
         self.assertEqual(job.returncode, 0, err)
         self.assertIn("outer-rc=75", out)
@@ -1116,13 +1117,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertNotIn("UNSAFE", result.stdout)
 
     def test_queue_cancellation_and_weight_limits(self):
-        first = self.job("sleep 1", env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
+        finish = self.root / "finish-first"
+        first = self.job(f"while [ ! -e {finish} ]; do sleep 0.05; done",
+                         env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         wait_for(lambda: self.status().get("leases"))
         second = self.job("echo UNSAFE", wait=0.2)
         out, err = second.communicate(timeout=5)
         self.assertEqual(second.returncode, 75, err)
         self.assertIn("held: queue deadline reached; retry later", err)
         self.assertNotIn("UNSAFE", out)
+        finish.touch()
         first.communicate(timeout=10)
         self.assertFalse(self.status()["queue"])
         result = self.call("run", "--memory-mib", "9999999", "--", "true")
@@ -1260,7 +1264,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_configured_run_honors_gaming_lock_and_queue_deadline(self):
         (self.root / "state/.gaming").touch()
-        env = dict(os.environ, FM_HOME=str(self.root))
+        env = dict(os.environ, FM_HOME=str(self.root), FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         env.pop("FM_STATE_OVERRIDE", None)
         with (self.root / "state/.heavy-job.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -2393,13 +2397,15 @@ setTimeout(() => fs.rmdirSync('active-test'), 300);
         self.stop()
         for name, argv in (("npm", ["version", "patch"]), ("pnpm", ["run", "test"]),
                 ("yarn", ["version"]), ("yarn", ["build"])):
+            marker = self.root / "retry-marker"
+            marker.unlink(missing_ok=True)
             child = subprocess.Popen([str(directory / "bin" / name), *argv],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                env=dict(os.environ, FM_RESOURCE_TEST_RETRY_INTERVAL="0.05"))
+                env=dict(os.environ, FM_RESOURCE_TEST_RETRY_INTERVAL="0.05",
+                    FM_RESOURCE_TEST_RETRY_MARKER=str(marker)))
             self.children.append(child)
-            # Long enough for the client to install its interrupt handler under load
-            # and to cross many shortened retries while the owner is absent.
-            time.sleep(1.0)
+            # The third retry proves the interrupt handler is installed and the owner is absent.
+            wait_for(marker.exists)
             self.assertIsNone(child.poll(), "mutating work must wait for owner recovery")
             child.terminate()
             output, errors = child.communicate(timeout=6)
