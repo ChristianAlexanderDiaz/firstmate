@@ -1489,6 +1489,32 @@ test_branch_actor_scoped_ack_never_swallows_a_main_owned_row() {
   pass "a branch-actor scoped ack never swallows an unacked main-owned row, and main's later drain sees exactly what remains"
 }
 
+test_main_ack_preserves_rows_released_after_presentation() {
+  local dir state
+  dir=$(make_case released-before-ack)
+  state="$dir/state"
+  append_wake "$state" stale worker 'stale: worker' || fail "stale append failed"
+  append_wake "$state" check poll 'check: poll result' || fail "check append failed"
+  FM_STATE_OVERRIDE="$state" "$GRANT" activate "$$" released-before-ack || fail "owner activation failed"
+  FM_STATE_OVERRIDE="$state" "$GRANT" publish released-before-ack 1 || fail "grant publication failed"
+
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/main.out" 2> "$dir/main.err" || fail "main drain failed"
+  assert_grep 'check: poll result' "$dir/main.out" "main omitted its check"
+  ! grep -Fq 'stale: worker' "$dir/main.out" || fail "main presented the branch row"
+  assert_grep '--ack-through 2 ' "$dir/main.err" "main did not present the higher sequence"
+
+  FM_STATE_OVERRIDE="$state" "$GRANT" release released-before-ack || fail "grant release failed"
+  ack_drain_err "$state" "$dir/main.err" || fail "main acknowledgement failed"
+  assert_grep 'stale: worker' "$state/.wake-queue" "main acknowledgement lost the unseen released row"
+  ! grep -Fq 'check: poll result' "$state/.wake-queue" || fail "main left its handled check queued"
+
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/next.out" 2> "$dir/next.err" || fail "next drain failed"
+  assert_grep 'stale: worker' "$dir/next.out" "next drain omitted the released row"
+  ack_drain_err "$state" "$dir/next.err" || fail "released row acknowledgement failed"
+  [ ! -s "$state/.wake-queue" ] || fail "presented and handled rows remained queued"
+  pass "main acknowledgement leaves an unseen branch-released row for the next drain"
+}
+
 test_main_drain_excludes_rows_already_granted_to_branch() {
   local dir state out err sequence generation
   dir=$(make_case main-excludes-branch-grant)
@@ -3712,6 +3738,7 @@ test_enrichment_preserves_all_unread_lines_and_status_file_failures
 test_slow_annotation_does_not_block_append_and_deleted_file_fails_open
 test_branch_actor_scoped_ack_never_swallows_a_main_owned_row
 test_main_drain_excludes_rows_already_granted_to_branch
+test_main_ack_preserves_rows_released_after_presentation
 test_branch_ack_commits_secondmate_stall_receipts
 test_main_is_never_told_to_drain_rows_only_the_branch_owns
 test_uncountable_queue_still_raises_the_pending_alarm
