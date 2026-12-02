@@ -2666,6 +2666,10 @@ fm_wake_print_deduped() {
       dedupe = $3 SUBSEP $4
       if ($3 == "heartbeat") {
         dedupe = "heartbeat"
+      } else if ($3 == "check") {
+        # Check results have no status log to recover a different payload from.
+        # Length-prefix the key so field separators inside it cannot collide.
+        dedupe = $3 SUBSEP length($4) ":" $4 $5
       }
       if (!(dedupe in seen)) {
         order[++count] = dedupe

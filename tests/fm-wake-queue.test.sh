@@ -276,6 +276,24 @@ SH
   pass "sequence replacement failure leaves the old counter and queue intact"
 }
 
+test_same_key_check_results_preserve_distinct_payloads() {
+  local dir state
+  dir=$(make_case distinct-check-results)
+  state="$dir/state"
+  append_wake "$state" check poll 'check: artifact A failed' || fail "first check append failed"
+  append_wake "$state" check poll 'check: artifact B ready' || fail "second check append failed"
+  append_wake "$state" check poll 'check: artifact B ready' || fail "duplicate check append failed"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/drain.out" 2> "$dir/drain.err" || fail "check drain failed"
+  assert_grep 'check: artifact A failed' "$dir/drain.out" "same-key check deduplication lost the earlier result"
+  [ "$(grep -Fc 'check: artifact B ready' "$dir/drain.out")" -eq 1 ] \
+    || fail "identical check payloads were not deduplicated"
+  [ "$(awk -F '\t' '$3 == "check" { n++ } END { print n+0 }' "$dir/drain.out")" -eq 2 ] \
+    || fail "drain did not present exactly the two distinct check results"
+  ack_drain_err "$state" "$dir/drain.err" || fail "check acknowledgement failed"
+  [ ! -s "$state/.wake-queue" ] || fail "represented check results remained queued"
+  pass "same-key checks preserve distinct results while coalescing identical payloads"
+}
+
 test_drain_dedupes_obvious_duplicates() {
   local dir state out count
   dir=$(make_case dedupe)
@@ -3791,6 +3809,7 @@ test_not_working_stale_enqueue_before_suppressor
 test_check_output_is_queued
 test_atomic_double_drain
 test_drain_dedupes_obvious_duplicates
+test_same_key_check_results_preserve_distinct_payloads
 test_damaged_sequence_counter_does_not_reuse_granted_row
 test_sequence_replacement_failure_preserves_counter_and_queue
 test_drain_asserts_watcher_liveness
