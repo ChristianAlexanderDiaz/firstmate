@@ -1070,7 +1070,8 @@ class Budget:
 
     def tick_once(self):
         self.reconcile()
-        self.external_heavy = external_heavy_processes(self.config.get("externalHeavyProcesses", []))
+        if self.config.get("externalHeavyProcesses") or self.external_heavy:
+            self.external_heavy = external_heavy_processes(self.config.get("externalHeavyProcesses", []))
         self.activate_pending_policy()
         self.host = host_capacity()
         self.observe_cpu()
@@ -1463,7 +1464,8 @@ class Budget:
                     self.table.pop(pid, None)
                     self.table.update(process_table([pid]))
         if op in ("acquire", "inherit"):
-            self.external_heavy = external_heavy_processes(self.config.get("externalHeavyProcesses", []))
+            if self.config.get("externalHeavyProcesses") or self.external_heavy:
+                self.external_heavy = external_heavy_processes(self.config.get("externalHeavyProcesses", []))
             # Recheck the small monitor snapshot at every admission boundary:
             # fresh heat/pressure warnings must not wait for the next tick.
             # Only process enumeration and host capacity sampling are cached.
