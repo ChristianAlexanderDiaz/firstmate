@@ -3862,8 +3862,8 @@ class LevelOwnerTests(unittest.TestCase):
         with self.assertRaisesRegex(resource.Refusal, "monitorPath"):
             resource.load_config(str(path))
 
-    @unittest.skipUnless(sys.platform == "linux", "Linux executable basename observation")
-    def test_external_heavy_executable_basename_and_exclusive_admission(self):
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc process observation")
+    def test_external_heavy_ignores_matching_executable_basename(self):
         name = "external-job-" + uuid.uuid4().hex
         executable = self.root / name
         shutil.copy2(shutil.which("sleep"), executable)
@@ -3873,16 +3873,10 @@ class LevelOwnerTests(unittest.TestCase):
             self.assertNotEqual(Path(f"/proc/{child.pid}/comm").read_text().strip(), name)
             self.config["externalHeavyProcesses"] = [name]
             self.step()
-            self.assertIn(child.pid, self.request("status")["externalHeavyProcesses"])
-            self.assertEqual(self.request("status")["availableHeavySlots"], 1)
+            self.assertNotIn(child.pid, self.request("status")["externalHeavyProcesses"])
+            self.assertEqual(self.request("status")["availableHeavySlots"], 2)
             token, state = self.acquire("exclusive")
-            self.assertEqual(state, "queued")
-            self.request("cancel-queued", token=token)
-            token, state = self.acquire("test")
             self.assertEqual(state, "leased")
-            self.bind_nested(token, 0)
-            self.assert_requeue_refusal(token, "exclusive", None,
-                                        "exclusive work runs alone and 1 other heavy job is running")
         finally:
             child.terminate()
             child.wait(timeout=5)
