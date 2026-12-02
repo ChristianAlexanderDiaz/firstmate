@@ -175,9 +175,13 @@ class ResourceTests(unittest.TestCase):
             "graceSeconds": 1}
         self.write("config.json", self.config)
         self.write("input.json", SAMPLE)
+        self.write("wall-epoch", time.time() - time.monotonic())
         (self.root / "clock").write_text("0")
         self.log = open(self.root / "owner.log", "w+")
         self.children = []
+        self.publisher = subprocess.Popen([sys.executable, str(ROOT / "tests/fixtures/resource-owner.py"),
+            str(ROOT / "bin/fm_resource.py"), str(self.root), "--publish"], stdout=self.log, stderr=self.log)
+        self.addCleanup(self.stop_publisher)
         self.start()
         wait_for(lambda: self.status()["reason"].startswith("recovery hysteresis"))
         (self.root / "clock").write_text("121")
@@ -202,6 +206,11 @@ class ResourceTests(unittest.TestCase):
             self.server.send_signal(sig)
             self.server.wait(timeout=5)
 
+    def stop_publisher(self):
+        if self.publisher.poll() is None:
+            self.publisher.terminate()
+        self.publisher.wait(timeout=5)
+
     def tearDown(self):
         (self.root / "release-response").touch()
         for child in self.children:
@@ -217,6 +226,7 @@ class ResourceTests(unittest.TestCase):
                 if stream is not None:
                     stream.close()
         self.stop()
+        self.stop_publisher()
         self.log.close()
         self.temp.cleanup()
 
@@ -968,21 +978,112 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(installer.returncode, 0, errors)
         wait_for(lambda: json.loads((self.root / "config.json").read_text()).get("policyMode") == "on")
 
-    def test_ten_waiting_clients_keep_owner_cpu_below_two_percent(self):
+    def ten_waiting_clients(self):
         sample = copy.deepcopy(SAMPLE)
         sample["power"]["batteryPercent"] = 29
         self.write("input.json", sample)
         wait_for(lambda: self.status()["reason"] == "battery below 30% admission reserve")
         jobs = [self.job("true") for _ in range(10)]
         wait_for(lambda: len(self.status().get("queue", [])) == 10)
+        return jobs
+
+    def assert_waiting_owner_cpu(self, jobs):
+        # Telemetry is published by a separate process, as it is in production.
+        # Count the entire owner process, including any future worker threads.
         before = resource.process_table([self.server.pid])[self.server.pid]["cpuSeconds"]
         started = time.monotonic()
         time.sleep(10)
         after = resource.process_table([self.server.pid])[self.server.pid]["cpuSeconds"]
         percent = 100 * (after - before) / (time.monotonic() - started)
-        print(f"owner CPU with ten waiting clients: {percent:.2f}%")
-        self.assertLess(percent, 2)
+        label = "slow waiter" if (self.root / "slow-waiter").exists() else "ten waiting clients"
+        print(f"owner CPU with {label}: {percent:.2f}%", flush=True)
+        self.assertIsNone(self.server.poll())
         self.assertTrue(all(job.poll() is None for job in jobs))
+        self.assertEqual(len(self.status().get("queue", [])), 10)
+        self.assertLess(percent, 2, "owner waiting CPU must stay below 2%")
+
+    def test_ten_waiting_clients_keep_owner_cpu_below_two_percent(self):
+        self.assert_waiting_owner_cpu(self.ten_waiting_clients())
+
+    def test_waiting_owner_cpu_assertion_catches_slow_waiter(self):
+        jobs = self.ten_waiting_clients()
+        (self.root / "slow-waiter").touch()
+        with self.assertRaisesRegex(AssertionError, "owner waiting CPU must stay below 2%"):
+            self.assert_waiting_owner_cpu(jobs)
+
+    def wait_socket(self, token):
+        connection = resource.socket.socket(resource.socket.AF_UNIX)
+        self.addCleanup(connection.close)
+        connection.settimeout(12)
+        connection.connect(self.config["socketPath"])
+        connection.sendall(json.dumps(dict(op="wait", token=token, controller=resource.identity(os.getpid()),
+            configDigest=resource.load_config(str(self.root / "config.json"))[2])).encode() + b"\n")
+        return connection
+
+    def test_wait_subscription_admits_without_blocking_other_requests(self):
+        holder, _ = self.acquire("exclusive")
+        token, state = self.acquire("test")
+        self.assertEqual(state, "queued")
+        connection = self.wait_socket(token)
+        self.assertFalse(select.select([connection], [], [], 2.2)[0])
+        self.assertIn(token, [q["token"] for q in self.status()["queue"]])
+        self.request("release", token=holder)
+        self.assertEqual(json.loads(connection.recv(65536))["state"], "leased")
+        self.assertEqual(self.request("wait", token=token,
+            controller=resource.identity(os.getpid()))["state"], "leased")
+
+    def test_wait_subscription_disconnect_retains_queue_and_cancel_notifies(self):
+        self.acquire("exclusive")
+        token, _ = self.acquire("test")
+        connection = self.wait_socket(token)
+        self.assertFalse(select.select([connection], [], [], 0.2)[0])
+        connection.close()
+        self.assertIn(token, [q["token"] for q in self.status()["queue"]])
+        connection = self.wait_socket(token)
+        self.assertFalse(select.select([connection], [], [], 0.2)[0])
+        self.request("cancel-queued", token=token)
+        result = json.loads(connection.recv(65536))
+        self.assertFalse(result["ok"])
+        self.assertIn("no longer active", result["error"])
+
+    def test_wait_subscription_rejects_another_controller(self):
+        self.acquire("exclusive")
+        controller = subprocess.Popen(["/bin/sleep", "30"])
+        self.children.append(controller)
+        token, _ = self.acquire("test", controller=resource.identity(controller.pid))
+        with self.assertRaisesRegex(resource.Refusal, "another controller"):
+            self.request("wait", token=token, controller=resource.identity(os.getpid()))
+        self.assertIn(token, [q["token"] for q in self.status()["queue"]])
+
+    def check_waiting_client_restart(self):
+        try:
+            holder, _ = self.acquire("exclusive")
+            job = self.job("printf admitted")
+            token = wait_for(lambda: next((q["token"] for q in self.status().get("queue", [])), None))
+            self.stop()
+            self.start()
+            self.assertIn(token, [q["token"] for q in self.status()["queue"]])
+            # Restart recovery still uses the normal policy dwell.
+            wait_for(lambda: self.status()["reason"].startswith("recovery hysteresis"))
+            clock = self.root / "clock"
+            self.write("clock", int(clock.read_text()) + 121)
+            wait_for(lambda: self.status()["reason"] == "ready")
+            self.request("release", token=holder)
+            stdout, stderr = job.communicate(timeout=12)
+            self.assertEqual(job.returncode, 0, stderr)
+            self.assertEqual(stdout, "admitted")
+            wait_for(lambda: not self.status().get("leases"))
+        except (AssertionError, subprocess.TimeoutExpired):
+            print("restart failure status:", json.dumps(self.status()), flush=True)
+            print("restart owner log:", (self.root / "owner.log").read_text(), flush=True)
+            raise
+
+    def test_waiting_client_recovers_after_owner_restart(self):
+        self.check_waiting_client_restart()
+
+    def test_legacy_waiting_client_recovers_after_owner_restart(self):
+        (self.root / "legacy-wait").touch()
+        self.check_waiting_client_restart()
 
     def test_long_queued_request_emits_one_wake_naming_the_holder(self):
         self.job("sleep 30", kind="exclusive")
@@ -3998,6 +4099,32 @@ class LevelOwnerTests(unittest.TestCase):
 
 
 class RestartRPCTests(unittest.TestCase):
+    def test_long_queue_wait_does_not_consume_outage_recovery_window(self):
+        now = [0]
+        def sleep(seconds):
+            now[0] += seconds
+        def disconnected(*args, **kwargs):
+            if kwargs["op"] == "wait":
+                now[0] += 300
+                raise EOFError("owner restarted after a long queue hold")
+            raise ConnectionRefusedError
+        with mock.patch.object(resource.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(resource.time, "sleep", side_effect=sleep), \
+                mock.patch.object(resource, "rpc_once", side_effect=disconnected) as rpc:
+            with self.assertRaises(resource.AdmissionWaitDisconnected):
+                resource.rpc({}, "digest", wait=lambda: True, op="wait", token="a" * 32)
+            self.assertEqual(now[0], 300)
+            with self.assertRaisesRegex(resource.Refusal, "restart recovery"):
+                resource.rpc({}, "digest", wait=lambda: True, op="acquire", token="a" * 32)
+        self.assertEqual(now[0], 420)
+        self.assertEqual(len(rpc.call_args_list), 62)
+        self.assertTrue(all(call.kwargs["token"] == "a" * 32 for call in rpc.call_args_list))
+
+    def test_cancelled_subscription_disconnect_does_not_reacquire(self):
+        with mock.patch.object(resource, "rpc_once", side_effect=EOFError):
+            with self.assertRaises(InterruptedError):
+                resource.rpc({}, "digest", wait=lambda: False, op="wait", token="a" * 32)
+
     def test_retry_is_bounded_and_reuses_mutation_arguments(self):
         now = [0]
         def sleep(seconds):

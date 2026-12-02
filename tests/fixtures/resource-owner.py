@@ -2,6 +2,8 @@
 """Fixture only: fresh synthetic dotfiles monitor and controllable policy clock.
 
 The production owner and every real client/socket path remain intact.
+Run with --publish to generate telemetry in a separate test-owned process,
+so owner CPU measurements exclude the synthetic monitor's work.
 An optional process-table.json supplies synthetic process identities; otherwise
 an orphan-controller marker reports one live process as parented by process 1.
 An optional legacy-owner marker models an owner that predates
@@ -14,7 +16,6 @@ import os
 import signal
 from pathlib import Path
 import sys
-import threading
 import time
 import types
 
@@ -52,12 +53,12 @@ resource.Budget.__init__ = init
 real_time = time
 real_uptime = resource.uptime
 real_process_table = resource.process_table
-wall_epoch = real_time.time() - real_time.monotonic()
+wall_epoch = float((root / "wall-epoch").read_text())
 
 
 def wall_time():
-    # Keep the synthetic monitor and owner on one stable wall-clock basis.
-    # Host clock corrections must not restart this fixture's policy recovery.
+    # Share one stable basis with the publisher, including after owner restart.
+    # Host clock corrections must not make synthetic telemetry look stale.
     return wall_epoch + real_time.monotonic()
 
 
@@ -104,9 +105,14 @@ def handle(budget, request):
             raise resource.Refusal("unknown request operation")
         request.pop("restartProtocol", None)
     legacy = (root / "legacy-owner").exists() and isinstance(request, dict)
+    legacy_wait = (root / "legacy-wait").exists()
+    if legacy_wait and request.get("op") == "wait":
+        raise resource.Refusal("unknown request operation")
     if legacy and request.get("op") == "inherit-browser":
         raise resource.Refusal("invalid request nonce")
     result = real_handle(budget, request)
+    if legacy_wait:
+        result.pop("waitProtocol", None)
     drop = root / "drop-response"
     if drop.exists() and drop.read_text() == request.get("op"):
         drop.unlink()
@@ -127,6 +133,20 @@ def handle(budget, request):
 
 
 resource.Budget.handle = handle
+real_tick = resource.Budget.tick
+
+
+def tick(budget):
+    real_tick(budget)
+    if (root / "slow-waiter").exists():
+        # Deliberately spend CPU per waiting client, independent of host
+        # scheduling, to prove the waiting-cost assertion detects a regression.
+        until = time.thread_time() + 0.02 * len(budget.data["queue"])
+        while time.thread_time() < until:
+            pass
+
+
+resource.Budget.tick = tick
 
 
 def awake_uptime():
@@ -172,6 +192,8 @@ def publish():
         real_time.sleep(0.05)
 
 
-threading.Thread(target=publish, daemon=True).start()
-name, config, digest = resource.load_config(str(root / "config.json"))
-resource.serve(config, digest)
+if sys.argv[3:] == ["--publish"]:
+    publish()
+else:
+    name, config, digest = resource.load_config(str(root / "config.json"))
+    resource.serve(config, digest)
