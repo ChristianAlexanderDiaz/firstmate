@@ -1461,9 +1461,8 @@ class Budget:
         if op in ("acquire", "inherit"):
             if self.config.get("externalHeavyProcesses") or self.external_heavy:
                 self.external_heavy = external_heavy_processes(self.config.get("externalHeavyProcesses", []))
-            # Recheck the small monitor snapshot at every admission boundary:
-            # fresh heat/pressure warnings must not wait for the next tick.
-            # Only process enumeration and host capacity sampling are cached.
+            # Recheck policy readings at every admission boundary so fresh
+            # heat or pressure warnings do not wait for the next tick.
             self.reason, _ = self.policy()
             self.event(self.reason)
         if op == "status":

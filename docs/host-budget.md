@@ -49,7 +49,7 @@ Installation preserves the explicit heavy-job ceiling for Linux and external-pro
 Upgraded clients tolerate bounded owner outages, and the replacement owner recovers the persisted process identities and reservations.
 A legacy ledger containing only a digest cannot prove a relaxation; first start the updated owner with the matching original policy to record it, or reconcile the ledger before changing policy.
 
-`bin/fm-resource-run status` gives the compact exception view, active reservations, pending queue, monitor timestamp and last cause, with a `summary` line containing the UTC clock, policy mode, level, reason, since time, waiting tasks and earliest step-up time.
+`bin/fm-resource-run status` gives the compact exception view, active reservations, pending queue, monitor timestamp when available and last cause, with a `summary` line containing the UTC clock, policy mode, level, reason, since time, waiting tasks and earliest step-up time.
 The owner appends cause changes with ISO-8601 UTC timestamps to its private `transitions.jsonl` and emits the same records to stdout.
 Ordinary ready/hold changes remain available for diagnosis, but quarantine-note flickers alone do not create transitions.
 An uninterrupted hold emits an additional record after ten minutes even when its reason never changes; its monotonic duration is recorded as `heldSeconds` and resets when admission becomes ready or the owner restarts.
@@ -189,7 +189,7 @@ Nested reservation growth uses the same headroom checks as queued work; nested e
 With monitor telemetry, admission combines measured free memory with pressure, swap, CPU load and reservations for recently admitted or increased work whose RSS has not caught up.
 The resident-session exemption for warning memory pressure remains; sustained swap growth, unknown readings and critical pressure still hold resident admissions.
 
-Level reductions are immediate; recovery climbs only one level per uninterrupted dwell: 240 seconds after heat, 60 after memory, and 30 after missing readings, source changes or sampling discontinuities.
+With monitor telemetry, level reductions are immediate; recovery climbs only one level per uninterrupted dwell: 240 seconds after heat, 60 after memory, and 30 after missing readings, source changes or sampling discontinuities.
 A shorter intervening problem never shortens an outstanding heat dwell.
 Adapter wattage changes alone on wall power do not restart recovery.
 Thermal critical and emergency-sleep signals latch until explicit evidence-based clearing, including across owner recovery; critical memory, battery cancellation and lid cancellation do not create thermal latches.
