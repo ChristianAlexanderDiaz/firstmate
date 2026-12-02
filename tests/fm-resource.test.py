@@ -3644,6 +3644,21 @@ class LevelOwnerTests(unittest.TestCase):
         self.assertEqual(record["clock"], {"wall": self.now, "monotonic": self.now,
                                            "uptime": self.now, "boot": "fixture-boot"})
 
+    def test_shadow_reports_external_process_without_restricting_admission(self):
+        self.config.update(policyMode="shadow", externalHeavyProcesses=["Runner.Worker"])
+        observation = {123: {"name": "Runner.Worker", "start": "1"}}
+        with mock.patch.object(resource, "external_heavy_processes", return_value=observation):
+            self.step(122)
+            status = self.request("status")
+            self.assertEqual(status["externalHeavyProcesses"], observation)
+            self.assertEqual(status["availableHeavySlots"], 1)
+            token, state = self.acquire("exclusive")
+            self.assertEqual(state, "leased")
+            self.assertEqual(self.request("status")["availableHeavySlots"], 0)
+            self.assertEqual(self.acquire("test")[1], "queued")
+            self.request("release", token=token)
+            self.assertEqual(self.request("status")["availableHeavySlots"], 1)
+
     def test_measured_peaks_and_defaults_are_exposed(self):
         self.budget.data["taskPeakMiB"] = {"exclusive": {"fixture": {"peakMiB": 1591, "observed": 0}},
                                            "browser": {"fixture": {"peakMiB": 2048, "observed": 0}}}
