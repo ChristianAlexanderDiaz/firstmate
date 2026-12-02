@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "stateDirectory": "/home/you/.local/state/firstmate-host-budget",
+  "socketPath": "/tmp/firstmate-resource-1000/owner.sock",
+  "telemetrySource": "linux",
+  "policyMode": "on",
+  "fullLevelEnabled": true,
+  "memoryMiB": 10240,
+  "maxResidentWorkers": 12,
+  "maxHeavyJobs": 2,
+  "externalHeavyProcesses": ["Runner.Worker"],
+  "recoverySeconds": 120,
+  "graceSeconds": 5
+}

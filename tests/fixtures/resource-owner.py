@@ -78,6 +78,13 @@ def process_table(pids=None):
 
 resource.process_table = process_table
 resource.host_capacity = lambda: {"memoryMiB": 32768, "cores": 15, "load1": 0}
+real_linux_headroom = resource.linux_headroom
+if (root / "proc").exists():
+    def fixture_linux_headroom():
+        sample = real_linux_headroom(root / "proc")
+        sample["host"]["cores"] = 15
+        return sample
+    resource.linux_headroom = fixture_linux_headroom
 real_execve = os.execve
 
 

@@ -189,6 +189,56 @@ def host_capacity():
     return {"memoryMiB": memory, "cores": os.cpu_count() or 1, "load1": os.getloadavg()[0]}
 
 
+def linux_headroom(proc=Path("/proc")):
+    """Read admission headroom directly; no invented thermal or power data."""
+    fields = {}
+    for line in (proc / "meminfo").read_text().splitlines():
+        key, value = line.split(":", 1)
+        if key in ("MemTotal", "MemAvailable"):
+            number, unit = value.split()
+            if unit != "kB":
+                raise Refusal("invalid Linux memory units")
+            fields[key] = int(number)
+    total, available = fields["MemTotal"], fields["MemAvailable"]
+    load = float((proc / "loadavg").read_text().split()[0])
+    if total <= 0 or not 0 <= available <= total or not math.isfinite(load) or load < 0:
+        raise Refusal("invalid Linux headroom readings")
+    return {"source": "linux", "memory": {"freePercent": 100 * available / total,
+            "availableMiB": available / 1024},
+            "host": {"memoryMiB": total / 1024, "cores": os.cpu_count() or 1, "load1": load}}
+
+
+def external_heavy_processes(names):
+    """Read matching Linux PIDs across users, separately from owned processes.
+
+    Never adopt these observations into the lease table or signal them.
+    The kernel comm and executable basename are exact matches, not argv text.
+    """
+    if not names:
+        return {}
+    rows = {}
+    for directory in Path("/proc").iterdir():
+        if not directory.name.isdigit():
+            continue
+        try:
+            raw = (directory / "stat").read_text()
+            fields = raw[raw.rfind(")") + 2:].split()
+            if fields[0] == "Z":
+                continue
+            comm = (directory / "comm").read_text().rstrip("\n")
+            try:
+                executable = Path(os.readlink(directory / "exe")).name
+            except OSError:
+                executable = None
+            name = next((name for name in names if name in (comm, executable)), None)
+            if name is not None:
+                rows[int(directory.name)] = {"name": name, "start": fields[19]}
+        except (OSError, ValueError, IndexError):
+            # A process may exit during the snapshot.
+            continue
+    return rows
+
+
 def matches(owner, table):
     return (owner.get("boot") == boot_id() and owner.get("pid") in table and
             table[owner["pid"]]["start"] == owner.get("start"))
@@ -306,7 +356,20 @@ def load_config(name):
         raise Refusal("invalid policyMode: expected shadow or on")
     if type(config.get("fullLevelEnabled", True)) is not bool:
         raise Refusal("invalid fullLevelEnabled")
-    for key in ("stateDirectory", "socketPath", "monitorPath"):
+    source = config.get("telemetrySource", "monitor")
+    if source not in ("monitor", "linux"):
+        raise Refusal("invalid telemetrySource: expected monitor or linux")
+    if source == "linux" and (sys.platform != "linux" or config.get("policyMode") != "on"):
+        raise Refusal("Linux telemetry requires Linux and policyMode=on")
+    names = config.get("externalHeavyProcesses", [])
+    if (not isinstance(names, list) or any(not isinstance(name, str) or not name or
+            "/" in name or "\0" in name or "\n" in name for name in names) or
+            len(set(names)) != len(names)):
+        raise Refusal("invalid externalHeavyProcesses: expected unique exact process basenames")
+    if names and sys.platform != "linux":
+        raise Refusal("externalHeavyProcesses requires Linux")
+    paths = ("stateDirectory", "socketPath") + (("monitorPath",) if source == "monitor" or "monitorPath" in config else ())
+    for key in paths:
         if not isinstance(config.get(key), str) or not Path(config[key]).is_absolute():
             raise Refusal(f"configuration requires absolute {key}")
     if len(config["socketPath"].encode()) > 100:
@@ -358,6 +421,14 @@ class AdmissionPolicy:
         self.portable = True
         self.workers_allowed = False
         self.emergency = emergency or self.emergency
+        if self.config.get("telemetrySource") == "linux":
+            if self.emergency:
+                return 0, "persistent emergency latch requires inspected evidence and explicit clear", "heat", 240
+            if not isinstance(sample, dict) or sample.get("source") != "linux":
+                return 1, "Linux headroom readings unavailable", "missing reading", 30
+            self.portable = False
+            self.workers_allowed = True
+            return (4 if self.config.get("fullLevelEnabled", True) else 3), "ready", "ready", 0
         changed = False
         continuity_error = None
         try:
@@ -621,6 +692,7 @@ class Budget:
         self.reason = "starting: reconciliation and recovery hysteresis required"
         self.priority_hold = None
         self.telemetry = None
+        self.external_heavy = {}
         self.portable = True
         self.metrics = collections.deque(maxlen=900)
         metrics_file = self.root / "metrics.json"
@@ -822,8 +894,12 @@ class Budget:
     def policy(self):
         read_error = None
         try:
-            sample = json.loads(Path(self.config["monitorPath"]).read_text())
-        except (OSError, ValueError) as error:
+            if self.config.get("telemetrySource") == "linux":
+                sample = linux_headroom()
+                self.host = sample["host"]
+            else:
+                sample = json.loads(Path(self.config["monitorPath"]).read_text())
+        except (OSError, ValueError, KeyError, IndexError, Refusal) as error:
             sample = None
             read_error = str(error)
         self.policy_sample = sample
@@ -994,6 +1070,7 @@ class Budget:
 
     def tick_once(self):
         self.reconcile()
+        self.external_heavy = external_heavy_processes(self.config.get("externalHeavyProcesses", []))
         self.activate_pending_policy()
         self.host = host_capacity()
         self.observe_cpu()
@@ -1081,7 +1158,8 @@ class Budget:
             raise Refusal("pending policy config changed externally; inspect before activation")
         already_enabled = current.get("policyMode", "shadow") == "on"
         current.update(policyMode="on", fullLevelEnabled=True)
-        current.pop("maxHeavyJobs", None)
+        if current.get("telemetrySource") != "linux" and not current.get("externalHeavyProcesses"):
+            current.pop("maxHeavyJobs", None)
         self.data.setdefault("compatibleConfigDigests", []).append(self.digest)
         self.config, self.digest = current, config_digest(current)
         self.data.update(configPolicy=current, configDigest=self.digest)
@@ -1173,6 +1251,8 @@ class Budget:
         if not self.class_policy_allows(kind):
             return False
         if self.config.get("policyMode", "shadow") == "on":
+            if kind == "exclusive" and self.external_heavy:
+                return False
             if any(l["class"] != "worker" and (kind == "exclusive" or l["class"] == "exclusive")
                     for token, l in self.data["leases"].items() if token != excluding):
                 return False
@@ -1241,7 +1321,7 @@ class Budget:
         worker = request["class"] == "worker"
         if not worker and not self.class_allowed(request["class"]):
             return False
-        active_heavy = sum(l["class"] != "worker" for l in leases.values())
+        active_heavy = len(self.external_heavy) + sum(l["class"] != "worker" for l in leases.values())
         resident = sum(l["class"] == "worker" for l in leases.values())
         memory = sum(l["memoryMiB"] for l in leases.values())
         adaptive = self.config.get("policyMode", "shadow") == "on"
@@ -1383,6 +1463,7 @@ class Budget:
                     self.table.pop(pid, None)
                     self.table.update(process_table([pid]))
         if op in ("acquire", "inherit"):
+            self.external_heavy = external_heavy_processes(self.config.get("externalHeavyProcesses", []))
             # Recheck the small monitor snapshot at every admission boundary:
             # fresh heat/pressure warnings must not wait for the next tick.
             # Only process enumeration and host capacity sampling are cached.
@@ -1402,7 +1483,8 @@ class Budget:
                 "reservationsMiB": {kind: self.reservation(kind) for kind in CLASSES},
                 "taskReservationsMiB": {kind: {task: self.reservation(kind, task) for task in tasks}
                                         for kind, tasks in self.data.get("taskPeakMiB", {}).items()},
-                "availableHeavySlots": None if math.isinf(self.heavy_slots()) else max(0, self.heavy_slots() - sum(l["class"] != "worker" for l in self.data["leases"].values())),
+                "availableHeavySlots": None if math.isinf(self.heavy_slots()) else max(0, self.heavy_slots() - len(self.external_heavy) - sum(l["class"] != "worker" for l in self.data["leases"].values())),
+                "externalHeavyProcesses": self.external_heavy,
                 "restartProtocol": 1, "headroom": self.host,
                 "pendingPolicy": self.data.get("pendingPolicy"),
                 "leases": self.data["leases"],
@@ -1528,9 +1610,10 @@ class Budget:
                     decision = self.decision or {}
                     raise self.nested_refusal(kind, "the current admission level holds new "
                         f"{kind} work ({decision.get('level', 'Stop')}: {decision.get('reason', self.reason)})")
-                others = sum(l["class"] != "worker" for k, l in self.data["leases"].items() if k != token)
+                others = len(self.external_heavy) + sum(l["class"] != "worker" for k, l in self.data["leases"].items() if k != token)
+                noun = "job" if self.external_heavy else "lease"
                 raise self.nested_refusal(kind, f"exclusive work runs alone and {others} other heavy "
-                    f"lease{'s' if others != 1 else ''} {'are' if others != 1 else 'is'} running")
+                    f"{noun}{'s' if others != 1 else ''} {'are' if others != 1 else 'is'} running")
             memory = request.get("memoryMiB")
             minimum = self.reservation(kind, lease.get("task"))
             memory = minimum if memory is None else memory
@@ -2339,7 +2422,8 @@ def install_owner(args, config_name, config, digest):
                     reason = "offline ledger still contains leases or queued clients; no installation performed"
                 else:
                     desired = dict(config, policyMode="on", fullLevelEnabled=True)
-                    desired.pop("maxHeavyJobs", None)
+                    if desired.get("telemetrySource") != "linux" and not desired.get("externalHeavyProcesses"):
+                        desired.pop("maxHeavyJobs", None)
                     # All writes happen while no owner can acquire the lifetime
                     # lock. Keep emergency evidence and event history intact.
                     atomic_program(destination / "fm_resource.py", content)
@@ -2363,11 +2447,11 @@ def install_owner(args, config_name, config, digest):
 
 def parser():
     p = argparse.ArgumentParser(description="One per-user atomic host budget. No auto-start or unlimited fallback.",
-        epilog="Config schemaVersion=1: absolute stateDirectory (0700), socketPath (private directory), monitorPath; memoryMiB=10240 (legacy aggregate and individual reservation limit), maxResidentWorkers=12, recoverySeconds=120 (legacy dwell), graceSeconds=5. maxHeavyJobs is an optional positive emergency cap, omitted by default. policyMode=shadow|on defaults to shadow; fullLevelEnabled is boolean, defaults to true, and false limits enabled admission to one. Shadow preserves legacy decisions and logs proposed levels each tick in policy.jsonl. On admits by headroom: more than one heavy job needs nominal thermal and AC without battery discharge; fair thermal or battery admits at most one, warning memory admits small classes only, serious heat stops, critical/emergency heat cancels and latches. Battery below 30% stops and below 15% or closed lid on battery cancels. Swap growth >=256 MiB/60s stops admission. Free memory minus candidate reservation and the unresident part of reservations admitted or increased within 60s must remain >=30% of physical RAM. max(load1, non-idle leased CPU workers) plus candidate workers must be <= cores minus 2. Exclusive jobs run without other heavy jobs; at most one new heavy admission every 30s. A heavy lease below 2% CPU for 10 minutes stops reserving CPU and emits one possibly-hung alert; its memory and process ownership remain. Recovery uses 240s heat, 60s memory, 30s missing/source dwell per level; AC wattage alone does not reset it. Reservations use the task's own recorded RSS peak for that class plus 25%, rounded to 64 MiB, otherwise the class default; one task's peak never raises another task's reservation. Status includes headroom, clocked summary, reservationsMiB (class defaults) and taskReservationsMiB; availableHeavySlots=null means no count ceiling, not unlimited resources. Capacity increases can carry live leases; mode changes also allow resident-only leases with an empty queue and no capacity decrease. Other decreases require empty queue and ledger. Emergency evidence survives. install --help owns cooperative upgrade and activation. All homes must select the same config via --config or FM_RESOURCE_CONFIG; default ~/.config/firstmate/host-budget.json. Monitor: dotfiles mac-workload schema 1. Ledger and 30-minute metrics ring are private atomic JSON; metrics flush every 30s, transitions append to transitions.jsonl. register-check --directory STATE requires an existing home state directory and registers a host-budget check; transitions --cursor PATH relays alarms and holds over ten minutes once per cursor; --start-at-end initializes without replay. Missing/stale input holds compute. Read-only commands need no lease. Unknown local validation/Nix work uses exclusive. Nested compute inherits/atomically upgrades one lease; worker leases cover resident CLI memory only. prepare writes a task-owned manifest and PATH adapters; direct interpreter/absolute executable launches must use run explicitly. No no-mistakes daemon or backend lifecycle is managed here.")
+        epilog="Config schemaVersion=1: absolute stateDirectory (0700), socketPath (private directory); telemetrySource=monitor (default) requires absolute monitorPath using dotfiles mac-workload schema 1. telemetrySource=linux requires Linux and policyMode=on, reads /proc/loadavg and MemAvailable/MemTotal from /proc/meminfo directly, and needs no monitorPath. Linux uses headroom only: no thermal, battery, lid or swap policy; missing/invalid kernel readings hold new admissions, and the explicit emergency latch still cancels owned compute. Linux recovers one level per 30s starting at Stop, reaching Full when enabled. memoryMiB=10240 (legacy aggregate and individual reservation limit), maxResidentWorkers=12, recoverySeconds=120 (legacy dwell), graceSeconds=5. maxHeavyJobs is an optional positive emergency cap, omitted by default. externalHeavyProcesses is an optional list of unique exact process basenames on Linux (for example [Runner.Worker]); each live non-zombie PID with matching /proc/PID/comm or executable basename, across users visible through /proc, consumes one heavy slot in addition to managed leases. Descendants are not counted unless their own names match. External processes are observed at ticks and admission boundaries, never adopted, signalled, reniced or limited. Exclusive admissions also wait for them. Already running work is not preempted if external jobs start later; this is admission control, not a hard host concurrency limit. Status externalHeavyProcesses exposes matching PID/name/start observations and availableHeavySlots subtracts them. policyMode=shadow|on defaults to shadow; fullLevelEnabled is boolean, defaults to true, and false limits enabled admission to one. Shadow preserves legacy decisions and logs proposed levels each tick in policy.jsonl. With monitor telemetry, On admits by headroom: more than one heavy job needs nominal thermal and AC without battery discharge; fair thermal or battery admits at most one, warning memory admits small classes only, serious heat stops, critical/emergency heat cancels and latches. Battery below 30% stops and below 15% or closed lid on battery cancels. Swap growth >=256 MiB/60s stops admission. Free memory minus candidate reservation and the unresident part of reservations admitted or increased within 60s must remain >=30% of physical RAM. max(load1, non-idle leased CPU workers) plus candidate workers must be <= cores minus 2. Exclusive jobs run without other heavy jobs; at most one new heavy admission every 30s. A heavy lease below 2% CPU for 10 minutes stops reserving CPU and emits one possibly-hung alert; its memory and process ownership remain. Recovery uses 240s heat, 60s memory, 30s missing/source dwell per level; AC wattage alone does not reset it. Reservations use the task's own recorded RSS peak for that class plus 25%, rounded to 64 MiB, otherwise the class default; one task's peak never raises another task's reservation. Status includes headroom, clocked summary, reservationsMiB (class defaults) and taskReservationsMiB; availableHeavySlots=null means no count ceiling, not unlimited resources. Capacity increases can carry live leases; mode changes also allow resident-only leases with an empty queue and no capacity decrease. Other decreases require empty queue and ledger. Emergency evidence survives. install --help owns cooperative upgrade and activation. All homes must select the same config via --config or FM_RESOURCE_CONFIG; default ~/.config/firstmate/host-budget.json. Ledger and 30-minute metrics ring are private atomic JSON; metrics flush every 30s, transitions append to transitions.jsonl. register-check --directory STATE requires an existing home state directory and registers a host-budget check; transitions --cursor PATH relays alarms and holds over ten minutes once per cursor; --start-at-end initializes without replay. Missing/stale input holds compute. Read-only commands need no lease. Unknown local validation/Nix work uses exclusive. Nested compute inherits/atomically upgrades one lease; worker leases cover resident CLI memory only. prepare writes a task-owned manifest and PATH adapters; direct interpreter/absolute executable launches must use run explicitly. No no-mistakes daemon or backend lifecycle is managed here.")
     p.add_argument("--config")
     sub = p.add_subparsers(dest="action", required=True)
     q = sub.add_parser("install", help="install by atomic owner handoff or an empty offline ledger; never signal a legacy owner",
-        description="Installs into the private destination. Live owners must implement the upgrade protocol and every lease/queued client must advertise restartProtocol=1. The owner preserves its socket and ledger lock across exec, then immediately enables policyMode=on and removes maxHeavyJobs with live leases and queued clients preserved. Legacy running owners are refused even if a status snapshot is empty. Offline installation requires an empty ledger under its lifetime lock. No lease is killed or forgotten. --wait retries every 2s; stopping the installer does not cancel work. The installer does not start launchd or signal any service.")
+        description="Installs into the private destination. Live owners must implement the upgrade protocol and every lease/queued client must advertise restartProtocol=1. The owner preserves its socket and ledger lock across exec, then immediately enables policyMode=on with live leases and queued clients preserved. maxHeavyJobs is preserved for Linux telemetry or external-heavy-process policies; otherwise installation removes the legacy emergency cap. Legacy running owners are refused even if a status snapshot is empty. Offline installation requires an empty ledger under its lifetime lock. No lease is killed or forgotten. --wait retries every 2s; stopping the installer does not cancel work. The installer does not start launchd or signal any service.")
     q.add_argument("--destination", default=str(Path.home() / "Library/Application Support/firstmate-host-budget/bin"))
     q.add_argument("--wait", action="store_true")
     q = sub.add_parser("gaming-run", help="run with the home gaming gate only; no host policy required",

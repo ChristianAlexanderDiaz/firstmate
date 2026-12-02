@@ -14,8 +14,13 @@ On macOS use `/private/tmp` rather than its `/tmp` symlink for a socket under te
 The durable ledger belongs outside temporary storage so an emergency latch survives reboot.
 Never run independent policy owners for separate homes on the same user account.
 
-The dotfiles monitor publishes `~/Library/Application Support/mac-workload/status.json`.
+On macOS, the dotfiles monitor publishes `~/Library/Application Support/mac-workload/status.json`.
 The coordinator reads its schema 1 status and never changes that monitor, OS power settings, sleep behavior or backup exclusions.
+Linux hosts can instead start from [the Linux PC example](examples/host-budget.pc.json), replacing the placeholder paths and numeric user id.
+This explicitly selects kernel headroom readings without the Mac monitor; it does not provide thermal or battery protection.
+The example allows two heavy jobs including visible running CI workers; its cap is a conservative starting point to calibrate using CPU load and available memory under representative workloads.
+The owner observes those external jobs without controlling them, so a new CI job can temporarily take total concurrency above the cap while existing work finishes.
+All relevant CI worker processes must be visible through `/proc`; restricted process visibility prevents complete accounting.
 Start the owner explicitly with an absolute Python executable under the operator's chosen service manager:
 
 ```sh
@@ -40,6 +45,7 @@ Other changes with live reservations or queued requests retain the policy-change
 Use `bin/fm-resource-install --help` for the installation command and atomic handoff preconditions.
 The installer can wait for safe installation; a protocol-capable handoff activates headroom admission immediately with live leases and queued clients preserved.
 A running legacy owner cannot provide an atomic handoff, even with an empty status snapshot; the installer reports that limitation and requires an offline empty ledger instead of signalling it.
+Installation preserves the explicit heavy-job ceiling for Linux and external-process policies; its exact activation rules are owned by the installer help.
 Upgraded clients tolerate bounded owner outages, and the replacement owner recovers the persisted process identities and reservations.
 A legacy ledger containing only a digest cannot prove a relaxation; first start the updated owner with the matching original policy to record it, or reconcile the ledger before changing policy.
 
@@ -166,7 +172,7 @@ Use retained policy logs for comparison and replay of measured history, includin
 Enabled operation uses live headroom by default; `fullLevelEnabled=false` remains a conservative single-job override.
 The explicit installation command enables the policy automatically when its documented safety conditions hold.
 
-With `policyMode=on`, one level sets admission and caps:
+With `policyMode=on` and monitor telemetry, one level sets admission and caps:
 
 | Level | Measurements | Admission |
 |---|---|---|
@@ -180,7 +186,7 @@ The exact headroom thresholds, admission spacing, idle-lease accounting and opti
 Playwright stays at one worker at every admitted level.
 Worker caps are applied when a command starts; running tools retain their existing arguments, while new and nested commands receive the current owner cap without exceeding the outer command's cap.
 Nested reservation growth uses the same headroom checks as queued work; nested exclusive work is refused while another heavy lease exists.
-Admission combines measured free memory with pressure, swap, CPU load and reservations for recently admitted or increased work whose RSS has not caught up.
+With monitor telemetry, admission combines measured free memory with pressure, swap, CPU load and reservations for recently admitted or increased work whose RSS has not caught up.
 The resident-session exemption for warning memory pressure remains; sustained swap growth, unknown readings and critical pressure still hold resident admissions.
 
 Level reductions are immediate; recovery climbs only one level per uninterrupted dwell: 240 seconds after heat, 60 after memory, and 30 after missing readings, source changes or sampling discontinuities.
@@ -196,7 +202,7 @@ Per-task peaks accumulate in the durable ledger, bounded to the most recently ob
 Status reports the class defaults and each learned task's reservations.
 An explicit reservation must meet the task's current measured minimum, or the class default without history, without exceeding the configured individual reservation limit; a refused reservation names that allowed range.
 These observed peaks are planning estimates, not memory ceilings or proof that a different job of the same class will fit; request a larger reservation for a larger workload.
-Enabled aggregate admission uses live headroom rather than the legacy total reservation budget; measured pressure and swap growth remain independent safety inputs.
+Enabled aggregate admission uses live headroom rather than the legacy total reservation budget; with monitor telemetry, measured pressure and swap growth remain independent safety inputs.
 
 ### Legacy admission during shadow observation
 
