@@ -1986,7 +1986,8 @@ for variant in ("filtered", "full"):
         self.server.send_signal(signal.SIGSTOP)
         try:
             time.sleep(1.1)
-            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S %z")
+            event_time = float((self.root / "wall-epoch").read_text()) + time.monotonic()
+            stamp = datetime.datetime.fromtimestamp(event_time, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S %z")
             self.write("pmset.json", {"output": stamp + " Sleep Entering Sleep state due to 'Thermal Emergency Sleep' Using Batt (Charge:68%)"})
             sample = copy.deepcopy(SAMPLE)
             sample["thermalState"] = "serious"
