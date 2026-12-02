@@ -488,6 +488,21 @@ test_worker_role_names_skill_and_fallback_file() {
   pass "worker role names the skill and its fallback skill file"
 }
 
+# Every home's workers lease compute from this text. A nested upgrade is
+# refused while other jobs run, so heavy and Nix work must queue top-level.
+test_worker_role_starts_heavy_work_top_level() {
+  local role_file
+  role_file="$TMP_ROOT/worker-role-compute.txt"
+  fm_brief_worker_role "$TMP_ROOT/state" tool-145 "$ROOT" >"$role_file"
+  assert_grep "Start each heavy or Nix job as its own top-level \`fm-resource-run run --class <class>\`" "$role_file" \
+    "worker role did not tell workers to start heavy work as a top-level job"
+  assert_grep "(Nix and unknown local validation use \`--class exclusive\`)" "$role_file" \
+    "worker role did not name the exclusive class for Nix work"
+  assert_grep "never start heavy work nested inside another compute lease" "$role_file" \
+    "worker role did not forbid nesting heavy work"
+  pass "worker role starts heavy and Nix work as top-level jobs"
+}
+
 # forge=external: a review tool uploads its own snapshot, so nothing is pushed.
 # The fixtures name an invented tool and an RFC 6761 reserved host only.
 EXT_CFG="$TMP_ROOT/external-config"
@@ -598,5 +613,6 @@ test_external_review_done_without_backup_is_accepted_on_the_url
 test_external_review_done_with_backup_needs_the_copy
 
 test_worker_role_names_skill_and_fallback_file
+test_worker_role_starts_heavy_work_top_level
 
 echo "all fm-dod-lib tests passed"

@@ -152,6 +152,8 @@ EOF
   printf "If the \`firstmate-coding-guidelines\` skill name does not resolve in this session, read \`%s/.agents/skills/firstmate-coding-guidelines/SKILL.md\` instead.\n" "$root"
   printf "When FM_RESOURCE_CONFIG is set, read \`%s/bin/fm-resource-run --help\` and lease every local compute stage through that command, including direct interpreter commands and browser/server lifetimes that PATH adapters cannot cover.\n" "$root"
   printf '%s\n' 'Keep remote no-mistakes controller and CI waits outside compute leases; the local stage interface owns its reservations.'
+  # shellcheck disable=SC2016 # Backticks are literal brief text.
+  printf '%s\n' 'Start each heavy or Nix job as its own top-level `fm-resource-run run --class <class>` (Nix and unknown local validation use `--class exclusive`) and let it wait in the queue; never start heavy work nested inside another compute lease, because a nested upgrade is refused while other jobs run (`run --help` owns this rule).'
 }
 
 # Closed-set gate shared by every forge-aware renderer and bin/fm-brief.sh, so a
