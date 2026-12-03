@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-lavish-annotate="on">
+<html lang="en" data-lavish-annotate="off">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -146,9 +146,10 @@ body { margin: 0; background: var(--page); }
 .bd-plan.is-swapped .bd-plan-main { animation: bd-swap 320ms ease-out; }
 @keyframes bd-swap { from { opacity: 0; transform: translateY(6px); } }
 .bd-opts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
-/* An option tile is words plus a small pick control. Only the control is a native input, so a click on the
-   words leaves a Lavish note instead of picking. The words are the answer and what happens: "Yes: ..." */
-.bd-opt { position: relative; display: grid; grid-template-columns: 46px minmax(0, 1fr); border-radius: 14px; background: var(--wash); transition: background-color 120ms ease-out, color 120ms ease-out; }
+/* An option tile is words plus a small pick control. The board opens with Lavish notes off, so a click anywhere on
+   the tile picks it, and the send is never covered by a half-written note. The words are the answer and what
+   happens: "Yes: ..." */
+.bd-opt { position: relative; display: grid; grid-template-columns: 46px minmax(0, 1fr); border-radius: 14px; background: var(--wash); cursor: pointer; transition: background-color 120ms ease-out, color 120ms ease-out; }
 .bd-pick { display: flex; justify-content: center; padding-top: 14px; cursor: pointer; }
 .bd-pick input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .bd-dot { width: 20px; height: 20px; flex: none; border: 1.5px solid var(--ring); border-radius: 50%; }
@@ -163,7 +164,7 @@ body { margin: 0; background: var(--page); }
 /* A question that waits on something else: it says so first, and its options cannot be picked yet. */
 .bd-wait { margin-bottom: 10px; padding: 11px 14px; border: 1px dashed var(--ring); border-radius: 14px; font-size: 15px; line-height: 1.45; text-wrap: pretty; }
 .bd-q[data-wait] .bd-opt { opacity: 0.6; }
-.bd-q[data-wait] .bd-pick { cursor: default; }
+.bd-q[data-wait] .bd-opt, .bd-q[data-wait] .bd-pick { cursor: default; }
 .bd-write { display: block; min-height: 44px; margin-top: 2px; padding: 10px 16px; border: 0; background: none; text-align: left; font-size: 14.5px; color: var(--soft); text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; }
 .bd-q > .bd-write { margin-bottom: -10px; }
 .bd-defaults .bd-write { padding-left: 0; }
@@ -174,6 +175,7 @@ body { margin: 0; background: var(--page); }
 .bd-none-d { margin-top: 10px; font-size: 15.5px; line-height: 1.45; color: var(--soft); }
 .bd-none-more { min-height: 44px; margin-top: 4px; padding: 0; border: 0; background: none; font-size: 14.5px; text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; }
 .bd-count { margin-right: auto; font-size: 14.5px; color: var(--soft); font-variant-numeric: tabular-nums; }
+.bd-count.is-failed { color: var(--ink); font-weight: 650; }
 .bd-all, .bd-jump { min-height: 44px; padding: 0; border: 0; background: none; font-size: 14.5px; text-decoration: underline; text-decoration-color: var(--ring); text-underline-offset: 4px; white-space: nowrap; }
 .bd-send-btn { min-height: 48px; padding: 0 28px; border: 0; border-radius: 14px; background: var(--accent); color: var(--on-accent); font-size: 16px; font-weight: 650; white-space: nowrap; }
 
@@ -303,14 +305,21 @@ window.fmPlanBoard = {
       if (new TextEncoder().encode(text).length > 512) return { sent: 0, message: "An answer is too long to send (512 bytes maximum): " + one.title.slice(0, 60) };
       items.push({ one: one, text: text });
     }
-    if (!lavish || !lavish.queuePrompt) return { sent: 0, message: "Preview only. Share your picks in the conversation." };
+    if (!lavish || !lavish.queuePrompt) {
+      return { sent: 0, failed: true, message: "Not sent: this page is not open in Lavish. Share your picks in the conversation." };
+    }
     var submission = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
-    items.forEach(function (item) {
-      lavish.queuePrompt(item.one.title + ": " + item.text, { tag: "choice", text: item.text, element: item.one.element, queueKey: item.one.question,
-        data: { schema: "fm-bearings-answer.v1", question: item.one.question, selection: item.one.selection, note: item.one.note, submission: submission } });
-    });
-    if (lavish.sendQueuedPrompts) { lavish.sendQueuedPrompts(); return { sent: items.length, message: "Sent." }; }
-    return { sent: items.length, message: "Queued for sending." };
+    try {
+      items.forEach(function (item) {
+        lavish.queuePrompt(item.one.title + ": " + item.text, { tag: "choice", text: item.text, element: item.one.element, queueKey: item.one.question,
+          data: { schema: "fm-bearings-answer.v1", question: item.one.question, selection: item.one.selection, note: item.one.note, submission: submission } });
+      });
+      if (!lavish.sendQueuedPrompts) return { sent: 0, queued: items.length, message: "Not sent yet: press Send to Agent on the right." };
+      lavish.sendQueuedPrompts();
+    } catch (error) {
+      return { sent: 0, failed: true, message: "Not sent: something went wrong. Press Send again, or write your picks in the chat." };
+    }
+    return { sent: items.length, message: "Sent " + items.length + (items.length === 1 ? " answer." : " answers.") };
   }
 };
 </script>
@@ -432,6 +441,7 @@ window.fmPlanBoard = {
       step.classList.toggle("is-waiting", waits);
       step.classList.toggle("is-picked", !waits && !!(checked || words));
     });
+    count.classList.remove("is-failed");
     if (!questions.length) return;
     count.textContent = done + " of " + (questions.length - waiting) + " picked";
     board.querySelector(".bd-h-n").textContent = questions.length + (questions.length === 1 ? " question" : " questions") + (waiting ? ", " + waiting + " on hold" : "");
@@ -467,7 +477,18 @@ window.fmPlanBoard = {
     }
     return list;
   }
+  /* A click on an answer's words picks it, the same as a click on its round mark. */
+  function pickTile(event) {
+    var tile = event.target.closest(".bd-opt");
+    if (!tile || event.target.closest("label, input, button, a, textarea, summary")) return false;
+    var input = tile.querySelector("input[type=radio]");
+    if (!input || input.disabled || input.checked) return !!input;
+    input.checked = true;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
   board.addEventListener("click", function (event) {
+    if (pickTile(event)) return;
     var button = event.target.closest("button");
     if (!button) return;
     var kind = button.classList;
@@ -506,7 +527,9 @@ window.fmPlanBoard = {
       });
       refresh();
     } else if (kind.contains("bd-send-btn")) {
-      count.textContent = window.fmPlanBoard.send(window.lavish, answers()).message;
+      var result = window.fmPlanBoard.send(window.lavish, answers());
+      count.textContent = result.message;
+      count.classList.toggle("is-failed", !!result.failed);
     }
   });
   /* One-column order: hide "See the questions" once they are on screen. */
