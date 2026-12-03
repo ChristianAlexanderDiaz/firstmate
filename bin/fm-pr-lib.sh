@@ -424,6 +424,9 @@ fm_pr_metadata_identity_parse() {
         ;;
       keep_open=0|keep_open=1|x_request=*|x_request_ts=*|x_followups=*|x_platform=*|x_reply_max_chars=*)
         ;;
+      presentation=*|presentation_closed_at=*)
+        # Pane closure appends these fields without changing the PR identity.
+        ;;
       *)
         [ "$seen_pr" -eq 0 ] || post_pr_invalid=1
         ;;

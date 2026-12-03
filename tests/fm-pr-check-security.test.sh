@@ -2353,6 +2353,36 @@ poll_artifact_snapshot() {
   done
 }
 
+test_closed_presentation_preserves_merge_watch() {
+  local dir state url meta_before
+  dir=$(make_case closed-presentation-merge-watch)
+  state="$dir/home/state"
+  url=https://github.com/o/r/pull/1
+  write_poll_meta "$state" task-a "$url"
+  printf 'pr_head=%s\n' "$(git -C "$dir/wt" rev-parse HEAD)" >> "$state/task-a.meta"
+  seed_canonical_poll "$dir" task-a "$url"
+  fm_pr_poll_artifacts_valid "$state" task-a "$POLL" || fail 'open presentation poll was invalid'
+
+  # fm-presentation-close.sh appends these fields after the recorded PR.
+  printf 'presentation=closed\npresentation_closed_at=%s\n' "$(date +%s)" >> "$state/task-a.meta"
+  fm_pr_poll_artifacts_valid "$state" task-a "$POLL" || fail 'presentation closure invalidated its merge watch'
+  meta_before=$(cat "$state/task-a.meta")
+  printf 'unrecognized=field\n' >> "$state/task-a.meta"
+  if fm_pr_poll_artifacts_valid "$state" task-a "$POLL"; then
+    fail 'presentation fields allowed unrelated trailing metadata'
+  fi
+  printf '%s\n' "$meta_before" > "$state/task-a.meta"
+
+  run_merged_poll_cycle "$dir"
+  assert_grep "check: $state/task-a.check.sh: merged" "$dir/watch.out" \
+    'merge after presentation closure was not reported'
+  fm_pr_poll_merge_already_notified "$state" task-a github github.com o/r 1 \
+    || fail 'merge after presentation closure was not recorded'
+  assert_poll_absent "$state" task-a
+  [ "$(cat "$state/task-a.meta")" = "$meta_before" ] || fail 'merge reporting changed the closed task record'
+  pass 'closed presentations retain valid merge watches and report later merges'
+}
+
 test_merged_poll_retires_once() {
   local dir state rc first second meta_before
   dir=$(make_case merged-retirement-once)
@@ -3663,6 +3693,7 @@ SH
   pass "device re-record publication waits without rewriting its registration"
 }
 
+test_closed_presentation_preserves_merge_watch
 test_parser_matrix
 test_gitlab_merge_watch
 test_forgejo_merge_watch
