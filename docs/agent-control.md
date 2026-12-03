@@ -100,7 +100,7 @@ A fresh relaunch also preserves a ship or scout's prior instructions when append
    A manual ship or scout relaunch requires `--note` or `--note-file`, because the replacement inherits the local copy but none of the conversation; [automatic usage-limit recovery](configuration.md#what-happens-at-a-usage-limit) supplies the note appended to the replacement's instructions.
    A secondmate relaunch does not require one and never rewrites its standing charter.
 4. **Stop the old agent** through the `exit` verb, with its postcondition.
-5. **Launch the replacement** through its single owner, `bin/fm-spawn.sh --relaunch`, which reuses the recorded worktree instead of creating one, adopts the recorded endpoint when it still exists, clears the previous harness's per-task wiring, and arms a fresh busy generation.
+5. **Launch the replacement** through its single owner, `bin/fm-spawn.sh --relaunch`, which reuses the recorded worktree instead of creating one, adopts the recorded endpoint subject to the checks below, clears the previous harness's per-task wiring, and arms a fresh busy generation.
    When the recorded endpoint is proven gone rather than merely idle or unreachable - which only Herdr can establish - the launch owner creates one fresh endpoint in that same worktree and the republished record rebinds the task to it - see [Reclaiming a task whose endpoint is gone](#reclaiming-a-task-whose-endpoint-is-gone).
 6. **Preserve runtime-bound status authority where supported.**
    The endpoint's runtime may bind pane status to one session identity; the launch owner preserves it only when that runtime records a reference the replacement adapter can consume, and otherwise launches the ordinary fresh session.
@@ -108,6 +108,17 @@ A fresh relaunch also preserves a ship or scout's prior instructions when append
    [`docs/herdr-backend.md`](herdr-backend.md#agent-status-authority-and-relaunch) owns the mechanism and measured behavior.
 
 Switching harness is therefore one ordinary relaunch rather than a separate mechanism.
+
+### Unresponsive Herdr terminals
+
+A Herdr ship or scout can exit while its terminal still accepts text but no longer runs shell commands.
+The host-budget lease wrapper causes this: it keeps the exited agent's terminal until the budget owner acknowledges that the lease ended, so with a slow owner the terminal echoes typed text, ignores ctrl+c, and the shell later discards that text.
+Herdr already reports no agent in that terminal, so the endpoint reads as stopped.
+Relaunch requires a private execution receipt before delivering the launch, allowing a slow shell time to become ready.
+If the old terminal does not respond, relaunch rechecks ownership and agent absence, then tries one fresh terminal in the recorded session and local copy.
+The old terminal remains available for inspection and receives only harmless probes, so delayed input cannot start a second worker.
+If the fresh terminal also fails the check, relaunch reports failure without sending a launch to either terminal.
+`bin/fm-spawn.sh` owns the receipt, retry limit, and timing contract; `tests/fm-control-relaunch.test.sh` covers readiness, replacement, and the concurrent-agent refusal, and `tests/fm-spawn-herdr-shell-ready-e2e.test.sh` proves one-attempt recovery from a held real Herdr terminal.
 
 ### Reclaiming a task whose endpoint is gone
 
@@ -118,7 +129,7 @@ The task's worktree, branch, commits, and uncommitted changes all survive that; 
 
 Three endpoint verdicts permit a relaunch:
 
-- `dead` - the endpoint exists and confidently holds no agent. It is **adopted**, so the task keeps its exact recorded address.
+- `dead` - the endpoint exists and confidently holds no agent. It is **adopted**, subject to the Herdr terminal readiness check above.
 - gone, **proven** - there is no endpoint and therefore no agent, and it cannot be adopted, so the launch owner **creates one fresh endpoint in the recorded worktree** and the republished record rebinds the task to it.
 - `reused` - the Herdr address belongs to another task, so relaunch creates a fresh endpoint without disturbing its current occupant.
 
