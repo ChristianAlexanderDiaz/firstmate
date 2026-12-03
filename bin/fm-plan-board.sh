@@ -18,7 +18,7 @@
 #   fm-research-brief.v1  a research brief: what a research run found.
 #
 # THE DECISION BOARD reads at a fifth-grade level from start to finish. Top to
-# bottom on the left: "TICKET: title", the TL;DR, one line of what could go
+# bottom on the left: the ticket-prefixed title, the TL;DR, one line of what could go
 # wrong, his words, one picture, "If you say go" as a plain list of what
 # changes for him, what it touches and will not do, risk, undo, done-when and
 # proof, what is already decided, and a closed builder detail. The questions
@@ -26,7 +26,7 @@
 # is one column, questions last.
 #
 # Payload (text is plain, never HTML; fields marked optional may be left out):
-#   {"schema":"fm-plan-board.v3", "ticket":"TOOL-112", "title":"what one task costs",
+#   {"schema":"fm-plan-board.v3", "ticket":"TOOL-112", "title":"TOOL-112 · what one task costs",
 #    "tldr":"The ticket at a glance: what it is and where it stands.",
 #    "words":{"quote":"his own words", "from":"You, when you sent it"},   optional
 #    "picture":{"caption":"What one task costs", "file":"picture.svg",    optional
@@ -77,7 +77,7 @@
 # becomes "Which direction?", the cards sit side by side, a pick swaps the whole
 # plan, and the later questions are that plan's own. At most one is recommended.
 #
-# THE RESEARCH BRIEF, top to bottom: "TICKET: title", the answer in one plain
+# THE RESEARCH BRIEF, top to bottom: the ticket-prefixed title, the answer in one plain
 # line, his question in his words, one picture of the key finding, what we
 # found, what we expect, what we could not check and how sure we are, what to
 # watch next, and closed notes and sources. There is no question column: his
@@ -88,7 +88,7 @@
 # each source beside its fact; narrower, the page is one column.
 #
 # Payload:
-#   {"schema":"fm-research-brief.v1", "ticket":"LIFE-58", "title":"card price after the news",
+#   {"schema":"fm-research-brief.v1", "ticket":"LIFE-58", "title":"LIFE-58 · card price after the news",
 #    "answer":"The one-line answer to his question.",
 #    "words":{"quote":"his question, in his words", "from":"You, on Nov 26"},
 #    "picture":{...},                                 optional, same as above
@@ -143,7 +143,10 @@
 # found, up to 6 expect, 1-8 unverified, up to 8 watch. Keys and values are
 # 1-128 ASCII letters, digits, dots, underscores or dashes; question keys
 # direction, go and defaults and option value reconcile are reserved. ticket is
-# an id such as TOOL-112. Every text field is nonblank.
+# an id such as TOOL-112. title is the full page title, used unchanged for the
+# document title and heading. It must start with the same ticket id, using
+# TOOL-, BOWL-, LC- or LIFE- and 1-6 digits, followed by whitespace, a colon,
+# a middle dot or the end of the title. Every text field is nonblank.
 #
 # Plain words. A decision board holds every word it shows, outside a footnote,
 # his quoted words and builder_detail, to three rules. None of PR, PRs, CI, API,
@@ -188,7 +191,7 @@
 # on any words, option tiles included, because only the small pick control is a
 # native input.
 #
-# Pre-show lint requires the page title and heading in "TICKET: title" form, the
+# Pre-show lint requires a ticket-prefixed page title and matching heading, the
 # title section as the first block, exactly one closed detail disclosure, and
 # at most one picture: one svg inside the fixed frame that passes every picture
 # rule above, with no image or embed anywhere else on the page. It rejects, in
@@ -226,7 +229,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(sys.argv[1]).parents[4] / 'bin'))
 from fm_board_rounds import embedded, json_text, policy, validate_policy
 
-TICKET = r'[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}'
+TICKET = r'(?:TOOL|BOWL|LC|LIFE)-[0-9]{1,6}'
+TITLE_TICKET = TICKET + r'(?=$|[\s:·])'
 FRAME_RULE = '.bd-frame { height: 216px;'
 WIDE, TALL = 640, 216
 VIEWBOX = '0 0 %d %d' % (WIDE, TALL)
@@ -616,6 +620,9 @@ def validate(data, base):
     require(re.fullmatch(TICKET, data['ticket']), 'ticket: an id such as TOOL-112 is required')
     for key in ('title', 'builder_detail'):
         text(data[key], key)
+    titled = re.match(TITLE_TICKET, data['title'])
+    require(titled, 'title: must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id')
+    require(titled.group() == data['ticket'], 'title: ticket id must match ticket')
     return validate_picture(data['picture'], base, data['schema'] == DECISION) if 'picture' in data else None
 
 
@@ -725,8 +732,8 @@ def lint(board):
     parser.close()
     require(not parser.stack, 'unclosed board HTML')
     require(parser.first == ('section', 'tldr') and parser.tldr == 1, 'the title section must be the first block')
-    titled = re.fullmatch(TICKET + r': \S.*', parser.title.strip())
-    require(titled, 'page title must read TICKET: title')
+    titled = re.match(TITLE_TICKET, parser.title)
+    require(titled, 'page title must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id')
     require(' '.join(''.join(parser.heading).split()) == ' '.join(parser.title.split()),
             'the heading must repeat the page title')
     require(parser.builder == 1, 'one collapsed builder detail is required')
@@ -885,7 +892,8 @@ def directions_html(plans):
 
 
 def head_html(data):
-    return '<h1 class="bd-title"><span class="bd-id">%s:</span> %s</h1>' % (esc(data['ticket']), esc(data['title']))
+    return '<h1 class="bd-title"><span class="bd-id">%s</span>%s</h1>' % (
+        esc(data['ticket']), esc(data['title'][len(data['ticket']):]))
 
 
 def words_html(words):
@@ -1027,7 +1035,7 @@ def render(data, root, template):
     kind, board = FORMATS[data['schema']][1](data, picture)
     board += '<script type="application/json" id="fm-board-policy">' + json_text(policy(decided(data))) + '</script>'
     board += '<script type="application/json" id="fm-board-answers">{}</script><div id="fm-board-settled"></div>'
-    replacements = {'TITLE': esc(data['ticket'] + ': ' + data['title']), 'BOARD': board, 'KIND': kind}
+    replacements = {'TITLE': esc(data['title']), 'BOARD': board, 'KIND': kind}
     for key in replacements:
         require(template.count('__FM_PLAN_' + key + '__') == 1, 'invalid template slot: ' + key)
     return re.sub(r'__FM_PLAN_(TITLE|BOARD|KIND)__', lambda match: replacements[match.group(1)], template)

@@ -61,6 +61,8 @@ class Inspect(HTMLParser):
         super().__init__()
         self.tags = []
         self.text = []
+        self.title = ''
+        self.heading = ''
         self.stack = []
         self.unshown = []
         self.labelled = []
@@ -77,6 +79,10 @@ class Inspect(HTMLParser):
 
     def handle_data(self, text):
         self.text.append(text)
+        if any(tag == 'title' for tag, _ in self.stack) and not any(tag == 'body' for tag, _ in self.stack):
+            self.title += text
+        if any(tag == 'h1' for tag, _ in self.stack):
+            self.heading += text
         if any('hidden' in attrs for _, attrs in self.stack):
             self.unshown.append(text)
         if any(tag == 'label' for tag, _ in self.stack):
@@ -92,6 +98,27 @@ def inspect():
     parsed.feed(board.read_text())
     return parsed
 
+
+for base in (sample, research):
+    for ticket in ('BOWL-398', 'LC-12', 'TOOL-91', 'LIFE-58'):
+        title = ticket + ' · deploy safety'
+        build(changed(lambda d: d.update(ticket=ticket, title=title), base))
+        parsed = inspect()
+        assert parsed.title == title, parsed.title
+        assert parsed.heading == title, parsed.heading
+        run(['lint', board])
+    previous = board.read_text()
+    for title in ('deploy safety', 'Plan review', 'review BOWL-398', 'BOWL-', 'BOWL-x',
+                  'BOWL-398suffix', 'BOWL-3980suffix', 'BOWL-1234567 · deploy safety',
+                  'bowl-398 · deploy safety', ' BOWL-398 · deploy safety',
+                  'OTHER-398 · deploy safety', 'TOO-398 · deploy safety'):
+        build(changed(lambda d: d.update(ticket='BOWL-398', title=title), base),
+              'title: must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id')
+        assert board.read_text() == previous
+    build(changed(lambda d: d.update(ticket='BOWL-398', title='BOWL-399 · deploy safety'), base),
+          'title: ticket id must match ticket')
+    assert board.read_text() == previous
+print('ok - both formats use the exact ticket-prefixed title and refuse missing, invalid or mismatched ids without replacing the board')
 
 build(sample)
 original = board.read_text()
@@ -287,7 +314,7 @@ for data, expected in [
     (answer(detail='The worker stops at the rate limit.'), 'plain words: option detail uses rate limit, worker'),
     (answer(label='Use Sonnet'), 'plain words: option label uses Sonnet'),
     (change('The no-mistakes run gets shorter.'), 'plain words: change say uses no-mistakes'),
-    (changed(lambda d: d.update(title='where the tokens went')), 'plain words: title uses tokens'),
+    (changed(lambda d: d.update(title='TOOL-1: where the tokens went')), 'plain words: title uses tokens'),
     (changed(lambda d: d.update(tldr='Reviews fill the context. Compaction is slow.')), 'plain words: tldr uses Compaction, context'),
     (changed(lambda d: d['plans'][0].update(seen='you will see fewer ETag misses.')), 'plain words: seen uses ETag'),
     (changed(lambda d: d['plans'][0].update(proof='The run on Fable.')), 'plain words: proof uses Fable'),
@@ -407,8 +434,9 @@ for content, expected in [
     (original.replace('<section id="tldr"', '<p>Read this first.</p><section id="tldr"'), 'the title section must be the first block'),
     (original.replace('<section id="tldr"', 'Read this first.<section id="tldr"'), 'the title section must be the first block'),
     (original.replace('id="tldr"', 'id="overview"'), 'the title section must be the first block'),
-    (original.replace('<title>TOOL-1: ', '<title>'), 'page title must read TICKET: title'),
-    (original.replace('<span class="bd-id">TOOL-1:</span>', '<span class="bd-id">TOOL-2:</span>'), 'heading must repeat the page title'),
+    (original.replace('<title>TOOL-1: ', '<title>'), 'page title must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id'),
+    (original.replace('<title>TOOL-1:', '<title>OTHER-1:'), 'page title must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id'),
+    (original.replace('<span class="bd-id">TOOL-1</span>', '<span class="bd-id">TOOL-2</span>'), 'heading must repeat the page title'),
     (original.replace('id="builder-detail"', 'id="builder-detail" open'), 'must start collapsed'),
     (original.replace(sample['tldr'], 'Review the JSON.'), 'code words above the fold'),
     (original.replace(sample['tldr'], '<code>value</code>'), 'code markup above the fold'),
@@ -438,13 +466,14 @@ print('ok - every pre-show lint rule refuses its bad case; a footnote may name a
 
 safe = copy.deepcopy(sample)
 safe['builder_detail'] = '</div><script>alert("unsafe")</script>\n' + 'JSON schema task_id ' * 500
-safe['title'] = 'a <b>bold<b> title'
+safe['title'] = 'TOOL-1: a <b>bold<b> title'
 build(safe)
 parsed = inspect()
 assert safe['builder_detail'] in parsed.text
 # The template's two scripts and the stamped live block are the only scripts that run.
 assert [attrs.get('data-fm-board-live') is not None for tag, attrs in parsed.tags if tag == 'script' and attrs.get('type') != 'application/json'] == [False, False, True]
 assert 'TOOL-1: a <b>bold<b> title' in ''.join(parsed.text) and 'bold' not in parsed.text
+assert parsed.title == safe['title'] == parsed.heading
 print('ok - payload text stays escaped and builder detail stays outside the lint')
 
 
@@ -703,6 +732,7 @@ print('ok - research decisions share the policy and existing unmarked boards are
 build(sample)
 data = copy.deepcopy(sample)
 data['ticket'] = 'TOOL-2'
+data['title'] = 'TOOL-2: make the next choice easier'
 build(data)
 apply('ordinary', one)
 assert len(record('ordinary')['rounds']) == 1 and 'rollout' not in record('ordinary')['answers']
