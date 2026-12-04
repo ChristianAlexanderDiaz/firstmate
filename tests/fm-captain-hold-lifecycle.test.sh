@@ -127,7 +127,7 @@ case "${1:-} ${2:-}" in
     ;;
   "api --paginate")
     case " $* " in
-      *merge_queue*) ;;
+      *merge_queue*) cat "${FM_TEST_GH_QUEUE:-/dev/null}" ;;
       *) printf '%s\n' '[]' ;;
     esac
     ;;
@@ -2937,6 +2937,7 @@ test_retained_row_artifacts_survive_captain_answers() {
     >/dev/null || fail "could not hold the released local merge"
   printf 'Land the approved change locally.\n' > "$home/local-answer.txt"
   run_captain "$home" answer "$local_id" --release \
+    --approve-merge local --head "$(git -C "$local_wt" rev-parse HEAD)" \
     --decision-file "$home/local-answer.txt" >/dev/null \
     || fail "could not release the local merge"
   show=$(tasks_in "$home" show "$local_id" --full) || fail "the released local merge disappeared"
@@ -3573,8 +3574,184 @@ test_local_merge_entrypoint_refuses_a_captain_held_task() {
   pass "the local merge entrypoint refuses a captain-held task before merging"
 }
 
+test_pr_merge_requires_an_exact_positive_answer() {
+  local home id pr other head
+  home=$(make_home exact-pr-approval)
+  configure_merged_github "$home"
+  id=sample-exact-pr
+  pr=https://github.com/sample/sample/pull/44
+  other=https://github.com/sample/sample/pull/45
+  head=1111111111111111111111111111111111111111
+  fm_git_worktree "$home/projects/sample" "$home/projects/$id" "fm/$id"
+  fm_write_meta "$home/state/$id.meta" "project=$home/projects/sample" \
+    "worktree=$home/projects/$id" 'kind=ship' 'mode=no-mistakes' \
+    "spawn_gen=fixture-$id" "pr=$pr" 'yolo=off'
+  tasks_in "$home" add "$id" "Ship exact approved head" --kind ship --repo sample --start >/dev/null
+  if run_pr_merge "$home" "$id" "$pr" > "$home/out" 2> "$home/err"; then
+    fail "an unheld task without an answer merged"
+  fi
+  run_captain "$home" hold "$id" --reason 'design question' >/dev/null
+  printf 'Yes, use the proposed design.\n' > "$home/answer"
+  run_captain "$home" answer "$id" --release --decision-file "$home/answer" >/dev/null
+  if run_pr_merge "$home" "$id" "$pr" > "$home/out" 2> "$home/err"; then
+    fail "an unrelated release authorized a merge"
+  fi
+
+  run_captain "$home" hold "$id" --reason 'merge approval' >/dev/null
+  printf 'Yes, merge this pull request.\n' > "$home/answer"
+  run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge "$pr" --head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa >/dev/null \
+    || fail "could not record the old-head approval"
+  if run_pr_merge "$home" "$id" "$pr" > "$home/out" 2> "$home/err"; then
+    fail "a changed PR head reused the old approval"
+  fi
+  assert_grep 'needs a recorded captain yes' "$home/err" "changed-head refusal was not the approval check"
+
+  run_captain "$home" hold "$id" --reason 'approve current head' >/dev/null
+  run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge "$pr" --head "$head" >/dev/null || fail "could not record approval"
+  run_captain "$home" hold "$id" --reason 'reconsider merge' >/dev/null
+  printf 'Do not merge.\n' > "$home/no"
+  run_captain "$home" answer "$id" --release --decision-file "$home/no" >/dev/null
+  if run_pr_merge "$home" "$id" "$pr" > "$home/out" 2> "$home/err"; then
+    fail "an older approval survived a newer unrelated answer"
+  fi
+  run_captain "$home" hold "$id" --reason 'approve again' >/dev/null
+  run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge "$pr" --head "$head" >/dev/null || fail "could not renew approval"
+  sed "s|pr=$pr|pr=$other|" "$home/state/$id.meta" > "$home/meta-new"
+  mv "$home/meta-new" "$home/state/$id.meta"
+  if run_pr_merge "$home" "$id" "$other" > "$home/out" 2> "$home/err"; then
+    fail "one PR approval authorized a different PR"
+  fi
+  assert_grep 'needs a recorded captain yes' "$home/err" "different PR did not reach approval check"
+  sed "s|pr=$other|pr=$pr|;s/spawn_gen=.*/spawn_gen=replacement/" "$home/state/$id.meta" > "$home/meta-new"
+  mv "$home/meta-new" "$home/state/$id.meta"
+  if run_pr_merge "$home" "$id" "$pr" > "$home/out" 2> "$home/err"; then
+    fail "a new task incarnation reused old approval"
+  fi
+  assert_no_grep 'pr merge ' "$home/gh.log" "an unapproved request reached the forge"
+
+  run_captain "$home" hold "$id" --reason 'approve replacement task' >/dev/null
+  if printf '%s\tno\tDo not merge\trelease\t%s\t%s\n' "$id" "$pr" "$head" \
+    | run_captain "$home" answers --source fixture > "$home/negative"; then
+    fail "a keyed no became a typed merge yes"
+  fi
+  printf '%s\tyes\tMerge this head\trelease\t%s\t%s\n' "$id" "$pr" "$head" \
+    | run_captain "$home" answers --source fixture >/dev/null || fail "keyed approval failed"
+  printf '%s\tyes\tMerge this head\trelease\t%s\t%s\n' "$id" "$pr" "$head" \
+    | run_captain "$home" answers --source fixture >/dev/null || fail "keyed approval replay failed"
+  if run_pr_merge "$home" "$id" "$pr" --attended-override -- --auto \
+    > "$home/out" 2> "$home/err"; then
+    fail "an exact-head approval enabled automatic merging of later heads"
+  fi
+  assert_grep 'only an immediate merge' "$home/err" "auto-merge refusal was not tied to head approval"
+  printf 'merge_method=squash\n' > "$home/queue"
+  if FM_TEST_GH_QUEUE="$home/queue" run_pr_merge "$home" "$id" "$pr" > "$home/out" 2> "$home/err"; then
+    fail "an exact-head approval entered a deferred merge queue"
+  fi
+  assert_grep 'proof of no GitHub merge queue' "$home/err" "queue refusal was not tied to head approval"
+  assert_no_grep 'pr merge ' "$home/gh.log" "a deferred approved request reached the forge"
+  run_pr_merge "$home" "$id" "$pr" > "$home/out" 2> "$home/err" \
+    || fail "the exact recorded approval did not merge: $(cat "$home/err")"
+  assert_grep 'pr merge 44 ' "$home/gh.log" "approved merge never reached forge"
+  pass "PR merges require a typed yes for the exact target, head and task incarnation"
+}
+
+test_merge_approval_refuses_unbindable_recordings() {
+  local home id pr other head show
+  home=$(make_home unbindable-approval)
+  id=sample-unbindable
+  pr=https://github.com/sample/sample/pull/46
+  other=https://github.com/sample/sample/pull/47
+  head=2222222222222222222222222222222222222222
+  fm_write_meta "$home/state/$id.meta" "project=$home/projects/sample" \
+    'kind=ship' 'mode=no-mistakes' "pr=$pr" 'yolo=off'
+  tasks_in "$home" add "$id" "Approve a bindable head" --kind ship --repo sample --start >/dev/null
+  run_captain "$home" hold "$id" --reason 'merge approval' >/dev/null
+  printf 'Yes, merge it.\n' > "$home/answer"
+  if run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge "$pr" --head "$head" > "$home/out" 2> "$home/err"; then
+    fail "a task record without a launch generation recorded a merge approval"
+  fi
+  printf 'spawn_gen=fixture-%s\n' "$id" >> "$home/state/$id.meta"
+  if run_captain "$home" answer "$id" --decision-file "$home/answer" \
+    --approve-merge "$pr" --head "$head" > "$home/out" 2> "$home/err"; then
+    fail "a merge approval was recorded without --release"
+  fi
+  if run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge "$pr" --head 2222222 > "$home/out" 2> "$home/err"; then
+    fail "an abbreviated head was accepted as a merge approval"
+  fi
+  if run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge "$other" --head "$head" > "$home/out" 2> "$home/err"; then
+    fail "an approval for a PR the task does not record was accepted"
+  fi
+  if run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge local --head "$head" > "$home/out" 2> "$home/err"; then
+    fail "a local approval was accepted for a PR-delivered task"
+  fi
+  show=$(tasks_in "$home" show "$id" --full) || fail "the approval fixture disappeared"
+  case "$show" in
+    *'Merge approval:'*) fail "a refused approval left a binding behind" ;;
+  esac
+  run_captain "$home" open "$id" >/dev/null || fail "a refused approval released the hold"
+  run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge "$pr" --head "$head" >/dev/null \
+    || fail "refused attempts consumed the still-open hold"
+  run_captain "$home" merge-approved "$id" "$pr" "$head" \
+    || fail "the bindable approval was not recognized"
+  if run_captain "$home" merge-approved "$id" "$other" "$head"; then
+    fail "the approval matched a different PR"
+  fi
+  pass "merge approvals refuse unbindable recordings and leave the hold open"
+}
+
+test_local_merge_requires_the_approved_commit() {
+  local home id repo wt before first head
+  home=$(make_home exact-local-approval)
+  id=sample-exact-local
+  repo="$home/projects/sample-local"
+  wt="$home/projects/$id"
+  fm_git_worktree "$repo" "$wt" "fm/$id"
+  before=$(git -C "$repo" rev-parse HEAD)
+  printf 'first\n' > "$wt/local.txt"
+  git -C "$wt" add local.txt
+  git -C "$wt" -c user.name=Tests -c user.email=tests@example.invalid commit -qm first
+  first=$(git -C "$wt" rev-parse HEAD)
+  fm_write_meta "$home/state/$id.meta" "project=$repo" "mode=local-only" \
+    'yolo=off' "spawn_gen=fixture-$id"
+  tasks_in "$home" add "$id" 'Ship approved local commit' --kind ship --repo sample --start >/dev/null
+  if FM_HOME="$home" "$ROOT/bin/fm-merge-local.sh" "$id" > "$home/out" 2> "$home/err"; then
+    fail "an unheld local task without approval merged"
+  fi
+  run_captain "$home" hold "$id" --reason 'merge local commit' >/dev/null
+  printf 'Yes, land this commit.\n' > "$home/answer"
+  run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge local --head "$first" >/dev/null || fail "local approval failed"
+  printf 'second\n' >> "$wt/local.txt"
+  git -C "$wt" add local.txt
+  git -C "$wt" -c user.name=Tests -c user.email=tests@example.invalid commit -qm second
+  head=$(git -C "$wt" rev-parse HEAD)
+  if FM_HOME="$home" "$ROOT/bin/fm-merge-local.sh" "$id" > "$home/out" 2> "$home/err"; then
+    fail "a changed local head reused an approval"
+  fi
+  assert_grep 'needs a recorded captain yes' "$home/err" "local head refusal was not the approval check"
+  [ "$(git -C "$repo" rev-parse HEAD)" = "$before" ] || fail "unapproved local main moved"
+  run_captain "$home" hold "$id" --reason 'approve new local commit' >/dev/null
+  run_captain "$home" answer "$id" --release --decision-file "$home/answer" \
+    --approve-merge local --head "$head" >/dev/null || fail "new local approval failed"
+  # The full ref must be resolved to the approved immutable commit even when a
+  # same-named tag points at a different fast-forward candidate.
+  git -C "$repo" tag "fm/$id" "$first"
+  FM_HOME="$home" "$ROOT/bin/fm-merge-local.sh" "$id" > "$home/out" 2> "$home/err" \
+    || fail "exact local approval did not merge: $(cat "$home/err")"
+  [ "$(git -C "$repo" rev-parse HEAD)" = "$head" ] || fail "local merge did not land the approved commit"
+  pass "local approval binds to the exact commit and a tag cannot redirect it"
+}
+
 test_pr_merge_entrypoint_separates_an_unreadable_record_from_an_absent_one() {
-  local home id pr rc merge_count
+  local home id pr rc
   home=$(make_home missing-pr-authority-record)
   configure_merged_github "$home"
   id=sample-missing-pr-authority
@@ -3595,14 +3772,18 @@ test_pr_merge_entrypoint_separates_an_unreadable_record_from_an_absent_one() {
   assert_no_grep 'pr merge 43 ' "$home/gh.log" \
     "the PR merge entrypoint reached the forge without a readable authority record"
 
-  # A home with no backlog at all records no captain calls, so nothing can be
-  # held and the merge proceeds.
+  # An absent backlog cannot prove a positive approval either.
   rm "$home/data/backlog.md"
-  run_pr_merge "$home" "$id" "$pr" > "$home/absent-pr.out" 2> "$home/absent-pr.err" \
-    || fail "the PR merge entrypoint refused a home carrying no backlog"
-  merge_count=$(grep -c 'pr merge 43 ' "$home/gh.log" || true)
-  [ "$merge_count" -eq 1 ] || fail "the absent backlog did not permit exactly one PR merge"
-  pass "the PR merge entrypoint separates an unreadable authority record from an absent one"
+  if run_pr_merge "$home" "$id" "$pr" > "$home/absent-pr.out" 2> "$home/absent-pr.err"; then
+    fail "the PR merge entrypoint accepted a missing backlog without approval"
+  fi
+  assert_no_grep 'pr merge 43 ' "$home/gh.log" "the missing backlog permitted a merge"
+  assert_grep 'needs a recorded captain yes' "$home/absent-pr.err" "missing approval was not diagnosed"
+  printf 'yolo=on\n' >> "$home/state/$id.meta"
+  run_pr_merge "$home" "$id" "$pr" > "$home/yolo-pr.out" 2> "$home/yolo-pr.err" \
+    || fail "standing permission did not merge green work: $(cat "$home/yolo-pr.err")"
+  assert_grep 'pr merge 43 ' "$home/gh.log" "standing permission never reached the forge"
+  pass "the PR merge entrypoint refuses unreadable and absent approval records"
 }
 
 test_local_merge_entrypoint_separates_an_unreadable_record_from_an_absent_one() {
@@ -3638,16 +3819,26 @@ test_local_merge_entrypoint_separates_an_unreadable_record_from_an_absent_one() 
   assert_grep "could not determine whether task $id is still held for the captain" "$home/missing-local.err" \
     "the local merge refusal did not name its unreadable authority record"
 
-  # No backlog at all: nothing can be held, so the landing proceeds.
+  # No backlog at all cannot grant approval.
   rm "$home/data/backlog.md"
+  if PATH="$home/fakebin:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_CONFIG_OVERRIDE="$home/config" "$ROOT/bin/fm-merge-local.sh" "$id" \
+    > "$home/absent-local.out" 2> "$home/absent-local.err"; then
+    fail "the local merge entrypoint accepted a missing backlog without approval"
+  fi
+  after=$(git -C "$repo" rev-parse main)
+  [ "$after" = "$before" ] || fail "the absent backlog permitted a local merge"
+  assert_grep 'needs a recorded captain yes' "$home/absent-local.err" "missing approval was not diagnosed"
+  printf 'yolo=on\n' >> "$home/state/$id.meta"
   PATH="$home/fakebin:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
     FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
     FM_CONFIG_OVERRIDE="$home/config" "$ROOT/bin/fm-merge-local.sh" "$id" \
-    > "$home/absent-local.out" 2> "$home/absent-local.err" \
-    || fail "the local merge entrypoint refused a home carrying no backlog"
-  after=$(git -C "$repo" rev-parse main)
-  [ "$after" != "$before" ] || fail "the absent backlog did not permit the local merge"
-  pass "the local merge entrypoint separates an unreadable authority record from an absent one"
+    > "$home/yolo-local.out" 2> "$home/yolo-local.err" \
+    || fail "standing permission did not land local work: $(cat "$home/yolo-local.err")"
+  [ "$(git -C "$repo" rev-parse HEAD)" = "$(git -C "$wt" rev-parse HEAD)" ] \
+    || fail "standing permission did not land the exact local head"
+  pass "the local merge entrypoint refuses unreadable and absent approval records"
 }
 
 test_merge_entrypoints_validate_identity_and_state_before_locking() {
@@ -3931,7 +4122,9 @@ test_merge_entrypoints_serialize_forced_teardown_before_task_reads() {
   run_captain "$home" hold "$id" --reason "captain merge approval pending" >/dev/null \
     || fail "could not hold the PR teardown-race fixture"
   printf 'Merge the released pull request.\n' > "$home/race-answer.txt"
+  printf 'pr=%s\n' "$pr" >> "$home/state/$id.meta"
   run_captain "$home" answer "$id" --release --decision-file "$home/race-answer.txt" \
+    --approve-merge "$pr" --head 1111111111111111111111111111111111111111 \
     >/dev/null || fail "could not release the PR teardown-race fixture"
 
   real_grep=$(command -v grep)
@@ -4010,6 +4203,7 @@ SH
     || fail "could not hold the local teardown-race fixture"
   printf 'Land the released local change.\n' > "$local_home/race-answer.txt"
   run_captain "$local_home" answer "$local_id" --release \
+    --approve-merge local --head "$(git -C "$local_wt" rev-parse HEAD)" \
     --decision-file "$local_home/race-answer.txt" >/dev/null \
     || fail "could not release the local teardown-race fixture"
 
@@ -4099,6 +4293,7 @@ test_released_merge_passes_the_entrypoint_and_lands() {
     || fail "could not hold the released merge fixture"
   printf 'Merge the approved pull request.\n' > "$home/merge-answer.txt"
   run_captain "$home" answer "$id" --release \
+    --approve-merge "$pr" --head 1111111111111111111111111111111111111111 \
     --decision-file "$home/merge-answer.txt" >/dev/null \
     || fail "could not release the approved merge"
   show=$(tasks_in "$home" show "$id" --full) || fail "the released merge task disappeared"
@@ -4962,6 +5157,9 @@ test_merge_approval_releases_before_zero_done_retention
 test_pr_merge_entrypoint_refuses_a_captain_held_task
 test_local_merge_entrypoint_refuses_a_captain_held_task
 test_pr_merge_entrypoint_separates_an_unreadable_record_from_an_absent_one
+test_pr_merge_requires_an_exact_positive_answer
+test_merge_approval_refuses_unbindable_recordings
+test_local_merge_requires_the_approved_commit
 test_local_merge_entrypoint_separates_an_unreadable_record_from_an_absent_one
 test_merge_entrypoints_validate_identity_and_state_before_locking
 test_merge_entrypoints_refuse_a_reused_task_incarnation

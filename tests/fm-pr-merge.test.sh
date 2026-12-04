@@ -41,7 +41,9 @@ JQ_BIN=$(command -v jq) || fail "these tests read glab's JSON with the real jq, 
 REAL_MV=$(command -v mv) || fail "these tests need mv to simulate a failed poll publish"
 
 # Build a fresh sandbox for one test case: a state dir with task metadata and a
-# directory for its forge-command mocks. Echoes the case directory.
+# directory for its forge-command mocks. Existing forge-condition cases carry
+# explicit standing merge permission; approval-refusal cases switch it off.
+# Echoes the case directory.
 make_case() {
   local name=$1 case_dir fakebin
   case_dir="$TMP_ROOT/$name"
@@ -57,7 +59,7 @@ make_case() {
     "worktree=$case_dir/wt" \
     "project=$case_dir/project" \
     "kind=ship" \
-    "mode=no-mistakes"
+    "mode=no-mistakes" "yolo=on"
   printf '%s\n' \
     'state=MERGED' \
     'merged=true' \
@@ -1305,7 +1307,6 @@ test_away_plan_gated_403_does_not_block_the_merge() {
   add_gh_mocks "$case_dir" "$head"
   printf 'gh: Upgrade to GitHub Pro or make this repository public to enable this feature (HTTP 403)\n' \
     > "$case_dir/github-rules-fail-body"
-  printf '\nyolo=on\n' >> "$case_dir/state/task-x1.meta"
   write_away_record "$case_dir"
   FM_TEST_HOME="$case_dir/home" run_pr_merge "$case_dir" task-x1 "$url" \
     > "$case_dir/stdout" 2> "$case_dir/stderr" \
@@ -1934,6 +1935,70 @@ test_parses_pr_url_for_gh_axi() {
 
   assert_logged_gh_merge "$case_dir" 126 my-org/my-repo --squash
   pass "fm-pr-merge parses a GitHub PR URL into gh-axi number and --repo arguments"
+}
+
+approval_case_captain() {
+  local case_dir=$1
+  shift
+  FM_HOME="$case_dir/home" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/home/data" \
+    FM_CONFIG_OVERRIDE="$case_dir/home/config" "$ROOT/bin/fm-captain-hold.sh" "$@"
+}
+
+approve_case_merge() {
+  local case_dir=$1 url=$2 head=$3
+  approval_case_captain "$case_dir" hold task-x1 --title 'Approve this merge' \
+    --repo sample --reason 'Merge this exact head' >/dev/null || fail "cannot hold approval fixture"
+  printf 'Yes, merge %s at %s.\n' "$url" "$head" > "$case_dir/decision"
+  approval_case_captain "$case_dir" answer task-x1 --release --decision-file "$case_dir/decision" \
+    --approve-merge "$url" --head "$head" >/dev/null || fail "cannot record provider approval"
+}
+
+test_gitlab_and_forgejo_require_positive_approval() {
+  local case_dir provider url head
+  for provider in gitlab forgejo; do
+    if [ "$provider" = gitlab ]; then
+      case_dir=$(make_gitlab_case gitlab-positive-approval)
+      url=$MR_URL
+      head=$MR_HEAD
+    else
+      case_dir=$(make_forgejo_case forgejo-positive-approval)
+      url=$FJ_URL
+      head=$FJ_HEAD
+    fi
+    sed 's/^yolo=on$/yolo=off/' "$case_dir/state/task-x1.meta" > "$case_dir/meta-new"
+    mv "$case_dir/meta-new" "$case_dir/state/task-x1.meta"
+    printf 'spawn_gen=fixture-task-x1\n' >> "$case_dir/state/task-x1.meta"
+    if run_pr_merge "$case_dir" task-x1 "$url" > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+      fail "$provider merged without approval"
+    fi
+    assert_grep 'needs a recorded captain yes' "$case_dir/stderr" "$provider did not reach the approval check"
+    approve_case_merge "$case_dir" "$url" "$head"
+    if [ "$provider" = gitlab ]; then
+      write_mr_json "$case_dir/mr.json" 'merge_after="2027-01-01T00:00:00Z"'
+      if run_pr_merge "$case_dir" task-x1 "$url" > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+        fail 'an exact head approval allowed a scheduled GitLab merge'
+      fi
+      assert_grep 'only an immediate merge' "$case_dir/stderr" 'scheduled merge refusal was not the approval check'
+      write_mr_json "$case_dir/mr.json"
+      if run_pr_merge "$case_dir" task-x1 "$url" --attended-override -- --auto-merge \
+        > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+        fail 'an exact head approval enabled GitLab auto-merge'
+      fi
+      assert_grep 'only an immediate merge' "$case_dir/stderr" 'auto-merge refusal was not the approval check'
+      assert_no_grep ' mr merge ' "$case_dir/glab.log" 'a deferred merge reached GitLab'
+    else
+      assert_no_grep '-X POST' "$case_dir/tea.log" 'an unapproved merge reached Forgejo'
+    fi
+    run_pr_merge "$case_dir" task-x1 "$url" > "$case_dir/stdout" 2> "$case_dir/stderr" \
+      || fail "$provider refused the exact recorded approval: $(cat "$case_dir/stderr")"
+    if [ "$provider" = gitlab ]; then
+      assert_grep '--auto-merge=false' "$case_dir/glab.log" 'approved GitLab merge did not force immediate mode'
+    else
+      assert_grep "head_commit_id=$head" "$case_dir/tea.log" 'approved Forgejo merge did not bind its head'
+    fi
+  done
+  pass "GitLab and Forgejo need positive approval, and typed approval cannot schedule a later merge"
 }
 
 test_gitlab_url_resolves_and_merges() {
@@ -2966,6 +3031,7 @@ test_method_equals_merge_method_not_overridden
 test_parses_pr_url_for_gh_axi
 test_github_still_forwards_sha_arg
 test_gitlab_url_resolves_and_merges
+test_gitlab_and_forgejo_require_positive_approval
 test_gitlab_host_comes_from_the_url
 test_gitlab_imposes_no_merge_method
 test_gitlab_extra_args_forwarded
@@ -3560,13 +3626,25 @@ test_allow_red_requires_one_separate_name() {
   pass "fm-pr-merge accepts exactly one separately named red-check waiver"
 }
 
-test_away_record_permits_any_green_merge_under_away_authority() {
+test_away_record_requires_positive_merge_permission() {
   local case_dir rc url head
   head=acacacacacacacacacacacacacacacacacacacac
   url=https://github.com/example/repo/pull/83
 
-  # No yolo, no per-task grant: the record's presence is the whole mechanical
-  # fact, so a green merge proceeds and the ledger tags it away.
+  # Away posture and an attended flag cannot replace positive permission.
+  case_dir=$(make_case away-unapproved)
+  add_gh_mocks "$case_dir" "$head"
+  sed 's/^yolo=on$/yolo=off/' "$case_dir/state/task-x1.meta" > "$case_dir/meta-new"
+  mv "$case_dir/meta-new" "$case_dir/state/task-x1.meta"
+  write_away_record "$case_dir" --words 'merge the windows fix when green'
+  if FM_TEST_HOME="$case_dir/home" run_pr_merge "$case_dir" task-x1 "$url" --attended-override \
+    > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+    fail "away-unapproved: posture alone granted merge permission"
+  fi
+  assert_no_grep 'pr merge ' "$case_dir/gh.log" "unapproved away merge reached forge"
+  assert_grep 'needs a recorded captain yes' "$case_dir/stderr" "away approval refusal was not diagnosed"
+
+  # With standing permission, the receipt still tags the merge as away.
   case_dir=$(make_case away-green)
   mkdir -p "$case_dir/wt" "$case_dir/home"
   add_gh_mocks "$case_dir" "$head"
@@ -3586,7 +3664,6 @@ test_away_record_permits_any_green_merge_under_away_authority() {
   case_dir=$(make_case away-yolo)
   mkdir -p "$case_dir/wt" "$case_dir/home"
   add_gh_mocks "$case_dir" "$head"
-  printf '\nyolo=on\n' >> "$case_dir/state/task-x1.meta"
   write_away_record "$case_dir"
   FM_TEST_HOME="$case_dir/home" run_pr_merge "$case_dir" task-x1 "$url" \
     > "$case_dir/stdout" 2> "$case_dir/stderr" || fail "away-yolo: yolo green merge should succeed"
@@ -3614,12 +3691,12 @@ test_away_record_permits_any_green_merge_under_away_authority() {
     *"$url") ;;
     *) fail "attended-untagged: the attended outcome carried an authority tag: $(grep -F 'merge landed' "$case_dir/state/.wake-queue")" ;;
   esac
-  pass "while the away-posture record exists any green merge lands under away authority, yolo or not, and attended merges stay untagged"
+  pass "away posture needs positive merge permission and authorized merges preserve their posture receipt"
 }
 
 # While the away-posture record exists main is parked, so the supervision
 # branch actor may reach the merge gate - and meets exactly the gate main
-# would: any task merges green at its live head under away authority, a red
+# would: an authorized task merges green at its live head under away authority, a red
 # one is refused whatever the words say, and without the record the branch is
 # refused at the role partition before any forge call
 # (docs/pi-supervision-branch.md "Postures").
@@ -3642,7 +3719,7 @@ test_away_branch_actor_merges_green_under_the_record() {
   [ ! -e "$case_dir/gh.log" ] || assert_no_grep 'pr ' "$case_dir/gh.log" \
     "away-branch-attended: gh ran for an attended branch merge"
 
-  # No yolo and no grant list: the record alone relocates the green merge.
+  # The record relocates the merge role; the fixture's yolo grants permission.
   case_dir=$(make_case away-branch-green)
   mkdir -p "$case_dir/wt" "$case_dir/home"
   add_gh_mocks "$case_dir" "$head"
@@ -4595,7 +4672,7 @@ test_allow_red_still_waives_only_the_current_failure
 test_allow_red_is_refused_while_away
 test_quiet_record_keeps_merges_attended
 test_allow_red_requires_one_separate_name
-test_away_record_permits_any_green_merge_under_away_authority
+test_away_record_requires_positive_merge_permission
 test_away_branch_actor_merges_green_under_the_record
 test_away_branch_refuses_when_record_archived_during_preflight
 test_away_posture_refuses_asynchronous_merge_paths

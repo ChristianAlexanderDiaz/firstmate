@@ -81,6 +81,9 @@ The `answer` subcommand records the captain's exact words and resolves the call 
 | `answer` | Closes a question-shaped call. |
 | `answer --release` | Frees a captain-gated work item to proceed without completing it. |
 
+Merge permission uses the typed approval form of this same answer command; an ordinary release grants no merge permission.
+[`bin/fm-captain-hold.sh`](../bin/fm-captain-hold.sh) owns the CLI and keyed-answer format, and [`bin/fm-merge-authority-lib.sh`](../bin/fm-merge-authority-lib.sh) owns the exact-target, exact-head permission rule and standing `yolo` exception.
+
 It requires a non-empty captain decision file of at most 8192 bytes.
 It then works in this order:
 
@@ -517,7 +520,8 @@ The suite does not test the accepted merge-to-cleanup re-hold window or asynchro
 ### Merges, releases, and unreadable holds
 
 - Direct PR and local-only merge entrypoint calls refuse a still-held task before reaching the forge or moving local main.
-- A released pull request passes the guarded PR entrypoint, cleanup records its artifact, and Recently Landed publishes it.
+- An exact typed approval passes the guarded PR entrypoint, cleanup records its artifact, and Recently Landed publishes it.
+- Missing approval, missing backlog, unrelated releases, different PRs, changed heads, and changed task incarnations refuse before merging.
 - An ordinary release still survives zero-retention cleanup and archives when configured.
 - A ship row whose captain hold cannot be read refuses cleanup before any destructive step and surfaces the read failure.
 - A released call whose decision text is `local main`, closed with no artifact, is not published as a local-only landing.

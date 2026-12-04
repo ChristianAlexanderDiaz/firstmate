@@ -36,10 +36,26 @@
 #
 # Sourced by those scripts and by tests. No side effects on source beyond its
 # sourced libraries.
+#
+# Positive merge permission is separate from the attended/away receipt above.
+# Both merge entrypoints retain their open-hold veto, then require either the
+# task's recorded yolo=on posture or the newest released captain answer with a
+# matching typed approval. No answer, unreadable backlog, ordinary release,
+# different target, new task incarnation, or changed head grants permission.
+# The approval lives ONLY in fm-captain-hold's resolution block, bound to task,
+# project, incarnation, target and full head. Tasks without spawn_gen need a
+# current task record before recording approval. Local approval also binds to
+# the recorded ship branch.
+# A typed yes is single-head permission: the PR caller must refuse deferred
+# merge submission and request a synchronous conditional merge. The existing
+# forge preflight race limits in fm-pr-merge.sh still apply; this is not a
+# server-side authorization policy for merges made outside these entrypoints.
 
 _FM_MERGE_AUTHORITY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/fm-pr-lib.sh
 . "$_FM_MERGE_AUTHORITY_LIB_DIR/fm-pr-lib.sh"
+# shellcheck source=bin/fm-backlog-transition-lib.sh
+. "$_FM_MERGE_AUTHORITY_LIB_DIR/fm-backlog-transition-lib.sh"
 # shellcheck source=bin/fm-afk-contract.sh
 . "$_FM_MERGE_AUTHORITY_LIB_DIR/fm-afk-contract.sh"
 
@@ -49,6 +65,49 @@ FM_MERGE_AUTHORITY=
 FM_MERGE_AUTHORITY_REASON=
 # shellcheck disable=SC2034 # Public results consumed by sourcing callers.
 FM_MERGE_AUTHORITY_RECORD_IDENTITY=
+
+fm_merge_approval_binding() {  # <state> <meta> <task-id> <url|local> <full-head>
+  local state=$1 meta=$2 id=$3 target=$4 head=$5 project branch='' generation
+  fm_pr_task_id_valid "$id" || return 1
+  case "$head" in ''|*[!0-9a-f]*) return 1 ;; esac
+  [ "${#head}" = 40 ] || [ "${#head}" = 64 ] || return 1
+  fm_backlog_meta_spawn_gen_optional "$meta" "$state" || return 1
+  generation=$FM_BACKLOG_META_SPAWN_GEN
+  # Old task records lack a generation; refuse approval rather than inventing
+  # an identity that might survive task-id reuse.
+  [ -n "$generation" ] || return 1
+  project=$(sed -n 's/^project=//p' "$meta") || return 1
+  [ -n "$project" ] || return 1
+  if [ "$target" = local ]; then
+    [ "$(sed -n 's/^mode=//p' "$meta")" = local-only ] || return 1
+    branch=$(sed -n 's/^branch=//p' "$meta") || return 1
+    branch=${branch:-fm/$id}
+    git check-ref-format --branch "$branch" >/dev/null 2>&1 || return 1
+  else
+    fm_pr_url_parse "$target" || return 1
+    [ "$(sed -n 's/^pr=//p' "$meta")" = "$target" ] || return 1
+  fi
+  jq -cn --arg task "$id" --arg project "$project" --arg generation "$generation" \
+    --arg target "$target" --arg branch "$branch" --arg head "$head" \
+    '{task:$task,project:$project,generation:$generation,target:$target,branch:$branch,head:$head}'
+}
+
+fm_merge_approval_require() {  # <home> <state> <meta> <task-id> <url|local> <full-head>
+  local home=$1 state=$2 meta=$3 id=$4 target=$5 head=$6
+  FM_MERGE_APPROVAL_KIND=
+  if [ "$(sed -n 's/^yolo=//p' "$meta")" = on ]; then
+    FM_MERGE_APPROVAL_KIND=yolo
+    return 0
+  fi
+  if FM_HOME="$home" FM_STATE_OVERRIDE="$state" \
+    "$_FM_MERGE_AUTHORITY_LIB_DIR/fm-captain-hold.sh" merge-approved "$id" "$target" "$head"; then
+    FM_MERGE_APPROVAL_KIND=answer
+    return 0
+  fi
+  printf 'error: merge refused: task %s needs a recorded captain yes for %s at %s (answer --release --approve-merge TARGET --head SHA)\n' \
+    "$id" "$target" "$head" >&2
+  return 1
+}
 
 fm_merge_authority_resolve() {  # <home> <state> <meta> <task-id>
   local home=${1-} state=${2-} meta=${3-} id=${4-}

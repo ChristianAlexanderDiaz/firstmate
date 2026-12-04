@@ -9,6 +9,9 @@
 # plus a "tea login" resolved fresh from the parsed host on every run. A Gerrit
 # change is refused outright: that adapter is read-only, and the refusal at the
 # parse below owns why.
+# All providers require the positive merge permission owned by
+# bin/fm-merge-authority-lib.sh, in addition to the open-hold veto and live
+# checks below. Neither an attended override nor away posture grants approval.
 #
 # Merge method on GitHub defaults to --squash when the caller passes none of
 # --squash, --merge, --rebase, or --method after the optional -- separator.
@@ -137,10 +140,10 @@
 #
 # Before any supported forge merge, the task's existing per-task control lock
 # serializes the captain-hold check through the forge command. A still-held or
-# unreadable row refuses before that command, so a captain approval must be
-# recorded as an `answer --release` before this entrypoint is invoked. While
+# unreadable row refuses before that command; positive approval follows
+# bin/fm-merge-authority-lib.sh. While
 # an away record exists (a quiet-mode record is a present captain, so its
-# merges stay attended: bin/fm-afk-contract.sh mode) any green merge may
+# merges stay attended: bin/fm-afk-contract.sh mode) an authorized green merge may
 # proceed under away authority:
 # the record's presence is the whole mechanical fact, and which merge the
 # captain's away words meant is the supervision session's reading
@@ -1376,6 +1379,33 @@ require_released_captain_hold() {
   esac
 }
 
+# Called after each provider's live preflight, with the same immutable head
+# passed to that provider's conditional merge. Attended overrides and away
+# posture never substitute for a positive approval.
+require_positive_merge_approval() {
+  fm_merge_approval_require "$FM_HOME" "$STATE" "$META" "$ID" "$URL" "$FM_PR_MERGE_HEAD" || return 1
+  [ "$FM_MERGE_APPROVAL_KIND" = answer ] || return 0
+  case "$PROVIDER" in
+    github)
+      if [ "$FM_PR_GITHUB_AUTO_REQUESTED" = true ]; then
+        echo 'error: a recorded head approval permits only an immediate merge, not GitHub auto-merge' >&2
+        return 1
+      fi
+      github_read_queue_method
+      if [ "$FM_PR_GITHUB_QUEUE_STATUS" != none ]; then
+        echo 'error: a recorded head approval requires proof of no GitHub merge queue; nothing was handed to the forge' >&2
+        return 1
+      fi
+      ;;
+    gitlab)
+      if [ "$FM_PR_GITLAB_ASYNC_REQUESTED" = true ] || [ "$FM_PR_GITLAB_ASYNC_CONFIGURED" = true ]; then
+        echo 'error: a recorded head approval permits only an immediate merge, not GitLab auto-merge or a scheduled merge' >&2
+        return 1
+      fi
+      ;;
+  esac
+}
+
 FM_PR_MERGE_AUTHORITY=
 # The authority read. bin/fm-merge-authority-lib.sh owns what the away-posture
 # record's presence means; this function owns what a merge run may do about it,
@@ -1688,6 +1718,7 @@ case "$PROVIDER" in
       fi
       exit 1
     fi
+    require_positive_merge_approval || exit 1
     # The away record is locked first, so this last presence and authority read
     # and the forge command below share one live-owner critical section.
     hold_away_record_for_merge || exit 1
@@ -1739,6 +1770,7 @@ case "$PROVIDER" in
     ;;
   gitlab)
     gitlab_verify_mergeable || exit 1
+    require_positive_merge_approval || exit 1
     # --sha binds the merge to the head this run verified, so a push that lands
     # in between is refused by GitLab instead of merged unverified. --yes only
     # skips the interactive confirmation, which no supervised run can answer;
@@ -1751,7 +1783,7 @@ case "$PROVIDER" in
     [ "$away_status" -eq 0 ] || exit "$away_status"
     merge_status=0
     gitlab_merge_args=()
-    if [ "$FM_PR_AWAY_POSTURE" = true ]; then
+    if [ "$FM_PR_AWAY_POSTURE" = true ] || [ "$FM_MERGE_APPROVAL_KIND" = answer ]; then
       gitlab_merge_args=(--auto-merge=false)
     fi
     GITLAB_HOST="$FM_PR_HOST" glab mr merge "$PR_NUMBER" -R "$PROJECT_URL" \
@@ -1775,6 +1807,7 @@ case "$PROVIDER" in
     forgejo_method=$(caller_merge_method "$@")
     [ -n "$forgejo_method" ] || forgejo_method=$(forgejo_default_merge_style) || exit 1
     forgejo_verify_mergeable || exit 1
+    require_positive_merge_approval || exit 1
     # The away record is locked first, so this last presence and authority
     # read and the forge command below share one live-owner critical section.
     hold_away_record_for_merge || exit 1

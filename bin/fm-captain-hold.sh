@@ -23,6 +23,8 @@
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD]
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
+#     [--approve-merge <PR-url|local> --head <full-commit-id>]
+#   fm-captain-hold.sh merge-approved <task-id> <PR-url|local> <full-commit-id>
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance>   (keyed answers on stdin)
 #   fm-captain-hold.sh reconcile-requests --source-id <source-id> --source <provenance>   (task ids on stdin)
 #   fm-captain-hold.sh bind <source-id> [<legacy-origin> | --any-origin]
@@ -82,11 +84,19 @@
 # answered captain call. A hold that expired by date (`--until` in the past) is
 # still answerable: the surviving hold annotations, not tasks-axi's live
 # `held:` bit, prove the captain owned it.
+# `--approve-merge` explicitly attests a yes to merge, requires --release and
+# --head, and adds a typed binding to this same resolution block, never a
+# separate store. The decision file still contains the captain's exact words.
+# Like any answer it needs an open captain hold, so hold the task first.
+# Record the PR in task metadata before answering. Local targets use `local`.
+# bin/fm-merge-authority-lib.sh owns binding and merge-permission rules.
+# `merge-approved` is its read-only predicate over the newest released answer;
+# it refuses an open hold, missing record, or mismatched binding.
 #
 # ONE KEYED-ANSWER INTAKE, FED BY EVERY CHANNEL.
 # "A keyed answer resolves its matching captain-held task" is a single
 # capability, owned here and nowhere else. `answers` reads
-# `<task-id>\t<answer>\t<label>[\t<mode>]` lines on stdin and resolves each named
+# `<task-id>\t<answer>\t<label>[\t<mode>[\t<merge-target>\t<full-head>]]` lines on stdin and resolves each named
 # task through the very same `answer` path above, so every guard applies
 # identically no matter which channel the answer arrived on. The key IS the
 # task id - no identity arithmetic. The optional fourth field selects the close:
@@ -99,6 +109,8 @@
 # skipped. `--source` is provenance text recorded in the
 # durable decision, never a behavior switch: this command has no per-channel
 # branch and no knowledge of chat, review decks, or any transport.
+# Typed merge fields require answer `yes` and mode `release`, and feed the
+# same --approve-merge/--head path; no free-text answer is inferred as approval.
 # Legacy input: an optional positional origin (or a stored concrete-origin
 # binding) makes a key that names no task fall back to the old
 # `<origin>-decision-<key>` identity, so an in-flight pre-collapse channel
@@ -246,6 +258,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 # shellcheck source=bin/fm-backlog-transition-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+# shellcheck source=bin/fm-merge-authority-lib.sh
+. "$SCRIPT_DIR/fm-merge-authority-lib.sh"
 # shellcheck source=bin/fm-wake-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-wake-lib.sh"
@@ -610,8 +624,10 @@ closed_answer_replay_mode_compatible() {  # <mode> <task-body>
 resolution_block() {  # <mode>
   local label='Captain decision:'
   [ "$1" != reconciled ] || label='Reconciliation evidence:'
-  printf 'Resolution recorded by fm-captain-hold.\nDecision digest: %s\nResolution mode: %s\n\n%s\n%s\n' \
-    "$DECISION_DIGEST" "$1" "$label" "$DECISION_TEXT"
+  printf 'Resolution recorded by fm-captain-hold.\nDecision digest: %s\nResolution mode: %s\n' \
+    "$DECISION_DIGEST" "$1"
+  [ -z "${MERGE_APPROVAL_BINDING:-}" ] || printf 'Merge approval: %s\n' "$MERGE_APPROVAL_BINDING"
+  printf '\n%s\n%s\n' "$label" "$DECISION_TEXT"
 }
 
 # Durable state of one captain call: an active captain hold (annotations
@@ -1230,12 +1246,16 @@ remove_interrupted_answer_stamp() {  # <task-id>
 
 command_answer() {
   local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence
+  local merge_target='' merge_head=''
+  MERGE_APPROVAL_BINDING=
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --decision-file) shift; decision_file=${1:-} ;;
       --release) release=1 ;;
+      --approve-merge) shift; merge_target=${1:-} ;;
+      --head) shift; merge_head=${1:-} ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1243,6 +1263,13 @@ command_answer() {
   validate_slug task-id "$id"
   load_decision "$decision_file"
   acquire_task_control_lock "$id"
+  if [ -n "$merge_target$merge_head" ]; then
+    [ "$release" = 1 ] && [ -n "$merge_target" ] && [ -n "$merge_head" ] \
+      || fail "merge approval requires --release, --approve-merge TARGET and --head SHA"
+    MERGE_APPROVAL_BINDING=$(fm_merge_approval_binding "$STATE" "$STATE/$id.meta" "$id" "$merge_target" "$merge_head") \
+      || fail "cannot bind merge approval to this task incarnation, recorded target and full head"
+    DECISION_DIGEST=$(sha256_text "$DECISION_TEXT"$'\n'"Merge approval: $MERGE_APPROVAL_BINDING")
+  fi
   require_tasks_axi
   task_show "$id" || fail "captain-held task $id is absent from this home's configured backlog (data directory $DATA)"
   show=$TASK_SHOW_OUTPUT
@@ -1441,7 +1468,7 @@ sanitize_reconcile_provenance() {
 command_answers() {
   local origin='' source='' row rest key answer label mode id show state hold_kind body digest legacy_digest legacy_key
   local recorded_digest recorded_mode occurrence tmp err closed=0 skipped=0 reason release_flag tab=$'\t'
-  local resolve_rc
+  local resolve_rc merge_target merge_head
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --source) shift; source=${1:-} ;;
@@ -1470,7 +1497,11 @@ command_answers() {
     answer=${rest%%"$tab"*}
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"} ;; *) rest='' ;; esac
     label=${rest%%"$tab"*}
-    case "$rest" in *"$tab"*) mode=${rest#*"$tab"} ;; *) mode='' ;; esac
+    case "$rest" in *"$tab"*) rest=${rest#*"$tab"} ;; *) rest='' ;; esac
+    mode=${rest%%"$tab"*}
+    case "$rest" in *"$tab"*) rest=${rest#*"$tab"} ;; *) rest='' ;; esac
+    merge_target=${rest%%"$tab"*}
+    case "$rest" in *"$tab"*) merge_head=${rest#*"$tab"} ;; *) merge_head='' ;; esac
     [ -n "${key:-}" ] || continue
     case "$key" in *[!A-Za-z0-9._-]*) continue ;; esac
     [ "${#key}" -le 128 ] || continue
@@ -1514,6 +1545,20 @@ command_answers() {
     fi
     keyed_decision_text "$source" "$id" "$answer" "$label" > "$tmp" \
       || fail "cannot stage the captain decision for $id"
+    if [ -n "$merge_target$merge_head" ]; then
+      if [ "$answer" = yes ] && [ "$mode" = release ] \
+        && "$0" answer "$id" --decision-file "$tmp" --release \
+          --approve-merge "$merge_target" --head "$merge_head" </dev/null >/dev/null 2>"$err"; then
+        [ ! -s "$err" ] || cat "$err" >&2
+        printf 'closed: %s\n' "$id"
+        closed=$((closed + 1))
+      else
+        printf 'skipped: %s (merge approval requires yes, release and a valid target/head: %s)\n' \
+          "$id" "$(tr -d '\n' < "$err")"
+        skipped=$((skipped + 1))
+      fi
+      continue
+    fi
     digest=$(sha256_text "$(cat "$tmp")")
     legacy_digest=''
     if [ "$id" != "$key" ]; then
@@ -2099,6 +2144,19 @@ EOF
   done
 }
 
+command_merge_approved() {  # <task-id> <url|local> <full-head>
+  local id=${1:-} expected body
+  [ "$#" = 3 ] || return 2
+  expected=$(fm_merge_approval_binding "$STATE" "$STATE/$id.meta" "$id" "$2" "$3") || return 1
+  task_show "$id" || return 1
+  [ "$(show_field_value "$TASK_SHOW_OUTPUT" hold_kind)" != captain ] || return 1
+  [ "$(show_field_value "$TASK_SHOW_OUTPUT" state)" != "done" ] || return 1
+  body=$(show_field_value "$TASK_SHOW_OUTPUT" body) || return 1
+  [ "$(printf '%s\n' "$body" | sed -n '1p')" = 'Resolution recorded by fm-captain-hold.' ] \
+    && [ "$(printf '%s\n' "$body" | sed -n '3p')" = 'Resolution mode: released' ] \
+    && [ "$(printf '%s\n' "$body" | sed -n '5p')" = "Merge approval: $expected" ]
+}
+
 command_answer_for() {  # <task-id> <open-identity>
   local id=${1:-} identity=${2:-} show body
   [ "$#" = 2 ] && [ -n "$identity" ] || return 2
@@ -2199,6 +2257,7 @@ case "${1:-}" in
   verify) shift; command_verify "$@" ;;
   open) shift; command_open "$@" ;;
   answer-for) shift; command_answer_for "$@" ;;
+  merge-approved) shift; command_merge_approved "$@" ;;
   diverged) shift; command_diverged "$@" ;;
   reconcile) shift; command_reconcile "$@" ;;
   -h|--help) usage ;;

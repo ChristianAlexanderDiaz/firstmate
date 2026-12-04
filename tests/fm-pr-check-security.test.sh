@@ -295,6 +295,9 @@ SH
   printf '%s\n' "$dir"
 }
 
+# Standing yolo permission keeps these poll and merge-outcome cases on the
+# forge path; tests/fm-pr-merge.test.sh and
+# tests/fm-captain-hold-lifecycle.test.sh own the approval rule itself.
 write_task_meta() {
   local dir=$1 id=${2:-task-a}
   fm_write_meta "$dir/home/state/$id.meta" \
@@ -303,7 +306,8 @@ write_task_meta() {
     "worktree=$dir/wt" \
     "project=$dir/project" \
     "kind=ship" \
-    "mode=no-mistakes"
+    "mode=no-mistakes" \
+    "yolo=on"
 }
 
 # Extra "field=value" arguments are written before pr=, because
@@ -915,7 +919,8 @@ SH
       "worktree=$dir/wt" \
       "project=$dir/project" \
       'kind=ship' \
-      'mode=local-only'
+      'mode=local-only' \
+      'yolo=on'
     cat > "$dir/fakebin/tmux" <<'SH'
 #!/usr/bin/env bash
 exit 0
@@ -3163,14 +3168,13 @@ test_merged_poll_row_carries_the_merge_authority() {
   local dir state url expected posture
   url=https://github.com/o/r/pull/1
 
-  # Both a yolo=on task and an ordinary one merge under the record's away
-  # authority; the words model retired the per-task grant and the yolo tag.
+  # The receipt records away authority with or without away words; the
+  # fixture's standing yolo is the merge permission, never the receipt tag.
   for posture in yolo words; do
     dir=$(make_case "queued-merge-authority-$posture")
     state="$dir/home/state"
     write_task_meta "$dir" task-a
     if [ "$posture" = yolo ]; then
-      printf 'yolo=on\n' >> "$state/task-a.meta"
       write_away_record "$dir"
     else
       write_away_record "$dir" --words 'merge task-a when green'

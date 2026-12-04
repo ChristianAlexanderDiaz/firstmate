@@ -3090,6 +3090,8 @@ Those absolute figures are specific to this host and Pi version; the guards asse
 
 ### 2026-09-18 away posture parks main
 
+The historical merge-permission result below is superseded by the exact-target permission contract in [`bin/fm-merge-authority-lib.sh`](../../bin/fm-merge-authority-lib.sh), exercised by `tests/fm-pr-merge.test.sh` and `tests/fm-captain-hold-lifecycle.test.sh`.
+
 The watcher and branch extension suites, the fleet-record, decision-answer, return, and merge suites, the credential-free live guard, and the strict typecheck were run on macOS 26.5 arm64 (Darwin 25.5.0), Node v24.13.1, against the globally installed npm `@earendil-works/pi-coding-agent` 0.81.1 package for the live guard and the npx-cached 0.85.1 package for the typecheck.
 No model was selected or prompted, no provider call was made, and the captain's own Pi session was not changed.
 
