@@ -9,7 +9,8 @@ set -eu
 command -v jq >/dev/null || { echo 'skip: jq missing'; exit 0; }
 HERDR_LAB_HELPER=${HERDR_LAB_HELPER:-$ROOT/bin/fm-herdr-lab.sh}
 LAB_HOME_HELPER=${LAB_HOME_HELPER:-$ROOT/bin/fm-lab-home.sh}
-TMP_ROOT=$(mktemp -d)
+# Relaunch requires physical paths, including on macOS where /var is a symlink.
+TMP_ROOT=$(fm_test_tmproot fm-presentation-close)
 HOME_DIR="$TMP_ROOT/home"
 FAKEBIN="$TMP_ROOT/transport"
 AGENTBIN="$TMP_ROOT/agentbin"

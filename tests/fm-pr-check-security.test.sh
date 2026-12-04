@@ -2354,7 +2354,7 @@ poll_artifact_snapshot() {
 }
 
 test_closed_presentation_preserves_merge_watch() {
-  local dir state url meta_before
+  local dir state url meta_before meta_open meta_identity staged_meta closed_fields invalid position
   dir=$(make_case closed-presentation-merge-watch)
   state="$dir/home/state"
   url=https://github.com/o/r/pull/1
@@ -2363,14 +2363,31 @@ test_closed_presentation_preserves_merge_watch() {
   seed_canonical_poll "$dir" task-a "$url"
   fm_pr_poll_artifacts_valid "$state" task-a "$POLL" || fail 'open presentation poll was invalid'
 
-  # fm-presentation-close.sh appends these fields after the recorded PR.
-  printf 'presentation=closed\npresentation_closed_at=%s\n' "$(date +%s)" >> "$state/task-a.meta"
+  # Pane closure atomically replaces the record after appending its fields.
+  meta_open=$(cat "$state/task-a.meta")
+  meta_identity=$(fm_pr_file_identity "$state/task-a.meta")
+  closed_fields=$(printf 'presentation=closed\npresentation_closed_at=%s' "$(date +%s)")
+  staged_meta=$(mktemp "$state/.task-a.meta.XXXXXX") || fail 'could not stage closed metadata'
+  printf '%s\n%s\n' "$meta_open" "$closed_fields" > "$staged_meta"
+  mv "$staged_meta" "$state/task-a.meta" || fail 'could not publish closed metadata'
+  [ "$(fm_pr_file_identity "$state/task-a.meta")" != "$meta_identity" ] \
+    || fail 'closure fixture did not replace the metadata file'
   fm_pr_poll_artifacts_valid "$state" task-a "$POLL" || fail 'presentation closure invalidated its merge watch'
   meta_before=$(cat "$state/task-a.meta")
-  printf 'unrecognized=field\n' >> "$state/task-a.meta"
-  if fm_pr_poll_artifacts_valid "$state" task-a "$POLL"; then
-    fail 'presentation fields allowed unrelated trailing metadata'
-  fi
+  # Allowed presentation fields must not hide an invalid identity or key.
+  for invalid in 'unrecognized=field' 'presentation_extra=closed' 'pr_head=not-a-sha' "pr=$url"; do
+    for position in before after; do
+      {
+        printf '%s\n' "$meta_open"
+        [ "$position" != before ] || printf '%s\n' "$invalid"
+        printf '%s\n' "$closed_fields"
+        [ "$position" != after ] || printf '%s\n' "$invalid"
+      } > "$state/task-a.meta"
+      if fm_pr_poll_artifacts_valid "$state" task-a "$POLL"; then
+        fail "presentation fields accepted $invalid $position the closure fields"
+      fi
+    done
+  done
   printf '%s\n' "$meta_before" > "$state/task-a.meta"
 
   run_merged_poll_cycle "$dir"
