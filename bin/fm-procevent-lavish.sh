@@ -18,6 +18,7 @@
 #   fm-procevent-lavish.sh author-state <state-directory> <task-id>
 #   fm-procevent-lavish.sh idle-since <state-directory> <task-id>
 #   fm-procevent-lavish.sh finish <artifact.html> --for <task-id>
+#   fm-procevent-lavish.sh finish-answered <artifact.html>
 #   fm-procevent-lavish.sh source-id <artifact.html>
 #   fm-procevent-lavish.sh retire <artifact.html>
 #   fm-procevent-lavish.sh poll <artifact.html> [--agent-reply-file <path>]
@@ -25,6 +26,9 @@
 #
 # finish ends only the named author's session and
 # leaves its final acknowledgement to the normal terminal-round path.
+# finish-answered ends a supervisor-owned fleet board only after
+# bin/fm-captain-hold.sh answered confirms every offered pick of its current
+# version is complete; the same terminal-round path then retires its source.
 #
 # classify   Print the lifecycle state a handler should act on: feedback, ended,
 #            waiting, disconnected, missing, or unknown.
@@ -35,7 +39,8 @@
 #            Emit owner-stopped for a dead/missing worker and unanswered after
 #            172800 seconds from registration or the latest captured feedback.
 #            Repeat the recap-or-close reminder every two days; a terminal result
-#            suppresses both, even before acknowledgement.
+#            suppresses both, even before acknowledgement, and a fleet board that
+#            ended after its last completed pick never gets the reminder.
 #            Reconcile deduplicates each reminder per board generation. Unknown
 #            liveness never proves death; backends without recovery-grade agent
 #            classification retain that limitation. No Lavish server is queried.
@@ -398,6 +403,19 @@ cmd_apply_round() {
   python3 "$SCRIPT_DIR/fm-board.py" answer-round "$state" "$artifact" "$1" "$2" "$3"
 }
 
+cmd_finish_answered() {
+  [ "$#" -eq 1 ] || usage
+  local id record
+  id=$(cmd_source_id "$1") || return 1
+  record="${FM_STATE_OVERRIDE:-$FM_HOME/state}/procevent/$id.source"
+  [ -f "$record" ] && [ ! -L "$record" ] || return 1
+  [ -z "$(sed -n '/^argv:$/q; s/^owner_task=//p' "$record")" ] \
+    || die 'task-owned boards use their author finish path'
+  "$SCRIPT_DIR/fm-captain-hold.sh" answered "$id" || return 1
+  apply_session_port "$1"
+  lavish-axi end "$1"
+}
+
 # The same recovery-grade backend verdict is used by attention and the fleet
 # projection. Unknown transports never turn into a false alive/dead assertion.
 cmd_author_state() {
@@ -659,6 +677,8 @@ cmd_attention() {
   now=$(date +%s)
   age=$((now - stamp))
   if [ "$age" -ge 172800 ]; then
+    # A completed fleet board awaits only its terminal capture.
+    "$SCRIPT_DIR/fm-captain-hold.sh" answered "$id" --ended >/dev/null 2>&1 && return 0
     printf 'unanswered-%s-%s\tLavish board %s (%s), owner %s: unanswered for 2 days; provide a two-line recap or close.\n' "$stamp" "$((age / 172800))" "$artifact" "$id" "${task:-firstmate}"
   fi
 }
@@ -1012,7 +1032,8 @@ cmd_choice_rows() {
       $seen{$key} = scalar @choices;
       push @choices, {
         key => $key, selection => $selected, note => $note, legacy => $legacy,
-        answer => $answer, label => $label, mode => $mode
+        answer => $answer, label => $label, mode => $mode,
+        generation => (defined($data->{generation}) && !ref($data->{generation}) ? $data->{generation} : "")
       };
     }
     if ($selection eq "round-json") {
@@ -1150,6 +1171,7 @@ case "${1-}" in
   author-state) shift; cmd_author_state "$@" ;;
   idle-since) shift; cmd_idle_since "$@" ;;
   finish)    shift; cmd_finish "$@" ;;
+  finish-answered) shift; cmd_finish_answered "$@" ;;
   retire)    shift; cmd_retire "$@" ;;
   poll)      shift; cmd_poll "$@" ;;
   deliver-reply) shift; cmd_deliver_reply "$@" ;;

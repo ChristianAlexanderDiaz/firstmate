@@ -14,6 +14,12 @@
 # A poll observed in a secondmate home also receives a local durable wake after
 # the upward write, so the mate can handle its own poll observation.
 # No new state file and no new transport are involved.
+# FM_BOARD_PICK_RESULT and FM_BOARD_PICK_KEY optionally carry the captured
+# merge pick that fm-pr-merge.sh carried out. Once this home's own merge has its
+# confirmed-landing record, including a retry that finds it already recorded,
+# the pick's completion receipt goes through fm-captain-hold.sh. A poll never
+# completes a pick. A receipt problem is reported as actionable on stderr and
+# never changes the outcome status below, because the landing is recorded.
 #
 # Normal operation deduplicates the task's latest canonical PR identity through
 # the merge-notification marker owned by bin/fm-pr-lib.sh. Main-home wake keys
@@ -33,6 +39,20 @@ _FM_MERGE_OUTCOME_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck disable=SC2034 # Public result consumed by sourcing callers.
 FM_MERGE_OUTCOME_ALREADY_RECORDED=false
+
+fm_merge_outcome_complete_pick() {  # <home> <state> <task-id> <origin> <pr-url>
+  [ -n "${FM_BOARD_PICK_RESULT:-}" ] && [ "$4" = self ] || return 0
+  if [ "${FM_BOARD_PICK_KEY:-}" != "merge.$3" ]; then
+    printf 'actionable: merged %s, but the board pick %s is not the merge of %s, so no board pick was completed\n' \
+      "$5" "${FM_BOARD_PICK_KEY:-(none)}" "$3" >&2
+    return 0
+  fi
+  FM_HOME=$1 FM_STATE_OVERRIDE=$2 "$_FM_MERGE_OUTCOME_LIB_DIR/fm-captain-hold.sh" \
+    picked "$FM_BOARD_PICK_RESULT" "$FM_BOARD_PICK_KEY" >/dev/null \
+    || printf 'actionable: merged %s, but its board pick was not completed; once the cause above is fixed run bin/fm-captain-hold.sh picked %s %s, which never merges again\n' \
+      "$5" "$FM_BOARD_PICK_RESULT" "$FM_BOARD_PICK_KEY" >&2
+  return 0
+}
 
 # fm_merge_outcome_report <home> <state> <task-id> <pr-url> <origin> [authority]
 #
@@ -94,6 +114,7 @@ fm_merge_outcome_report() {  # <home> <state> <task-id> <pr-url> <origin> [autho
     # shellcheck disable=SC2034 # Public result consumed by sourcing callers.
     FM_MERGE_OUTCOME_ALREADY_RECORDED=true
     fm_lock_release "$lock"
+    fm_merge_outcome_complete_pick "$home" "$state" "$id" "$origin" "$url"
     return 0
   fi
 
@@ -114,6 +135,9 @@ fm_merge_outcome_report() {  # <home> <state> <task-id> <pr-url> <origin> [autho
   if [ "$status" -eq 0 ] && [ -f "${FM_CONFIG_OVERRIDE:-$home/config}/linear" ]; then
     FM_HOME=$home FM_STATE_OVERRIDE=$state \
       bash "$_FM_MERGE_OUTCOME_LIB_DIR/fm-linear-lib.sh" merge "$id" "$url" || true
+  fi
+  if [ "$status" -eq 0 ]; then
+    fm_merge_outcome_complete_pick "$home" "$state" "$id" "$origin" "$url"
   fi
   return "$status"
 }

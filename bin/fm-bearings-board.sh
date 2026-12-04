@@ -87,9 +87,14 @@
 #
 # The board path is stable - $FM_HOME/.lavish/bearings-board.html - so a
 # re-invocation rebuilds the same file in place, which keeps the same Lavish
-# session URL and the same canonical process-event source id. Injection escapes
-# every `<` in the compact JSON as the \u003c string escape, so a payload string
-# containing "</script>" can never terminate the data block early.
+# session URL and the same canonical process-event source id.
+# Every rebuild gives the payload a new completion_generation. Publication and
+# answer binding share the answer owner's lock with pick completion, so an old
+# receipt cannot end a replacement board while its session is being published.
+# Listener re-arm alone preserves that version and its completion receipts.
+# Injection escapes every `<` in the compact JSON as the \u003c string escape,
+# so a payload string containing "</script>" can never terminate the data block
+# early.
 #
 # FM_BEARINGS_BOARD_TEMPLATE overrides the shipped template path (tests only).
 set -eu
@@ -97,6 +102,8 @@ set -eu
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-$FM_ROOT}"
+BOARD_BINDING_LOCK=''
+trap '[ -z "$BOARD_BINDING_LOCK" ] || fm_lock_release "$BOARD_BINDING_LOCK"' EXIT
 
 TEMPLATE="${FM_BEARINGS_BOARD_TEMPLATE:-$SCRIPT_DIR/../.agents/skills/bearings/assets/board-template.html}"
 PLACEHOLDER='__FM_BEARINGS_BOARD_DATA__'
@@ -116,6 +123,17 @@ fail() {
 }
 
 board_path() { printf '%s/.lavish/bearings-board.html\n' "$FM_HOME"; }
+
+lock_board_binding() {
+  local sid
+  # shellcheck source=bin/fm-wake-lib.sh
+  . "$SCRIPT_DIR/fm-wake-lib.sh"
+  sid=$("$SCRIPT_DIR/fm-procevent-lavish.sh" source-id "$1") || fail 'cannot derive board source'
+  (umask 077; mkdir -p "${FM_STATE_OVERRIDE:-$FM_HOME/state}/decision-bindings") \
+    || fail 'cannot create the answer binding directory'
+  BOARD_BINDING_LOCK="${FM_STATE_OVERRIDE:-$FM_HOME/state}/decision-bindings/$sid.origin.lock"
+  fm_lock_acquire_wait "$BOARD_BINDING_LOCK" "${FM_STATE_OVERRIDE:-$FM_HOME/state}" || fail 'cannot lock board publication'
+}
 
 validate_payload() {  # <data.json>
   jq -e --arg schema "$BOARD_SCHEMA" '
@@ -367,7 +385,7 @@ await_source_owner() {  # <source-id>
 }
 
 command_build() {
-  local data=${1-} board json tmp sid extracted effective owner version pre_reopen_owner
+  local data=${1-} board json tmp sid extracted effective owner version pre_reopen_owner generation
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   command -v jq >/dev/null 2>&1 || fail "jq is required"
   [ -f "$data" ] || fail "board data does not exist: $data"
@@ -383,7 +401,9 @@ command_build() {
     rm -f -- "$effective"
     fail "cannot reconcile the board payload against landed work"
   fi
-  json=$(jq -c . "$effective") || { rm -f -- "$effective"; fail "cannot compact the board data"; }
+  generation=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  json=$(jq -c --arg generation "$generation" '.completion_generation = $generation' "$effective") \
+    || { rm -f -- "$effective"; fail "cannot compact the board data"; }
   rm -f -- "$effective"
   # `<` never appears in JSON syntax outside strings, so escaping every
   # occurrence keeps the payload valid JSON while making </script> inert.
@@ -391,6 +411,7 @@ command_build() {
 
   board=$(board_path)
   (umask 077; mkdir -p "${board%/*}") || fail "cannot create ${board%/*}"
+  [ ! -e "$board" ] || lock_board_binding "$board"
   tmp=$(umask 077; mktemp "${board%/*}/.board.XXXXXX") || fail "cannot stage the board"
   if ! BOARD_JSON="$json" perl -pe "s/^\\Q$PLACEHOLDER\\E\$/\$ENV{BOARD_JSON}/" "$TEMPLATE" > "$tmp"; then
     rm -f -- "$tmp"
@@ -413,6 +434,7 @@ command_build() {
     fail "cannot publish the board"
   fi
   printf 'board: %s\n' "$board"
+  [ -n "$BOARD_BINDING_LOCK" ] || lock_board_binding "$board"
   # A rebuilt board keeps its state line on an open page: bin/fm-board-live.sh
   # owns that line. A miss here or below costs only the line, never the build.
   "$SCRIPT_DIR/fm-board-live.sh" stamp "$board" >/dev/null 2>&1 || true
@@ -432,9 +454,11 @@ command_build() {
   fi
   printf 'served: %s\n' "$board"
 
-  "$SCRIPT_DIR/fm-captain-hold.sh" bind "$sid" >/dev/null \
+  FM_CAPTAIN_PICK_LOCK_HELD="$sid" "$SCRIPT_DIR/fm-captain-hold.sh" bind "$sid" --board "$board" >/dev/null \
     || fail "cannot bind the board source to the keyed-answer intake"
   printf 'bound: %s\n' "$sid"
+  fm_lock_release "$BOARD_BINDING_LOCK"
+  BOARD_BINDING_LOCK=''
 
   owner=$(source_owner "$sid")
   if [ "$BOARD_SESSION_REOPENED" = 1 ]; then
