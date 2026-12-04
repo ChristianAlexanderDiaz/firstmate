@@ -602,3 +602,8 @@ jobs:
             printf '%s\n' "$tracked"
             exit 1
           fi
+      # Single owner of the instruction-surface rules (always-loaded word
+      # ceiling, skill front matter, reachable triggers, script pointers, and
+      # Markdown style). Do not re-spell them here.
+      - name: Instruction surface must pass its check
+        run: bin/fm-instruction-check.sh

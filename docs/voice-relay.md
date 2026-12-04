@@ -1,20 +1,16 @@
 # The spoken interface
 
-Talk to a voice agent that sits in front of the first mate. It answers questions
-about what is happening from the first mate's own records, and when you ask for
-real work it says so out loud and queues the request rather than pretending to
-do it.
+Talk to a voice agent that sits in front of the first mate.
+It answers questions about what is happening from the first mate's own records, and when you ask for real work it says so out loud and queues the request rather than pretending to do it.
 
-This is step one of three: a spoken round trip that works. Interrupting the agent
-mid-sentence and carrying context from one question to the next are step three,
-and [what this build does not do](#what-this-build-does-not-do) is explicit about
-where the edge is.
+This is step one of three: a spoken round trip that works.
+Interrupting the agent mid-sentence and carrying context from one question to the next are step three, and [what this build does not do](#what-this-build-does-not-do) is explicit about where the edge is.
 
 ## The shape
 
-Your laptop captures the audio and plays the reply. This desktop holds the
-conversation with the model. Nothing in between needs AWS credentials on the
-laptop, which is the whole reason for this shape.
+Your laptop captures the audio and plays the reply.
+This desktop holds the conversation with the model.
+Nothing in between needs AWS credentials on the laptop, which is the whole reason for this shape.
 
 ```
 laptop                          this desktop                      AWS
@@ -26,13 +22,11 @@ speaker    <-------------------------------------------------      (your region)
                                         +--> fm-inbox.sh note (queue real work)
 ```
 
-The two ends share one bidirectional byte stream over an SSH exec channel, so
-audio and control travel together and need framing. `bin/fm_voice_frame.py` is
-the owner of that format and is the only file both machines run.
+The two ends share one bidirectional byte stream over an SSH exec channel, so audio and control travel together and need framing.
+`bin/fm_voice_frame.py` is the owner of that format and is the only file both machines run.
 
-The relay reads records and queues work. It never changes a project, and the
-queueing half is `bin/fm-inbox.sh note`, the same surface the captain's own
-out-of-band capture already uses, rather than a second queue.
+The relay reads records and queues work.
+It never changes a project, and the queueing half is `bin/fm-inbox.sh note`, the same surface the captain's own out-of-band capture already uses, rather than a second queue.
 `bin/fm-inbox.sh` remains the single owner of that queue, including request-id deduplication, receipts JSON, and the primary reply record.
 
 ## What it costs in time
@@ -81,9 +75,8 @@ The safer shape, with no credentials on the laptop, is not the slower one.
 
 ## Setting up this desktop
 
-The model is only reachable over HTTP/2 bidirectional streaming, which the AWS
-CLI cannot drive and `boto3` cannot either. It needs the experimental SDK, in a
-virtual environment of its own:
+The model is only reachable over HTTP/2 bidirectional streaming, which the AWS CLI cannot drive and `boto3` cannot either.
+It needs the experimental SDK, in a virtual environment of its own:
 
 ```
 python3 -m venv ~/.fm-voice-venv
@@ -111,13 +104,9 @@ cd <your firstmate home>
 ~/.fm-voice-venv/bin/python bin/fm-voice-relay.py --self-test <clip.pcm>
 ```
 
-The clip is headerless 16000 Hz mono signed 16-bit little-endian PCM and must end
-on speech, not silence. It prints one JSON line: what it heard, what it said, how
-long each stage took, whether it answered at all, and, in `relay_error`, what
-broke when a turn broke rather than merely going unanswered, so an
-infrastructure failure is not read as a slow answer. Feed it a clip that
-already ends in silence and it will tell you the timings are measured from the
-wrong instant rather than printing a number that looks fast.
+The clip is headerless 16000 Hz mono signed 16-bit little-endian PCM and must end on speech, not silence.
+It prints one JSON line: what it heard, what it said, how long each stage took, whether it answered at all, and, in `relay_error`, what broke when a turn broke rather than merely going unanswered, so an infrastructure failure is not read as a slow answer.
+Feed it a clip that already ends in silence and it will tell you the timings are measured from the wrong instant rather than printing a number that looks fast.
 
 ## Setting up the laptop
 
@@ -148,10 +137,8 @@ python3 fm-voice-client.py --host <desktop> \
 
 The client has no built-in idea of where the relay lives on your desktop, so `--relay` is required and `FM_VOICE_RELAY` sets it once for a shell.
 
-Press Enter to start talking, press Enter again when you have finished. It prints
-the timings for each turn as JSON on stdout and everything human on stderr, so
-`--runs 5 > runs.jsonl` gives you your own spread to compare against the table
-above.
+Press Enter to start talking, press Enter again when you have finished.
+It prints the timings for each turn as JSON on stdout and everything human on stderr, so `--runs 5 > runs.jsonl` gives you your own spread to compare against the table above.
 
 Every record carries `relay_error`, which is null when nothing broke and otherwise names what did.
 Where this end is left to infer what happened, it tells the two mid-turn failures apart, because they are not the same fault: a turn that got no reply audio at all says the connection ended, or was lost, or the relay stopped, or the session ended, before that turn was answered, while a turn whose answer had already started playing says the same thing happened before the reply finished.
@@ -197,12 +184,8 @@ Two settings control it, both optional and both in `config/`:
 `voice-read-deny` exists so that one future open item carrying a customer name
 can be excluded in a single line rather than by turning the feature off.
 
-The wider scope is not free. Measured on 2026-08-21 on the same question, on the
-relay as first written, so compare the two sides with each other rather than with
-the table above: the wide answer is 2872 bytes against 445, and it costs both time
-and consistency, at 1.348, 1.866 and 2.273 seconds against 1.351, 1.299 and 1.376.
-If the spoken answer only ever needs to be "three jobs running, two decisions
-waiting", `counts` is faster and steadier as well as narrower.
+The wider scope is not free.
+Measured on 2026-08-21 on the same question, on the relay as first written, so compare the two sides with each other rather than with the table above: the wide answer is 2872 bytes against 445, and it costs both time and consistency, at 1.348, 1.866 and 2.273 seconds against 1.351, 1.299 and 1.376. If the spoken answer only ever needs to be "three jobs running, two decisions waiting", `counts` is faster and steadier as well as narrower.
 
 An unreadable or misspelled `voice-read-scope` refuses rather than falling back
 to the wider setting, because falling back would widen what is sent on the
@@ -210,10 +193,8 @@ strength of a typo.
 
 ## Push to talk, and the setting that refuses
 
-Push to talk is the default: the microphone is closed until you ask for it. That
-is `$0.0101` per minute against `$0.0151` for an open microphone, and it is the
-setting nobody has decided yet, so this build does not choose the expensive one
-on the captain's behalf.
+Push to talk is the default: the microphone is closed until you ask for it.
+That is `$0.0101` per minute against `$0.0151` for an open microphone, and it is the setting nobody has decided yet, so this build does not choose the expensive one on the captain's behalf.
 
 `--listen open-mic` exists as a setting and refuses at startup today.
 An open microphone needs something to decide when you stopped speaking, and the client has no end-of-speech detection, so the mode would open a turn, stream audio forever and never mark a boundary, which leaves the relay appending to a session that has already answered.
@@ -222,56 +203,44 @@ The setting stays where it is so that turning it on later is a small change rath
 
 ## One turn per session, and what that gives up
 
-The relay reconnects to the model at the start of each turn. That is not
-tidiness, it is a measured requirement.
+The relay reconnects to the model at the start of each turn.
+That is not tidiness, it is a measured requirement.
 
-A second question inside a session that has already answered one is treated as an
-interruption, unconditionally: the model raises it the instant the audio block
-opens. Waiting does not help. Six consecutive turns were tried with no wait, with
-a wait until all the reply audio had arrived, and with a wait of the reply's full
-spoken duration on top of that. Every one interrupted every second turn. Worse,
-an interrupted turn that needs to read the records is lost outright: the model
-asks for the records, takes them, and then never answers at all.
+A second question inside a session that has already answered one is treated as an interruption, unconditionally: the model raises it the instant the audio block opens.
+Waiting does not help.
+Six consecutive turns were tried with no wait, with a wait until all the reply audio had arrived, and with a wait of the reply's full spoken duration on top of that.
+Every one interrupted every second turn.
+Worse, an interrupted turn that needs to read the records is lost outright: the model asks for the records, takes them, and then never answers at all.
 
-Reconnecting costs 0.02 seconds and happens while the captain is pressing the
-talk key rather than while they are waiting for a reply, so it is invisible. With
-it, six turns in a row all answered.
+Reconnecting costs 0.02 seconds and happens while the captain is pressing the talk key rather than while they are waiting for a reply, so it is invisible.
+With it, six turns in a row all answered.
 
-The same path covers a session the model ends on its own, mid-conversation: that
-costs the turn it was in and not the relay, and the next talk key builds a
-replacement. Either way the client hears about it at once rather than waiting out
-the whole reply timeout in silence.
+The same path covers a session the model ends on its own, mid-conversation: that costs the turn it was in and not the relay, and the next talk key builds a replacement.
+Either way the client hears about it at once rather than waiting out the whole reply timeout in silence.
 A turn still waiting for its answer when either happens names why in its own `relay_error`, and [setting up the laptop](#setting-up-the-laptop) describes those reasons.
 
-**What it gives up is memory.** Every question starts fresh, so "and what about
-that one" will not work. Carrying context across turns means handling
-interruption properly, which is step three.
+**What it gives up is memory.** Every question starts fresh, so "and what about that one" will not work.
+Carrying context across turns means handling interruption properly, which is step three.
 
 ## Two traps worth keeping
 
-Both cost real time to find the first time. The code comments own the detail;
+Both cost real time to find the first time.
+The code comments own the detail;
 these are the shapes.
 
-1. **The end of a reply is not the event that says the reply ended.** The obvious
-   completion event never arrives on its own. The real end is the content-end
-   event carrying an end-of-turn reason.
-2. **A clip with no trailing silence is never answered.** The model truncates it
-   and waits forever. The relay appends 400 ms of silence. Measured, this is a
-   content requirement and not a timing one: 0 ms and 100 ms were never answered,
-   while 200, 300, 400 and 800 ms all answered inside the same spread, because the
-   padding is sent as fast as the socket takes it. 400 ms is free margin above the
-   floor where answers start.
+1. **The end of a reply is not the event that says the reply ended.** The obvious completion event never arrives on its own.
+   The real end is the content-end event carrying an end-of-turn reason.
+2. **A clip with no trailing silence is never answered.** The model truncates it and waits forever.
+   The relay appends 400 ms of silence.
+   Measured, this is a content requirement and not a timing one: 0 ms and 100 ms were never answered, while 200, 300, 400 and 800 ms all answered inside the same spread, because the padding is sent as fast as the socket takes it. 400 ms is free margin above the floor where answers start.
 
 ## What this build does not do
 
-- **Interrupting the agent mid-sentence.** Nova Sonic supports it, measured, on
-  both model versions, so the capability is there when it is wanted. The concrete
-  thing step three has to solve is the interruption finding above: today any
-  second question in a session is treated as an interruption, and an interrupted
-  turn that reads the records produces no answer at all.
+- **Interrupting the agent mid-sentence.** Nova Sonic supports it, measured, on both model versions, so the capability is there when it is wanted.
+  The concrete thing step three has to solve is the interruption finding above: today any second question in a session is treated as an interruption, and an interrupted turn that reads the records produces no answer at all.
 - **Remembering the last question.** See above.
-- **Doing any project work.** Real work is queued for the first mate and the
-  agent says so out loud. It has no tool that changes a project.
+- **Doing any project work.** Real work is queued for the first mate and the agent says so out loud.
+  It has no tool that changes a project.
 
 ## Cost
 
@@ -279,10 +248,8 @@ these are the shapes.
 The re-measured exchange is about a quarter of a second shorter, worth about `$0.00004` at the session rate below, so the figure is unchanged at the precision it is quoted to.
 Push to talk is `$0.0101` per minute of session against `$0.0151` with an open microphone.
 
-Text in and out is materially dearer on this model version than the one it
-replaces, so a long system prompt or a large record answer is a real cost as well
-as a real delay. That is the second reason the reader caps its lists rather than
-sending every row.
+Text in and out is materially dearer on this model version than the one it replaces, so a long system prompt or a large record answer is a real cost as well as a real delay.
+That is the second reason the reader caps its lists rather than sending every row.
 
 ## Owners
 
