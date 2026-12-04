@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Refresh project clones: fast-forward the checked-out local default branch to
 # origin/<default> when safe, and prune local branches whose upstream tracking
-# branch is gone (the remote branch was deleted, i.e. its PR merged) and that no
-# worktree still needs.
+# branch is gone, that no worktree still needs, and whose work provably landed
+# on origin/<default>.
 # Self-heals the one unambiguously safe drift: a clean, detached HEAD that holds
 # no unique commits (it is an ancestor of origin/<default>) and whose <default>
 # branch is free to check out is re-attached and then fast-forwarded ("recovered:").
 # Every other off-default state - a non-default named branch, a detached HEAD with
 # unique commits, a dirty tree, or a diverged default - may hold real work, so it
 # is left untouched and reported as a quantified, loud "STUCK: ... N commits behind
-# ... - needs attention" warning rather than a quiet drift. Nothing is ever forced,
-# stashed, or discarded.
+# ... - needs attention" warning rather than a quiet drift. No work is ever forced
+# away, stashed, or discarded.
 # Still skips (benignly) local-only/no-origin projects, missing remotes/branches,
 # and fetch failures. A project whose registry entry bin/fm-project-mode.sh
 # refuses is skipped too, naming that command so its refusal is readable, rather
@@ -21,7 +21,10 @@
 # Anything else is reported as "skipped: not a clone root" naming the repository
 # that would have been touched.
 # Pruning never deletes the checked-out branch or a branch that still has a
-# worktree, so it cannot discard unlanded work; set FM_FLEET_PRUNE=0 to disable it.
+# worktree, and deletes a branch whose upstream is gone only when its work
+# provably landed on origin/<default>; every other gone branch is kept and named
+# in a "<repo>: kept <branch>: ..." line, so pruning cannot discard unlanded work
+# (see prune_gone_branches for the proof). Set FM_FLEET_PRUNE=0 to disable it.
 # When the fetch fails on an orphaned .git/packed-refs.lock (left by a ref rewrite
 # killed mid-write - e.g. a timed-out bootstrap sync or a teardown process kill),
 # it is retried with a bounded wait and removed only when provably stale; see
@@ -221,37 +224,86 @@ fetch_with_packed_refs_lock_guard() {
 }
 
 prune_gone_branches() {
-  # Delete local branches whose upstream tracking branch is gone - the remote
-  # branch was deleted, which in this fleet means its PR merged - as long as
-  # nothing still needs them. Never the checked-out branch, and never a branch
-  # that still has a worktree (a live or not-yet-torn-down task). "Gone" plus
-  # "no worktree" already proves the work landed: teardown removes a branch's
-  # worktree only after confirming the work reached the remote. We deliberately
-  # do NOT also require the branch to be an ancestor of origin/<default> - PRs in
-  # this fleet are squash-merged, so a merged branch is never an ancestor and
-  # such a check would prune nothing. The no-worktree guard is the real safety
-  # net. Set FM_FLEET_PRUNE=0 to skip pruning entirely.
+  # Delete a local branch whose upstream tracking branch is gone only when its
+  # work provably landed on origin/<default>. A gone upstream alone proves
+  # nothing: the remote branch may have been deleted without merging, or the
+  # local branch may hold commits that never reached it. The work has landed
+  # when the tip is an ancestor of origin/<default>, or - since PRs in this
+  # fleet are squash-merged, which leaves a merged branch outside that ancestry -
+  # when replaying the branch onto origin/<default> changes nothing: a three-way
+  # merge of the tip into origin/<default> must yield exactly origin/<default>'s
+  # tree, both from the fork point and from every commit the branch holds beyond
+  # origin/<default>. The fork-point merge is the content proof
+  # bin/fm-teardown.sh's landed-work test accepts; the per-commit merges also
+  # catch a later local commit that only removes lines the squash landed, which
+  # the fork-point merge cannot see. Trees compare by object id, so the proof is
+  # byte exact; patch ids, which git patch-id and git cherry both compute,
+  # ignore whitespace and so prove nothing here. Every other gone branch, and
+  # every gone branch when origin/<default> cannot be resolved, is kept with no
+  # delete attempted and named in a "kept" line. Never the checked-out branch,
+  # and never a branch that still has a worktree (a live or not-yet-torn-down
+  # task). Refs are compared in full, so a tag sharing a branch's name can never
+  # stand in for it. Set FM_FLEET_PRUNE=0 to skip pruning entirely.
   [ "${FM_FLEET_PRUNE:-1}" != "0" ] || return 0
 
-  local worktree_branches current refline branch track
-  worktree_branches=$(git -C "$PROJ" worktree list --porcelain 2>/dev/null \
-    | sed -n 's#^branch refs/heads/##p')
-  current=$(git -C "$PROJ" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  local worktree_refs current default base base_ref base_tree
+  local refline ref branch track tip fork commits from merged landed
+  worktree_refs=$(git -C "$PROJ" worktree list --porcelain 2>/dev/null \
+    | sed -n 's#^branch ##p')
+  current=$(git -C "$PROJ" symbolic-ref --quiet HEAD 2>/dev/null || true)
+  base="origin's default branch"
+  base_ref=
+  base_tree=
+  if default=$(default_branch); then
+    base="origin/$default"
+    base_ref="refs/remotes/origin/$default"
+    base_tree=$(git -C "$PROJ" rev-parse --verify --quiet "$base_ref^{tree}" 2>/dev/null) \
+      || base_tree=
+  fi
 
   while IFS= read -r refline; do
-    branch=${refline%% *}
+    ref=${refline%% *}
     track=${refline#* }
     [ "$track" = "[gone]" ] || continue
+    branch=${ref#refs/heads/}
     [ -n "$branch" ] || continue
-    [ "$branch" != "$current" ] || continue
-    if printf '%s\n' "$worktree_branches" | grep -Fxq -- "$branch"; then
+    [ "$ref" != "$current" ] || continue
+    if printf '%s\n' "$worktree_refs" | grep -Fxq -- "$ref"; then
+      continue
+    fi
+    tip=$(git -C "$PROJ" rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null) || tip=
+    landed=no
+    if [ -n "$tip" ] && [ -n "$base_tree" ]; then
+      if git -C "$PROJ" merge-base --is-ancestor "$tip" "$base_ref" 2>/dev/null; then
+        landed=yes
+      elif fork=$(git -C "$PROJ" merge-base "$base_ref" "$tip" 2>/dev/null) \
+          && [ -n "$fork" ] \
+          && commits=$(git -C "$PROJ" rev-list "$tip" --not "$base_ref" 2>/dev/null); then
+        landed=yes
+        while IFS= read -r from; do
+          [ -n "$from" ] || continue
+          [ "$from" != "$tip" ] || continue
+          merged=$(git -C "$PROJ" merge-tree --write-tree --merge-base="$from" \
+            "$base_ref" "$tip" 2>/dev/null) || merged=
+          if [ "${merged%%$'\n'*}" != "$base_tree" ]; then
+            landed=no
+            break
+          fi
+        done <<EOF
+$fork
+$commits
+EOF
+      fi
+    fi
+    if [ "$landed" != yes ]; then
+      echo "$label: kept $branch: upstream gone but its work is not proven landed on $base - needs attention"
       continue
     fi
     if git -C "$PROJ" branch -D -- "$branch" >/dev/null 2>&1; then
       echo "$label: pruned $branch"
     fi
   done < <(git -C "$PROJ" for-each-ref \
-    --format='%(refname:short) %(upstream:track)' refs/heads 2>/dev/null)
+    --format='%(refname) %(upstream:track)' refs/heads 2>/dev/null)
 }
 
 # True when some worktree of $PROJ has $DEFAULT checked out (so we cannot attach
