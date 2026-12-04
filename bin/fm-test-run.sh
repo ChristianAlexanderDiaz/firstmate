@@ -75,12 +75,18 @@
 #                   script paths, which use the bounded automatic scheduler.
 #                   --jobs 1 explicitly restores a serial complete regression.
 #   --per-script-timeout-secs N
-#                   terminate a script that runs longer than N seconds and
-#                   record it as exit 124 (0 disables, the default). The
-#                   --changed applies 1500s automatically, above the current
-#                   slowest CI hint with margin; exceeding it becomes a bounded
-#                   failure, not proof of a hang. --max-wall-ms is checked
-#                   after the run and so cannot catch a hang on its own.
+#                   terminate a script that runs longer than N seconds, with
+#                   its process group, and record it as exit 124. N=0, the
+#                   default, sets no explicit bound: a run that holds the
+#                   exclusive host-budget lease (fm-resource-run exports
+#                   FM_RESOURCE_LEASE to the run it admits) and every
+#                   --changed run then apply 1500s, above the current slowest
+#                   CI hint with margin, so one wedged script cannot hold the
+#                   host's heavy slot; any other run stays unbounded. A
+#                   positive N always wins; pass a larger one to deliberately
+#                   allow a longer script. Exceeding the bound becomes a
+#                   bounded failure, not proof of a hang. --max-wall-ms is
+#                   checked after the run and so cannot catch a hang on its own.
 #                   External interruption cleanup is outside this runner's
 #                   guarantee; configured per-script bounds remain authoritative.
 #   --max-wall-ms N fail the run when its measured invocation wall clock exceeds
@@ -193,17 +199,18 @@ JOBS_EXPLICIT=0
 JOBS_MAX=8
 MAX_WALL_MS=
 PER_SCRIPT_TIMEOUT_SECS=0
-# Bound applied automatically on the automatic --changed path, derived from
-# measured healthy runtimes with margin rather than picked: the slowest measured
-# script is tests/fm-watch-triage.test.sh at about 1075s under CI load (the hint
-# table below records that loaded figure). 1500s keeps every measured script
-# under the bound with roughly 1.4x headroom over the slowest loaded measurement,
-# and it stays under the 30-minute normal CI tier so a wedged script fails here,
-# with its output, before the job cap
+# Bound a leased or --changed run applies by default (--per-script-timeout-secs
+# owns when), derived from measured healthy runtimes with margin rather than
+# picked: the slowest measured script is tests/fm-watch-triage.test.sh at about
+# 1075s under CI load (the hint table below records that loaded figure). 1500s
+# keeps every measured script under the bound with roughly 1.4x headroom over
+# the slowest loaded measurement, and it stays under the 30-minute normal CI
+# tier so a wedged script fails here, with its output, before the job cap
 # cancels the lane. It is a guard, not a speed control: a HUNG script becomes a
 # bounded failure instead of an unbounded suite, which is the shape that
-# silently outruns a caller's invocation budget.
-CHANGED_DEFAULT_TIMEOUT_SECS=1500
+# silently outruns a caller's invocation budget and, on a leased host, holds
+# the exclusive lease until the host budget itself cancels it.
+DEFAULT_PER_SCRIPT_TIMEOUT_SECS=1500
 
 # How many canonical shards the portable serial remainder splits into.
 # One owner: CI lane names carry this count and are refused when they disagree.
@@ -2251,7 +2258,7 @@ if [ -n "$MAX_WALL_MS" ]; then
 fi
 
 case "$PER_SCRIPT_TIMEOUT_SECS" in
-  ''|*[!0-9]*) die "--per-script-timeout-secs requires a whole number of seconds (0 disables)" ;;
+  ''|*[!0-9]*) die "--per-script-timeout-secs requires a whole number of seconds (0 sets no explicit bound)" ;;
 esac
 
 # Refuse before any suite is selected or run. The inspection modes execute
@@ -2376,6 +2383,14 @@ for s in "${SCRIPTS[@]}"; do
   [ -x "$s" ] || [ -r "$s" ] || die "test script not readable: $s"
 done
 
+# The default per-script bound (see --per-script-timeout-secs), decided after
+# the stage above so it sees the lease this run actually holds, whatever the
+# selection mode or --jobs.
+if [ "$PER_SCRIPT_TIMEOUT_SECS" -eq 0 ] \
+  && { [ -n "${FM_RESOURCE_LEASE:-}" ] || [ "$MODE" = changed ]; }; then
+  PER_SCRIPT_TIMEOUT_SECS=$DEFAULT_PER_SCRIPT_TIMEOUT_SECS
+fi
+
 # Plain --all, --changed, and script lists share the bounded scheduler.
 # This changes execution order, never selection or concurrency admission:
 # unproven scripts still run serially after the proven isolation phases.
@@ -2384,9 +2399,6 @@ done
 # --family is what the required Herdr lane runs; both retain their defaults.
 AUTO_CONCURRENCY=0
 if { [ "$MODE" = all ] || [ "$MODE" = changed ] || [ "$MODE" = scripts ]; } && [ "$JOBS_EXPLICIT" -eq 0 ]; then
-  if [ "$MODE" = changed ] && [ "${#SCRIPTS[@]}" -gt 0 ] && [ "$PER_SCRIPT_TIMEOUT_SECS" -eq 0 ]; then
-    PER_SCRIPT_TIMEOUT_SECS=$CHANGED_DEFAULT_TIMEOUT_SECS
-  fi
   auto_admissible=0
   for s in "${SCRIPTS[@]}"; do
     script_allows_concurrency "$s" && auto_admissible=$((auto_admissible + 1))
