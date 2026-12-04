@@ -10,6 +10,8 @@ set -u
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+fm_test_resource_home "$(fm_test_tmproot fm-test-run-resource-home)"
+
 RUNNER="$ROOT/bin/fm-test-run.sh"
 
 # This suite may run under the host budget, which exports its admission to
@@ -313,6 +315,37 @@ test_shell_line_ending_policy_selects_runner_contract() {
     "shell line-ending policy selects the runner contract"
   rm -rf "$tmp"
   pass "shell line-ending policy selects runner coverage"
+}
+
+test_resource_helper_selects_each_fixture_entry_point() {
+  local tmp repo listed pair script helper
+  tmp=$(fm_test_tmproot fm-resource-selection)
+  repo="$tmp/repo"
+  mkdir -p "$repo/bin" "$repo/tests"
+  cp "$RUNNER" "$repo/bin/fm-test-run.sh"
+  cp "$ROOT/tests/resource-helpers.sh" "$repo/tests/"
+  # One family per entry point makes a missing transitive dependency visible;
+  # a direct lib.sh user in the same family would otherwise hide the omission.
+  for pair in fm-pr-merge:lib fm-grok-harness:fixtures fm-daemon:wake-helpers \
+    fm-secondmate-safety:secondmate-helpers fm-resource:resource-helpers; do
+    script=${pair%:*}
+    helper=${pair#*:}
+    printf '#!/usr/bin/env bash\n# tests/%s.sh\n' "$helper" > "$repo/tests/$script.test.sh"
+    chmod +x "$repo/tests/$script.test.sh"
+  done
+  printf '#!/usr/bin/env bash\n' > "$repo/tests/fm-backend-zellij.test.sh"
+  chmod +x "$repo/tests/fm-backend-zellij.test.sh"
+  git -C "$repo" init -q
+  git -C "$repo" add .
+  git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -qm baseline
+  printf '\n' >> "$repo/tests/resource-helpers.sh"
+  listed=$(cd "$repo" && bin/fm-test-run.sh --list --changed --base HEAD)
+  for script in fm-pr-merge fm-grok-harness fm-daemon fm-secondmate-safety fm-resource; do
+    assert_contains "$listed" "tests/$script.test.sh" "resource isolation selects $script"
+  done
+  assert_not_contains "$listed" 'tests/fm-backend-zellij.test.sh' \
+    "resource isolation does not select an unrelated family"
+  pass "resource isolation selects direct and transitive fixture entry points"
 }
 
 test_changed_dependency_selection_and_unmapped_failure() {
@@ -2155,6 +2188,7 @@ test_changed_file_selection_is_conservative
 test_task_marker_refuses_the_primary_checkout
 test_changed_runner_surfaces_select_their_family
 test_shell_line_ending_policy_selects_runner_contract
+test_resource_helper_selects_each_fixture_entry_point
 test_changed_dependency_selection_and_unmapped_failure
 test_changed_bin_reference_selects_per_script_not_per_family
 test_changed_uses_bounded_automatic_concurrency

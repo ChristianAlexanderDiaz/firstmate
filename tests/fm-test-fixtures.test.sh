@@ -18,6 +18,89 @@ set -u
 . "$(dirname "${BASH_SOURCE[0]}")/fixtures.sh"
 
 TMP_ROOT=$(fm_test_tmproot fm-test-fixtures)
+fm_test_resource_home "$TMP_ROOT/resource-home"
+
+test_resource_environment_isolation() {
+  local dir="$TMP_ROOT/resource-environment" helper
+  # Poison only this function's environment; later fixtures retain the caller's.
+  local HOME FM_HOME PATH=$PATH
+  local FM_RESOURCE_CONFIG FM_RESOURCE_LEASE FM_RESOURCE_STAGE_ENTRY
+  local FM_RESOURCE_CPU_WORKERS FM_RESOURCE_PORTABLE FM_RESOURCE_BROWSER_WORKERS
+  local FM_TEST_RESOURCE_PATH
+  mkdir -p "$dir/user/.config/firstmate" "$dir/home/config" \
+    "$dir/ordinary tools/bin"
+  # Deliberately invalid, test-owned policies prove fallback lookup without
+  # contacting any real host-budget service or changing the caller's files.
+  printf '{"schemaVersion":0}\n' > "$dir/explicit.json"
+  cp "$dir/explicit.json" "$dir/user/.config/firstmate/host-budget.json"
+  cp "$dir/explicit.json" "$dir/home/config/host-budget.json"
+  printf '{}\n' > "$dir/ordinary tools/manifest.json"
+  printf '#!/bin/sh\nprintf "fixture node\\n"\n' > "$dir/ordinary tools/bin/node"
+  chmod +x "$dir/ordinary tools/bin/node"
+  # Prepare real adapters without starting or contacting a budget owner. The
+  # policy becomes invalid afterward so an adapter refuses immediately.
+  printf '{"schemaVersion":1,"stateDirectory":"%s/state","socketPath":"/unused-tool-132/socket","monitorPath":"%s/input.json"}\n' \
+    "$dir" "$dir" > "$dir/adapter-policy.json"
+  PATH="$dir/ordinary tools/bin:$PATH" "$ROOT/bin/fm-resource-run" --config "$dir/adapter-policy.json" \
+    prepare --directory "$dir/worker adapters" --worktree "$ROOT" --task fixture --account-label fixture \
+    -- /bin/echo fixture > "$dir/prepared.out" || fail "prepare fixture resource adapters"
+  cp "$dir/explicit.json" "$dir/adapter-policy.json"
+  export HOME="$dir/user" FM_HOME="$dir/home"
+  export FM_RESOURCE_CONFIG="$dir/explicit.json" FM_RESOURCE_LEASE=ambient-lease
+  export FM_RESOURCE_STAGE_ENTRY="$ROOT/bin/fm-resource-stage.sh" FM_RESOURCE_CPU_WORKERS=1
+  export FM_RESOURCE_PORTABLE=1 FM_RESOURCE_BROWSER_WORKERS=1
+  export FM_TEST_RESOURCE_PATH="$dir/ordinary tools/bin::$PATH:"
+  export PATH="$dir/worker adapters/bin/:$FM_TEST_RESOURCE_PATH:$dir/worker adapters/bin"
+  if node > "$dir/adapter.out" 2>&1; then fail "ambient adapter must refuse before isolation"; fi
+  grep -Fq 'only schemaVersion 1 is supported' "$dir/adapter.out" \
+    || fail "ambient adapter must exercise the test-owned resource policy"
+
+  for helper in resource-helpers lib fixtures; do
+    bash -eus -- "$ROOT/tests/$helper.sh" "$dir" "$ROOT" <<'SH' || exit 1
+. "$1"
+[ -z "${FM_RESOURCE_CONFIG+x}${FM_RESOURCE_LEASE+x}${FM_RESOURCE_STAGE_ENTRY+x}" ]
+[ -z "${FM_RESOURCE_CPU_WORKERS+x}${FM_RESOURCE_PORTABLE+x}${FM_RESOURCE_BROWSER_WORKERS+x}" ]
+[ "$(node)" = 'fixture node' ]
+[ "$PATH" = "$FM_TEST_RESOURCE_PATH" ]
+# Default helper loading preserves HOME for opt-in authenticated live tests.
+[ "$HOME" = "$2/user" ]
+[ "$FM_HOME" = "$2/home" ]
+for fallback in home user; do
+  if [ "$fallback" = user ]; then unset FM_HOME; fi
+  if "$3/bin/fm-resource-stage.sh" -- /bin/sh -c 'echo unexpected' > "$2/fallback.out" 2>&1; then
+    echo "not ok - poisoned $fallback fallback was not exercised" >&2
+    exit 1
+  fi
+  grep -Fq 'only schemaVersion 1 is supported' "$2/fallback.out"
+done
+# Re-poison the home fallback: isolation must also clear an inherited FM_HOME,
+# so code under test resolves its active home from the checkout, as in CI.
+export FM_HOME="$2/home"
+fm_test_resource_home "$2/isolated"
+[ "$HOME" = "$2/isolated" ] && [ -z "${FM_HOME+x}" ]
+[ "$("$3/bin/fm-resource-stage.sh" -- /bin/sh -c 'printf fixture-stage')" = fixture-stage ]
+rc=0
+"$3/bin/fm-test-run.sh" --jobs 5 tests/fm-timeout-lib.test.sh > "$2/jobs.out" 2>&1 || rc=$?
+[ "$rc" -eq 2 ]
+grep -Fq 'proven only up to 4 concurrent workers' "$2/jobs.out"
+# Tests can install their own policy after sourcing; isolation is not a
+# production bypass and must not suppress an explicitly supplied bad policy.
+if FM_RESOURCE_CONFIG="$2/explicit.json" "$3/bin/fm-resource-stage.sh" -- /bin/sh -c 'echo unexpected' \
+  > "$2/explicit.out" 2>&1; then
+  echo 'not ok - an explicit test-owned policy was ignored' >&2
+  exit 1
+fi
+grep -Fq 'only schemaVersion 1 is supported' "$2/explicit.out"
+SH
+    [ "$FM_RESOURCE_CONFIG" = "$dir/explicit.json" ] || fail "child changed caller resource config"
+    [ "$HOME" = "$dir/user" ] || fail "child changed caller HOME"
+    cmp -s "$dir/explicit.json" "$dir/user/.config/firstmate/host-budget.json" \
+      || fail "user fallback config was changed"
+    cmp -s "$dir/explicit.json" "$dir/home/config/host-budget.json" \
+      || fail "home fallback config was changed"
+  done
+  pass "fixtures isolate worker leases and adapters, with test-owned fallback homes"
+}
 
 test_git_config_isolation() (
   local dir="$TMP_ROOT/git-config" helper jobs timeout fakebin rc
@@ -390,6 +473,7 @@ SH
   pass "shared helpers and runner keep fixture Git off an inherited repository location"
 )
 
+test_resource_environment_isolation || fail "resource fixture environment isolation"
 test_git_config_isolation || fail "Git fixture config isolation"
 test_inherited_git_location_isolation || fail "Git fixture location isolation"
 test_agent_standin_survives_a_multicall_sleep || fail "agent stand-in multicall case"

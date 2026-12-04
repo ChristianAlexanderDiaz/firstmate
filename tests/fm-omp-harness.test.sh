@@ -46,6 +46,7 @@ set -u
 
 HARNESS="$ROOT/bin/fm-harness.sh"
 TMP_ROOT=$(fm_test_tmproot fm-omp-harness)
+fm_test_resource_home "$TMP_ROOT/resource-home"
 export NODE_NO_WARNINGS=1
 
 # A process whose kernel-recorded identity is the bare name `omp`: a SYMLINK to

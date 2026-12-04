@@ -1798,6 +1798,13 @@ families_for_changed_path() {
     docs/configuration.md|docs/supervision-protocols/*)
       printf '%s\n' pure-contract-unit
       ;;
+    tests/resource-helpers.sh)
+      # The reference scan is not transitive. Include lib.sh's fixture entry
+      # points as well as direct users of resource isolation.
+      families_for_test_reference resource-helpers.sh lib.sh fixtures.sh \
+        wake-helpers.sh secondmate-helpers.sh \
+        || printf '%s\n' "__unmapped__:$path"
+      ;;
     tests/git-config-helpers.sh)
       # The reference scan is not transitive, so match the two helpers that
       # source this one as well: most suites inherit it only through them.

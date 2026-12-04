@@ -6,6 +6,9 @@ set -eu
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# shellcheck source=tests/resource-helpers.sh
+. "$ROOT/tests/resource-helpers.sh"
+
 for tool in node npm; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "not ok - Pi extension typecheck prerequisite not found: $tool" >&2

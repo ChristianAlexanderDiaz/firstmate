@@ -78,8 +78,16 @@ test_supervision_host_protocol_on_every_arm_owner() {
     printf '%s\n' "$body" | grep -E '^\{[a-z,]+\} ' >/dev/null && fail "$harness: a harness tag leaked into the rendered protocol: $body"
     [ "$(printf '%s\n' "$body" | grep -c 'runs the supervision host')" -eq 1 ] \
       || fail "$harness: the protocol must name exactly one arm owner: $body"
-    [ "$(printf '%s\n' "$body" | grep -c '^ *Only a wake the host hands back reaches you')" -eq 1 ] \
-      || fail "$harness: the protocol must name exactly one wake path: $body"
+    if [ "$harness" = codex ]; then
+      assert_contains "$body" 'A wake the host hands back reaches you as wait output' \
+        "codex: the protocol must explain handed-back wait output"
+      # shellcheck disable=SC2016 # The rendered protocol contains literal Markdown backticks.
+      assert_contains "$body" 'an already queued wake can also appear as `check: durable wake queued`' \
+        "codex: the protocol must explain the queued-wake path"
+    else
+      [ "$(printf '%s\n' "$body" | grep -c '^ *Only a wake the host hands back reaches you')" -eq 1 ] \
+        || fail "$harness: the protocol must name exactly one wake path: $body"
+    fi
     [ "$(printf '%s\n' "$body" | grep -c '^3\. ')" -eq 1 ] || fail "$harness: the protocol must say once how the park boundary arrives: $body"
     [ "$(printf '%s\n' "$body" | grep -c '^6\. ./afk. writes only the record here')" -eq 1 ] \
       || fail "$harness: the protocol must say once what /afk does here: $body"

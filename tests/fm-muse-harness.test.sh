@@ -24,6 +24,7 @@ SPAWN="$ROOT/bin/fm-spawn.sh"
 TEARDOWN="$ROOT/bin/fm-teardown.sh"
 HARNESS="$ROOT/bin/fm-harness.sh"
 TMP_ROOT=$(fm_test_tmproot fm-muse-harness)
+fm_test_resource_home "$TMP_ROOT/resource-home"
 
 # --- session-log fixtures ---------------------------------------------------
 
