@@ -1430,9 +1430,15 @@ while not Path(release).exists(): time.sleep(0.05)
         wait_for(lambda: not self.status().get("leases"))
         (self.root / "clock").write_text("245")
         (self.root / "proc/loadavg").write_text("9999 0 0 1/10 100\n")
+        # An empty heavy slot never waits on load; load still gates concurrent work.
+        running, state = self.acquire("test")
+        self.assertEqual(state, "leased")
+        (self.root / "clock").write_text("276")
         queued, state = self.acquire("test")
         self.assertEqual(state, "queued")
+        self.assertEqual(self.status()["availableHeavySlots"], 1)
         self.request("cancel-queued", token=queued)
+        self.request("release", token=running)
         (self.root / "proc/loadavg").write_text("0 0 0 1/10 100\n")
         (self.root / "proc/meminfo").write_text("MemTotal: 33554432 kB\nMemAvailable: 1048576 kB\n")
         queued, state = self.acquire("test")
@@ -3498,11 +3504,14 @@ class LevelOwnerTests(unittest.TestCase):
     def test_cpu_headroom_and_idle_lease_alarm(self):
         self.config.pop("maxHeavyJobs")
         self.step()
-        self.budget.host["load1"] = 10  # Four workers would exceed 15 - 2.
+        running, _ = self.acquire("graph")
+        self.step(30)
+        self.budget.host["load1"] = 10  # Four more workers beside it would exceed 15 - 2.
         token, state = self.acquire("test")
         self.assertEqual(state, "queued")
         self.step(30)
         self.assertIn(token, self.budget.data["leases"])
+        self.request("release", token=running)
         self.rows[101] = {"start": "idle-child", "ppid": 100, "pgid": 101,
                           "rssKiB": 1000, "cpuSeconds": 0.01}
         self.request("bind", token=token, group={"boot": "fixture-boot", "pid": 101, "start": "idle-child"})
@@ -3516,6 +3525,51 @@ class LevelOwnerTests(unittest.TestCase):
         self.rows[101]["cpuSeconds"] += 2
         self.step()
         self.assertFalse(self.budget.data["leases"][token]["idleCPU"])
+
+    def test_empty_heavy_slot_admits_waiting_job_whatever_load_reads(self):
+        # Resident agent CLIs raise load1 far beyond the cores they use: 26 of
+        # them read 17 on 15 cores. Load alone never leaves the heavy slot
+        # empty while work waits; memory still gates that job, and load still
+        # gates a second concurrent one.
+        self.config["maxResidentWorkers"] = 26
+        for _ in range(26):
+            self.assertEqual(self.acquire("worker")[1], "leased")
+        def heavy():
+            return [token for token, lease in self.budget.data["leases"].items() if lease["class"] != "worker"]
+        busy = {"memoryMiB": 32768, "cores": 15, "load1": 17}
+        with mock.patch.object(resource, "host_capacity", return_value=busy):
+            self.sample["memory"]["freePercent"] = 33  # 1 GiB more would leave under 30% free.
+            self.step(62)  # Worker reservations stop counting as pending memory.
+            first, state = self.acquire("test")
+            self.assertEqual(state, "queued")
+            self.sample["memory"]["freePercent"] = 80
+            self.step()
+            self.assertEqual(heavy(), [first])
+            self.step(30)
+            second, state = self.acquire("test")
+            self.assertEqual(state, "queued")
+            self.step(30)
+            self.assertEqual(heavy(), [first])
+            self.assertEqual(self.request("status")["availableHeavySlots"], 1)
+            self.request("release", token=first)
+            self.step()
+            self.assertEqual(heavy(), [second])
+
+    def test_external_heavy_job_keeps_load_gate_for_managed_work(self):
+        # An observed external CI job is real heavy work, so load still gates
+        # a managed job beside it; once it exits, the empty slot admits it.
+        self.config["externalHeavyProcesses"] = ["Runner.Worker"]
+        busy = {"memoryMiB": 32768, "cores": 15, "load1": 17}
+        with mock.patch.object(resource, "host_capacity", return_value=busy), \
+                mock.patch.object(resource, "external_heavy_processes",
+                                  return_value={4242: {"name": "Runner.Worker", "start": "fixture"}}) as observed:
+            self.step()
+            token, state = self.acquire("test")
+            self.assertEqual(state, "queued")
+            self.assertEqual(self.request("status")["availableHeavySlots"], 1)
+            observed.return_value = {}
+            self.step()
+            self.assertIn(token, self.budget.data["leases"])
 
     def test_battery_and_fair_heat_retain_live_leases_but_hold_additional_work(self):
         self.config.pop("maxHeavyJobs")
