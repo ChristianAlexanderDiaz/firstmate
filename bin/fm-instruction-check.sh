@@ -18,9 +18,10 @@
 #                user-invocable, or AGENTS.md names it in backticks, or a skill
 #                that is itself reachable names it. The audit-only
 #                `agent-skill-trigger-index` never makes another skill reachable.
-#   pointers     every backticked `bin/...` or `.agents/skills/...` path in
-#                AGENTS.md and the skill tree exists. A token holding a
-#                placeholder (<, >, *, $, {) is not a path and is skipped.
+#   pointers     every backticked repository path (`bin/`, `.agents/skills/`,
+#                `.github/`, `docs/`, `skills/`, `tests/`) in AGENTS.md and the
+#                skill tree exists. A token holding a placeholder (<, >, *, $,
+#                {) is not a path and is skipped.
 #   style        Markdown prose holds one sentence per line and no em dash.
 #                Front matter, fenced and indented code, tables, headings, block
 #                quotes, and HTML lines are not prose and are skipped.
@@ -49,7 +50,7 @@ INDEX_SKILL = "agent-skill-trigger-index"
 BLOCK_SCALARS = {">", ">-", ">+", "|", "|-", "|+"}
 CODE_SPAN_RE = re.compile(r"`[^`]*`")
 SKILL_NAME_RE = re.compile(r"`/?([a-z0-9][a-z0-9-]*)`")
-POINTER_RE = re.compile(r"`((?:bin|\.agents/skills)/[^`\s]+)`")
+POINTER_RE = re.compile(r"`((?:bin|\.agents/skills|\.github|docs|skills|tests)/[^`\s]+)`")
 LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 ABBREVIATION_RE = re.compile(r"\b(?:e\.g|i\.e|etc|vs|cf|al|approx|resp|incl|excl|fig|sec|no)\.", re.IGNORECASE)
 # A sentence end inside one physical line: a word, a closing mark, or a code

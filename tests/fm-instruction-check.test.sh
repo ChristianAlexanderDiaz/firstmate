@@ -120,7 +120,12 @@ test_pointers_must_exist() {
   printf '%s\n' 'Read `.agents/skills/alpha/missing.md` next.' >> "$tree/.agents/skills/alpha/SKILL.md"
   expect_failure 'pointers: .agents/skills/alpha/SKILL.md:12: `.agents/skills/alpha/missing.md` does not exist' \
     "$CHECK" --root "$tree"
-  pass "a backticked script or skill path that does not exist is refused where it is written"
+  : > "$tree/.agents/skills/alpha/missing.md"
+  printf '%s\n' 'The owner is `docs/owner.md`, and `tests/<subject>.test.sh` is a pattern.' >> "$tree/AGENTS.md"
+  expect_failure 'pointers: AGENTS.md:6: `docs/owner.md` does not exist' "$CHECK" --root "$tree"
+  mkdir -p "$tree/docs" && : > "$tree/docs/owner.md"
+  expect_pass "existing script, skill, and documentation pointers" "$CHECK" --root "$tree"
+  pass "a backticked repository path that does not exist is refused where it is written"
 }
 
 test_markdown_style() {
