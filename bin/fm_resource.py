@@ -1744,7 +1744,8 @@ def rpc_once(config, digest, *, wait=None, **request):
     if mode.st_uid != os.getuid() or not stat.S_ISSOCK(mode.st_mode):
         raise Refusal("budget service socket unsafe; compute is held")
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(5)
+        timeout = float(os.environ.get("FM_RESOURCE_TEST_WAIT_SOCKET_TIMEOUT", "5")) if wait is not None else 5
+        connection.settimeout(timeout)
         connection.connect(str(path))
         if peer_uid(connection) != os.getuid():
             raise Refusal("budget owner is not this user")
@@ -2301,7 +2302,7 @@ def run_job(args, config_name, config, digest):
                     released = True
                     break
                 raise
-            time.sleep(2)
+            time.sleep(float(os.environ.get("FM_RESOURCE_TEST_HEARTBEAT_INTERVAL", "2")))
         returncode = child.wait()
         return 128 - returncode if returncode < 0 else returncode
     except InterruptedError:
