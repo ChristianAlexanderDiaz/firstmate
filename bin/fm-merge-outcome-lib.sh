@@ -109,6 +109,10 @@ fm_merge_outcome_report() {  # <home> <state> <task-id> <pr-url> <origin> [autho
       "$provider" "$host" "$path" "$number" || status=1
   fi
   fm_lock_release "$lock"
+  # Opt-in auto-merge rule record of who landed the change (bin/fm-auto-merge.sh).
+  [ "$status" -ne 0 ] || FM_HOME=$home FM_STATE_OVERRIDE=$state \
+    "$_FM_MERGE_OUTCOME_LIB_DIR/fm-auto-merge.sh" landed "$id" "$FM_PR_URL" "${authority:-attended}" \
+    || printf 'warning: the auto-merge rule could not record who landed %s\n' "$FM_PR_URL" >&2
   # Opt-in fleet activity ledger (docs/fleet-ledger.md); off costs one file test.
   [ ! -e "${FM_CONFIG_OVERRIDE:-$home/config}/fleet-ledger" ] || [ "$status" -ne 0 ] || FM_HOME=$home FM_STATE_OVERRIDE=$state "$_FM_MERGE_OUTCOME_LIB_DIR/fm-fleet-ledger.sh" merged "$id" pr "$FM_PR_URL" || true
   if [ "$status" -eq 0 ] && [ -f "${FM_CONFIG_OVERRIDE:-$home/config}/linear" ]; then

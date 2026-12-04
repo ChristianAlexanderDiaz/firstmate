@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "defaultMode": "shadow",
+  "projects": {
+    "my-web-app": {
+      "deny": {
+        "design": { "paths": ["src/app/**/page.tsx", "src/styles/**"] },
+        "money": { "paths": ["src/app/api/checkout/**"], "keywords": ["price_id"] }
+      }
+    },
+    "my-cli": { "mode": "off" }
+  }
+}

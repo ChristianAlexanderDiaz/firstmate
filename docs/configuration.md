@@ -13,6 +13,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Backlog, preferences, and memory | [Linear sync](#linear-sync-configlinear), [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), and [startup memory budget](#startup-memory-budget-configstartup-memory-budget) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) |
+| Which ready changes could land without you | [Auto-merge rule](#auto-merge-rule-configauto-mergejson) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
 
 ## FM_HOME
@@ -746,6 +747,22 @@ The flag is a home-local preference and is not inherited by secondmate homes.
 The optional local, gitignored `config/pipeline-spend` presence flag opts this home into recording per-task no-mistakes pipeline spend in `data/pipeline-spend.jsonl` during teardown.
 When the flag is absent, teardown skips recording and the recorder exits before reading task metadata, no-mistakes state, or the spend ledger.
 An existing ledger is left untouched while recording is disabled.
+
+## Auto-merge rule (config/auto-merge.json)
+
+The optional local, gitignored `config/auto-merge.json` turns on the auto-merge rule per project: a fixed deny list that tags each ready PR as one firstmate could land without the captain or as one that must wait for his word.
+While the file is absent every project is off, and the rule reads and writes nothing.
+The file lives in the machine's root Firstmate home, so every local secondmate home reads the same settings and records in the same place, as [project capacity](#project-capacity-configproject-capacity) does.
+
+A project in `shadow` mode records a tag for each PR its tasks register and changes nothing else: merges still wait for the captain's word or the project's `yolo` posture.
+The root home's `data/auto-merge.jsonl` keeps each tag beside who landed the change, and `bin/fm-auto-merge.sh board` turns that record into a decision board comparing the tags with the captain's own calls, one yes-or-no question per project.
+There is no `on` mode yet: landing a PR on the rule's word needs a merge gate that consults it, so the config refuses `on` until one does.
+
+The deny list always sends database migrations, money, sign-in and keys (including CI and review-gate config), production settings, data deletion, and design calls to the captain, and a project's entries only add path globs and keywords to the shipped list.
+A tag also needs an independent review of that exact version: the no-mistakes pipeline's ready report, or a separate review of direct-PR work recorded with `bin/fm-auto-merge.sh review`.
+Local-only work is never tagged, because it has no CI and no independent review, so its landing is always the captain's.
+[`bin/fm-auto-merge.sh`'s header](../bin/fm-auto-merge.sh) owns the file format, matching rules, gates, record format, and commands, and `bin/fm-auto-merge.sh rules <project>` prints a project's effective deny list.
+[`docs/examples/auto-merge.json`](examples/auto-merge.json) is a starting point.
 
 ## Turn-end pane-churn absorb (config/turnend-churn-absorb)
 
