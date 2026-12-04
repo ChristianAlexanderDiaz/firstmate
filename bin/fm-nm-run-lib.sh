@@ -101,6 +101,111 @@ except (OSError, sqlite3.Error):
 PY
 }
 
+# Change fingerprint of one branch's runs, for a caller that caches its own
+# no-mistakes CLI reads (fm-crew-state.sh): every `axi` read costs roughly a
+# CPU-second, while this read-only query of the state database fm_nm_state_db
+# locates costs a few milliseconds plus the interpreter start.
+# $2 must be the repository identity the CLI itself reported for worktree $1,
+# the overview's `repo:` line, which fm_nm_select_run already matches against
+# the same database; $4 is the CLI binary that produced the cached reads.
+# Prints `absent` when that repository is registered exactly once and has no
+# run on branch $3, so no CLI read could attribute one. Prints
+# `present <sha256>` when it has runs: a digest over every row tied to them
+# (each table with a run_id column, step_rounds through step_results, and each
+# table keyed by repo_id and branch), the size and mtime of every step log
+# those rows name, the daemon pid file, and the CLI binary, so pipeline
+# progress, a gate change, a CI log line, a daemon restart, or a CLI upgrade
+# all change it. Time-derived output such as a step going quiet is NOT
+# covered; the caller bounds cache age for that.
+# Prints nothing and returns nonzero when it proves neither (no python3, a
+# missing or unreadable database, an unregistered or ambiguous repository, an
+# unexpected schema, or the $5-second bound elapsing, default 10).
+fm_nm_branch_run_fingerprint() {  # <worktree> <repo-path> <branch> <cli-path> [timeout_secs]
+  local timeout_secs=${5:-10}
+  case "$timeout_secs" in ''|*[!0-9]*) timeout_secs=10 ;; esac
+  fm_nm_bounded "$1" "$timeout_secs" python3 -I - "$(fm_nm_state_db "$1")" "$2" "$3" "$4" 2>/dev/null <<'PY'
+import hashlib
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+database, repo_path, branch, cli = sys.argv[1:5]
+digest = hashlib.sha256()
+
+
+def feed(label, value):
+    digest.update(repr((label, value)).encode("utf-8", "surrogateescape"))
+
+
+def file_identity(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns, st.st_ino)
+
+
+try:
+    if not os.path.isabs(repo_path) or not os.path.isabs(cli):
+        raise ValueError
+    with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro",
+                                 uri=True, timeout=5)) as db:
+        db.execute("BEGIN")
+        repo = db.execute("SELECT id FROM repos WHERE working_path = ?", (repo_path,)).fetchall()
+        if len(repo) != 1:
+            raise ValueError
+        repo_id = repo[0][0]
+        run_ids = [row[0] for row in db.execute(
+            "SELECT id FROM runs WHERE repo_id = ? AND branch = ? ORDER BY id", (repo_id, branch))]
+        if not run_ids:
+            print("absent")
+            sys.exit(0)
+        marks = ",".join("?" * len(run_ids))
+        tables = [row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+        step_ids, log_paths = [], []
+        for table in tables:
+            columns = [row[1] for row in db.execute('PRAGMA table_info("%s")' % table.replace('"', '""'))]
+            quoted = '"%s"' % table.replace('"', '""')
+            if table == "step_rounds" and "step_result_id" not in columns:
+                raise ValueError
+            if table == "runs":
+                rows = db.execute("SELECT * FROM runs WHERE id IN (%s)" % marks, run_ids).fetchall()
+            elif "run_id" in columns:
+                rows = db.execute("SELECT * FROM %s WHERE run_id IN (%s)" % (quoted, marks), run_ids).fetchall()
+            elif "repo_id" in columns and "branch" in columns:
+                rows = db.execute("SELECT * FROM %s WHERE repo_id = ? AND branch = ?" % quoted,
+                                  (repo_id, branch)).fetchall()
+            else:
+                continue
+            feed(table, sorted(repr(row) for row in rows))
+            if table == "step_results":
+                for row in db.execute("SELECT id, log_path FROM step_results WHERE run_id IN (%s)" % marks,
+                                      run_ids):
+                    step_ids.append(row[0])
+                    if row[1]:
+                        log_paths.append(row[1])
+        if step_ids and "step_rounds" in tables:
+            step_marks = ",".join("?" * len(step_ids))
+            feed("step_rounds", sorted(repr(row) for row in db.execute(
+                "SELECT * FROM step_rounds WHERE step_result_id IN (%s)" % step_marks, step_ids)))
+    for path in sorted(set(log_paths)):
+        feed("log", (path, file_identity(path)))
+    pid_file = os.path.join(os.path.dirname(os.path.abspath(database)), "daemon.pid")
+    try:
+        with open(pid_file, "rb") as handle:
+            feed("daemon", (handle.read(), file_identity(pid_file)))
+    except OSError:
+        feed("daemon", None)
+    feed("cli", (cli, file_identity(cli)))
+    print("present " + digest.hexdigest())
+except (ValueError, OSError, sqlite3.Error):
+    sys.exit(1)
+PY
+}
+
 # Scalar value of a TOON key in captured `axi status` output $1.
 fm_nm_field() {  # <toon-output> <key>
   printf '%s\n' "$1" | sed -n "s/^[[:space:]]*$2:[[:space:]]*\(.*\)/\1/p" | head -1

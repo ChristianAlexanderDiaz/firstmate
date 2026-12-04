@@ -3454,7 +3454,8 @@ cleanup_firstmate_home_children() {
     rm -rf "$sub_state/$child_id.git-hooks" "$sub_state/$child_id.push-guard" \
       "$sub_state/$child_id.polytoken-config" \
       "$sub_state/$child_id.polytoken-sessions" \
-      "$sub_state/$child_id.polytoken-sessions-v1"
+      "$sub_state/$child_id.polytoken-sessions-v1" \
+      "$sub_state/$child_id.nm-read-cache"
   done
 }
 
@@ -4010,10 +4011,12 @@ chmod u+w "$STATE/$ID.git-hooks" 2>/dev/null || true
 # A task's polytoken config dir and sessions roots are directory trees (the
 # mirrored worker config and the versioned session tree the launch wrote
 # beside its sessions root), so they are removed recursively with the inbox
-# and the git-hooks dir rather than the flat file list above.
+# and the git-hooks dir rather than the flat file list above, as is
+# fm-crew-state.sh's observational no-mistakes read cache.
 rm -rf "$STATE/$ID.inbox" "$STATE/$ID.git-hooks" "$STATE/$ID.push-guard" \
   "$STATE/$ID.polytoken-config" \
-  "$STATE/$ID.polytoken-sessions" "$STATE/$ID.polytoken-sessions-v1"
+  "$STATE/$ID.polytoken-sessions" "$STATE/$ID.polytoken-sessions-v1" \
+  "$STATE/$ID.nm-read-cache"
 # A presentation journal the close path left behind is orphaned once the
 # recorded pane is proven gone (the Herdr gate above) unless it still names a
 # live projected workspace - a version 2 binding of some other pane, or a

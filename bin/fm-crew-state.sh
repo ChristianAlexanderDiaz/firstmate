@@ -40,9 +40,10 @@
 #      unreachable or unreadable remote reports unknown-remote, never a false
 #      gone/dead.
 #   2. Matching no-mistakes run for this crew's branch AND current code identity,
-#      active or terminal (from `axi status`, or the coarse `no-mistakes runs`
-#      fallback)? Branch name alone is not enough: a historical run on a reused
-#      branch whose head was rewritten or diverged must not be attributed.
+#      active or terminal (from `axi status` through nm_read's cache, or the
+#      coarse `no-mistakes runs` fallback)? Branch name alone is not enough: a
+#      historical run on a reused branch whose head was rewritten or diverged
+#      must not be attributed.
 #      A run EXECUTING on this crew's branch (pending, running, fixing or ci -
 #      the detail-object vocabulary, which carries all four; the selected route
 #      re-reads it by id and the legacy route passes the same detail SHAPE, and
@@ -164,7 +165,9 @@
 #
 # --work-emoji prints only the derived work-state emoji (or an empty line).
 # Read-only unless --sync-review-pane requests the review pane, or
-# --sync-presentation requests both the review pane and workspace state label.
+# --sync-presentation requests both the review pane and workspace state label,
+# apart from the observational no-mistakes read cache in state/<id>.nm-read-cache
+# (see nm_read below), which never changes a verdict.
 # Ordinary status reads exit 0 regardless of state; --boards reports inventory
 # errors with a nonzero exit. Usage errors exit 2.
 set -u
@@ -486,8 +489,106 @@ crew_busy_verdict() {  # <target>
 
 trim() { fm_nm_trim "$@"; }
 strip_quotes() { fm_nm_strip_quotes "$@"; }
+
+# Observational read cache (TOOL-184). Each `axi` read costs about a CPU-second,
+# and every supervision surface re-reads every task, so the fleet's reads kept
+# the host too busy to admit test runs. state/<id>.nm-read-cache keeps, per
+# task, the repository identity the CLI's own overview reported (`repo`) and
+# the CLI output of each successful `axi` read under one key: worktree, branch,
+# HEAD, and fm_nm_branch_run_fingerprint over the branch's runs. A key change
+# is a miss, so any recorded pipeline change is read fresh; an entry also ages
+# out after FM_CREW_STATE_NM_CACHE_SECONDS (default 300, 0 disables), or 30
+# seconds when it shows an active step, whose quiet marker is time-derived.
+# The probe also answers `absent` when the repository has no run on this
+# branch, which skips every CLI read the unchanged attribution below would
+# make only to conclude the same. Failed reads, `runs`, and `daemon status`
+# are never cached, and any probe failure falls back to uncached reads.
+NM_CACHE_DIR="$STATE/$ID.nm-read-cache"
+NM_CACHE_SECONDS=${FM_CREW_STATE_NM_CACHE_SECONDS:-300}
+case "$NM_CACHE_SECONDS" in ''|*[!0-9]*) NM_CACHE_SECONDS=300 ;; esac
+NM_CACHE_ACTIVE_SECONDS=30
+[ "$NM_CACHE_SECONDS" -ge "$NM_CACHE_ACTIVE_SECONDS" ] || NM_CACHE_ACTIVE_SECONDS=$NM_CACHE_SECONDS
+NM_CACHE_KEY=""
+NM_CACHE_AT=""
+NM_RUNS_PROBE=""
+
+# Publish $2 at cache path $1 atomically; best effort, never fatal.
+nm_cache_write() {  # <path> <content>
+  local tmp
+  mkdir -p "$NM_CACHE_DIR" 2>/dev/null || return 0
+  tmp=$(mktemp "$NM_CACHE_DIR/.tmp.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s\n' "$2" > "$tmp" 2>/dev/null && mv -f "$tmp" "$1" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null
+  return 0
+}
+
+# Remember the overview's repository identity for this worktree and database,
+# under the same rule fm_nm_select_run reads it by: exactly one absolute
+# `repo:` line. A quoted or escaped spelling is not learned.
+nm_cache_learn_repo() {  # <overview>
+  local repo line
+  [ "$NM_CACHE_SECONDS" -gt 0 ] || return 0
+  repo=$(printf '%s\n' "$1" | sed -n 's/^repo: //p')
+  case "$repo" in /*) ;; *) return 0 ;; esac
+  case "$repo" in *$'\n'*|*\"*|*\\*) return 0 ;; esac
+  line="$WT"$'\t'"$(fm_nm_state_db "$WT")"$'\t'"$repo"
+  [ "$(cat "$NM_CACHE_DIR/repo" 2>/dev/null)" = "$line" ] || nm_cache_write "$NM_CACHE_DIR/repo" "$line"
+}
+
+# Set NM_RUNS_PROBE (absent or present) and, when present, NM_CACHE_KEY from
+# one fingerprint read; leave both empty whenever that read proves nothing.
+nm_cache_probe() {
+  local learned wt db repo cli fingerprint head
+  [ "$NM_CACHE_SECONDS" -gt 0 ] || return 0
+  learned=$(cat "$NM_CACHE_DIR/repo" 2>/dev/null) || return 0
+  IFS=$'\t' read -r wt db repo <<< "$learned"
+  if [ "$wt" != "$WT" ] || [ "$db" != "$(fm_nm_state_db "$WT")" ] || [ -z "$repo" ]; then
+    return 0
+  fi
+  cli=$(command -v no-mistakes) || return 0
+  NM_CACHE_AT=$(date +%s)
+  fingerprint=$(fm_nm_branch_run_fingerprint "$WT" "$repo" "$CREW_BRANCH" "$cli" "$NM_TIMEOUT") || return 0
+  case "$fingerprint" in
+    absent) NM_RUNS_PROBE=absent ;;
+    present\ ?*)
+      head=$(git -C "$WT" rev-parse HEAD 2>/dev/null) || return 0
+      NM_RUNS_PROBE=present
+      NM_CACHE_KEY="$WT $CREW_BRANCH $head ${fingerprint#present }"
+      ;;
+  esac
+}
+
+# fm_nm_run_checked for this worktree, served from and stored to the cache
+# when NM_CACHE_KEY is set. Output and status match an uncached read.
+nm_read() {  # <args...>
+  local file='' stamp key args out max rc=0 now
+  if [ -n "$NM_CACHE_KEY" ] && [ "${1:-}" = axi ]; then
+    file="$NM_CACHE_DIR/read-$(printf '%s' "$*" | tr -c 'A-Za-z0-9._-' '_')"
+    if { IFS= read -r stamp && IFS= read -r key && IFS= read -r args; } 2>/dev/null < "$file" \
+      && [ "$key" = "$NM_CACHE_KEY" ] && [ "$args" = "$*" ]; then
+      case "$stamp" in ''|*[!0-9]*) stamp=0 ;; esac
+      out=$(tail -n +4 "$file" 2>/dev/null) || out=
+      max=$NM_CACHE_SECONDS
+      case "$out" in *'active_steps['*) max=$NM_CACHE_ACTIVE_SECONDS ;; esac
+      now=$(date +%s)
+      if [ -n "$out" ] && [ "$stamp" -le "$now" ] && [ "$((now - stamp))" -lt "$max" ]; then
+        printf '%s\n' "$out"
+        return 0
+      fi
+    fi
+  fi
+  out=$(fm_nm_run_checked "$WT" "$NM_TIMEOUT" "$@") || rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" = 0 ] && [ -n "$out" ] && [ -n "$file" ]; then
+    nm_cache_write "$file" "$NM_CACHE_AT"$'\n'"$NM_CACHE_KEY"$'\n'"$*"$'\n'"$out"
+  fi
+  return "$rc"
+}
+
 nm_run() {  # <args...>
-  fm_nm_run "$WT" "$NM_TIMEOUT" "$@"
+  nm_read "$@" || true
 }
 
 # Scalar value of a TOON key in the captured run output ($RUN_OUT).
@@ -1093,6 +1194,12 @@ SELECTED_RUN_ID=""
 # Scouts and secondmates never drive a no-mistakes validation of their own
 # worktree, so skip the lookup for them and read state from pane/log directly.
 if [ "$KIND" = ship ] && [ -n "$CREW_BRANCH" ] && command -v no-mistakes >/dev/null 2>&1; then
+  nm_cache_probe
+fi
+# A repository the CLI identified, with no run on this branch, leaves nothing
+# for the reads below to attribute: they would conclude HAVE_RUN=0 the slow way.
+if [ "$KIND" = ship ] && [ -n "$CREW_BRANCH" ] && [ "$NM_RUNS_PROBE" != absent ] \
+  && command -v no-mistakes >/dev/null 2>&1; then
   RUN_OUT=$(nm_run axi status)
   if [ "$(strip_quotes "$(printf '%s\n' "$RUN_OUT" | sed -n 's/^error: //p')")" = "repo not initialized (run 'no-mistakes init' first)" ]; then
     RUN_OUT=""
@@ -1104,7 +1211,8 @@ if [ "$KIND" = ship ] && [ -n "$CREW_BRANCH" ] && command -v no-mistakes >/dev/n
     # coarse fallback below, but cannot turn a replacement into a vague live
     # verdict when its identity and gate cannot be read.
     overview_ok=1
-    run_overview=$(fm_nm_run_checked "$WT" "$NM_TIMEOUT" axi) || overview_ok=0
+    run_overview=$(nm_read axi) || overview_ok=0
+    [ "$overview_ok" = 0 ] || nm_cache_learn_repo "$run_overview"
     [ -n "$run_overview" ] || emit unknown run-step "run inventory unavailable; run id: $(strip_quotes "$(nm_field id)")"
     run_choice=$(fm_nm_select_run "$CREW_BRANCH" "$run_overview" "$WT" "$NM_TIMEOUT")
     [ "$overview_ok" = 1 ] || emit unknown run-step "run inventory unreadable; run ids: $(strip_quotes "$(nm_field id)"), ${run_choice##*|}"
@@ -1118,7 +1226,7 @@ if [ "$KIND" = ship ] && [ -n "$CREW_BRANCH" ] && command -v no-mistakes >/dev/n
         ;;
       selected\|*)
         IFS='|' read -r _ selected_id selected_status candidate_ids <<< "$run_choice"
-        RUN_OUT=$(fm_nm_run_checked "$WT" "$NM_TIMEOUT" axi status --run "$selected_id") \
+        RUN_OUT=$(nm_read axi status --run "$selected_id") \
           || emit unknown run-step "selected run unreadable; run ids: $candidate_ids"
         if [ "$(strip_quotes "$(nm_field id)")" != "$selected_id" ] \
           || [ "$(strip_quotes "$(nm_field branch)")" != "$CREW_BRANCH" ]; then
