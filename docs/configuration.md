@@ -759,7 +759,7 @@ The root home's `data/auto-merge.jsonl` keeps each tag beside who landed the cha
 There is no `on` mode yet: landing a PR on the rule's word needs a merge gate that consults it, so the config refuses `on` until one does.
 
 The deny list always sends database migrations, money, sign-in and keys (including CI and review-gate config), production settings, data deletion, and design calls to the captain, and a project's entries only add path globs and keywords to the shipped list.
-A tag also needs an independent review of that exact version: the no-mistakes pipeline's ready report, or a separate review of direct-PR work recorded with `bin/fm-auto-merge.sh review`.
+A would-auto-merge tag also needs an independent review of that exact version: the no-mistakes pipeline's ready report, or a separate review of direct-PR work recorded with `bin/fm-auto-merge.sh review`.
 Local-only work is never tagged, because it has no CI and no independent review, so its landing is always the captain's.
 [`bin/fm-auto-merge.sh`'s header](../bin/fm-auto-merge.sh) owns the file format, matching rules, gates, record format, and commands, and `bin/fm-auto-merge.sh rules <project>` prints a project's effective deny list.
 [`docs/examples/auto-merge.json`](examples/auto-merge.json) is a starting point.

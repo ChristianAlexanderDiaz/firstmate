@@ -1004,7 +1004,7 @@ def board_payload(report, picture_file):
 
 
 def board_picture(projects):
-    top, row_height, left, right = 56, 26, 170, 620
+    top, row_height, left, right = 56, 26, 170, 512
     widest = max(p["decided"] for p in projects) or 1
     marks = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 216">']
     legend = [("matched", "var(--accent)", "Matched your call"),
@@ -1030,6 +1030,8 @@ def board_picture(projects):
             marks.append('<rect id="pic-%s-%d" x="%d" y="%d" width="%d" height="16" fill="%s">'
                          '<title>%s: %d</title></rect>' % (key, i, x, y + 2, width, colour, escape(name), count))
             x += width
+        marks.append('<text x="520" y="%d" font-size="12" fill="currentColor">%d of %d matched</text>'
+                     % (y + 14, summary["matched"], summary["decided"]))
     marks.append("</svg>")
     return "\n".join(marks) + "\n"
 

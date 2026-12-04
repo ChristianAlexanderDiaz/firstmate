@@ -25,28 +25,28 @@
 # <project> is the registered name: the basename of the task record's project=
 # clone directory. A project's mode defaults to defaultMode, which defaults to
 # off. shadow records a tag for every PR its tasks register and changes nothing
-# else. on - letting a would-auto-merge PR land without the captain - is refused
+# else. on (letting a would-auto-merge PR land without the captain) is refused
 # with every other unknown value, because no merge gate consults this rule yet;
 # the exact-head check below is the predicate such a gate will call. Unknown
 # keys, an unknown category, an empty or multi-line pattern, a keyword that is
 # not a valid Python regular expression, or a file that is not a regular JSON
 # file refuses the whole config rather than guessing.
 #
-# The deny list. Six fixed categories - migration, money, auth (sign-in,
-# security and keys, including CI and review-gate config), prod-config
-# (production config and environment settings), data-deletion, and design
-# (design or product calls; the shipped list covers vision documents and brand
-# assets, and a project adds its own design surfaces) - each hold path globs and
-# keywords. `rules <project>` prints the effective list and its digest. The
-# shipped defaults live in bin/fm-auto-merge.py and a project's entries only add
-# to them, so no config can exempt a category. A path glob without "/" matches
-# the file name at any depth; with "/" it matches the whole path from the
-# repository root; "*" stays inside one folder, "**" spans folders, matching
-# ignores case. A keyword is a case-insensitive Python regular expression
-# searched in every added and every removed line and in each changed path
-# (old and new name of a rename), except in test files (tests, fixtures, specs,
-# snapshots), whose content alone cannot change what ships. Any match is a
-# needs-you reason; no model judges anything here.
+# The deny list. Six fixed categories each hold path globs and keywords:
+# migration, money, auth (sign-in, security and keys, including CI and
+# review-gate config), prod-config (production config and environment
+# settings), data-deletion, and design (design or product calls; the shipped
+# list covers vision documents and brand assets, and a project adds its own
+# design surfaces). `rules <project>` prints the effective list and its digest.
+# The shipped defaults live in bin/fm-auto-merge.py and a project's entries
+# only add to them, so no config can exempt a category. A path glob without
+# "/" matches the file name at any depth; with "/" it matches the whole path
+# from the repository root; "*" stays inside one folder, "**" spans folders,
+# matching ignores case. A keyword is a case-insensitive Python regular
+# expression searched in every added and every removed line and in each
+# changed path (old and new name of a rename), except in test files (tests,
+# fixtures, specs, snapshots), whose content alone cannot change what ships.
+# Any match is a needs-you reason; no model judges anything here.
 #
 # A tag's gates, all deterministic, read for one exact head:
 #   read    the whole change was read at that head: GitHub's file listing for

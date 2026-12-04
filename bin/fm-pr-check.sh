@@ -252,8 +252,8 @@ fi
 # The merge-time re-record is not a new review-ready PR, so it writes nothing.
 [ ! -e "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/fleet-ledger" ] || [ "${FM_PR_CHECK_MERGE:-}" = 1 ] \
   || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-fleet-ledger.sh" pr_ready "$ID" "$URL" || true
-# Opt-in auto-merge rule tag (bin/fm-auto-merge.sh); while it is off this costs a
-# file test. Its verdict line is discarded so a shadow tag never reaches the
+# Opt-in auto-merge rule tag (bin/fm-auto-merge.sh), which exits early while the
+# rule is off. Its verdict line is discarded so a shadow tag never reaches the
 # captain's merge ask, and a failure only warns: the PR stays registered.
 [ "${FM_PR_CHECK_MERGE:-}" = 1 ] \
   || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE "$SCRIPT_DIR/fm-auto-merge.sh" tag "$ID" >/dev/null \
