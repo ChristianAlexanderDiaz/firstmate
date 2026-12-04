@@ -27,6 +27,14 @@
 # worktree dir as its cwd also blocks removal (the clone-dir liveness check); a
 # transient lock that self-clears is retried without a force-remove; and any
 # non-packed-refs.lock fetch failure keeps today's behavior with no retry.
+#
+# It also pins the gone-branch prune: a deleted remote branch proves nothing about
+# whether a local branch's work landed, so a [gone] branch is deleted only when its
+# work is on origin/<default> (an ancestor, or a squash whose content is already
+# there), and any other [gone] branch - one with an unpushed commit, one whose
+# remote branch was deleted without merging, one whose local follow-up only takes
+# back a line the squash landed, or one whose change landed only in a
+# whitespace-different form - is kept and named in a "kept" line.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -88,6 +96,34 @@ advance_origin() {
 }
 
 head_sha() { git -C "$1" rev-parse HEAD; }
+
+# delete_origin_branch <home> <name> <branch>: delete <branch> on <name>'s bare
+# origin, as a forge does after a merge or a person does by hand, so the clone's
+# next fetch --prune leaves its local branch tracking a [gone] upstream.
+delete_origin_branch() {
+  git -C "$1/remotes/$2.git" branch -q -D "$3"
+}
+
+# squash_land <home> <name> <branch>: land <branch> on <name>'s origin/main as one
+# squashed commit through the work repo, the way a forge squash-merges a PR, so
+# the branch's own commits never become ancestors of origin/main.
+squash_land() {
+  local work="$1/work-$2"
+  git -C "$work" fetch -q origin "$3"
+  git -C "$work" merge -q --squash FETCH_HEAD >/dev/null
+  git -C "$work" commit -qm "$3 (squashed)"
+  git -C "$work" push -q origin main
+}
+
+# branch_tip <clone> <branch>: the local branch's commit, or nothing once deleted.
+branch_tip() {
+  git -C "$1" rev-parse --verify --quiet "refs/heads/$2" 2>/dev/null || true
+}
+
+# upstream_track <clone> <branch>: the branch's upstream state, e.g. "[gone]".
+upstream_track() {
+  git -C "$1" for-each-ref --format='%(upstream:track)' "refs/heads/$2"
+}
 
 # run_sync <home> [args...]: run fleet-sync against an isolated home, stdout only.
 run_sync() {
@@ -747,6 +783,152 @@ test_non_signature_fetch_failure_is_not_retried() {
   pass "a non-packed-refs.lock fetch failure keeps today's behavior (no retry)"
 }
 
+# --- gone-branch prune tests ------------------------------------------------
+
+# The reported data loss: a pushed branch gains one more local commit, then its
+# remote branch is deleted. The fetch --prune turns the upstream [gone], and a
+# prune that read [gone] as "merged" force-deleted the only ref to that commit.
+test_gone_branch_with_unpushed_commit_is_kept() {
+  local home clone out tip
+  home=$(new_home)
+  clone=$(build_pair "$home" rho)
+  git -C "$clone" checkout -q -b unrelated-wip
+  commit_file "$clone" wip.txt pushed "pushed wip"
+  git -C "$clone" push -q -u origin unrelated-wip
+  commit_file "$clone" wip.txt "local only" "unpushed follow-up"
+  tip=$(branch_tip "$clone" unrelated-wip)
+  git -C "$clone" checkout -q main
+  delete_origin_branch "$home" rho unrelated-wip
+
+  out=$(run_sync "$home" "$clone")
+
+  assert_equals "$tip" "$(branch_tip "$clone" unrelated-wip)" \
+    "fleet sync deleted a gone branch whose unpushed commit lives nowhere else"
+  assert_equals "[gone]" "$(upstream_track "$clone" unrelated-wip)" \
+    "fixture: the sync's fetch did not leave the branch's upstream gone"
+  assert_contains "$out" "rho: kept unrelated-wip:" "the kept branch is not named in the sync output"
+  assert_not_contains "$out" "pruned unrelated-wip" "a branch holding unlanded work was reported pruned"
+  pass "a gone branch with an unpushed local commit survives fleet sync and is named as kept"
+}
+
+test_gone_branch_deleted_without_merging_is_kept() {
+  local home clone out tip
+  home=$(new_home)
+  clone=$(build_pair "$home" chi)
+  git -C "$clone" checkout -q -b abandoned
+  commit_file "$clone" abandoned.txt work "work whose remote branch is deleted unmerged"
+  git -C "$clone" push -q -u origin abandoned
+  tip=$(branch_tip "$clone" abandoned)
+  git -C "$clone" checkout -q main
+  delete_origin_branch "$home" chi abandoned
+
+  out=$(run_sync "$home" "$clone")
+
+  assert_equals "$tip" "$(branch_tip "$clone" abandoned)" \
+    "fleet sync deleted a gone branch whose work never reached origin/main"
+  assert_equals "[gone]" "$(upstream_track "$clone" abandoned)" \
+    "fixture: the sync's fetch did not leave the branch's upstream gone"
+  assert_contains "$out" "chi: kept abandoned:" "the kept branch is not named in the sync output"
+  pass "a gone branch whose remote branch was deleted without merging is kept"
+}
+
+# A local follow-up committed after the squash landed and the remote branch was
+# deleted, that only takes back a line the squash landed: merging the tip into
+# origin/main changes nothing, so a content check from the fork point alone would
+# call the branch landed, yet the follow-up is work origin/main lacks.
+test_gone_branch_with_removal_only_follow_up_is_kept() {
+  local home clone out tip merged
+  home=$(new_home)
+  clone=$(build_pair "$home" tidy)
+  git -C "$clone" checkout -q -b tidy-up
+  commit_file "$clone" feature.txt feature "add the feature"
+  commit_file "$clone" file.txt "$(printf 'v0\ndebug')" "add a debug line"
+  git -C "$clone" push -q -u origin tidy-up
+  squash_land "$home" tidy tidy-up
+  delete_origin_branch "$home" tidy tidy-up
+  commit_file "$clone" file.txt v0 "drop the debug line again"
+  tip=$(branch_tip "$clone" tidy-up)
+  git -C "$clone" checkout -q main
+
+  out=$(run_sync "$home" "$clone")
+
+  merged=$(git -C "$clone" merge-tree --write-tree origin/main tidy-up | head -1)
+  assert_equals "$(git -C "$clone" rev-parse 'origin/main^{tree}')" "$merged" \
+    "fixture: merging the branch into origin/main must change nothing"
+  assert_equals "$tip" "$(branch_tip "$clone" tidy-up)" \
+    "fleet sync deleted a gone branch whose follow-up only removes a landed line"
+  assert_contains "$out" "tidy: kept tidy-up:" "the kept branch is not named in the sync output"
+  pass "a gone branch whose local follow-up only takes back a landed line is kept"
+}
+
+# The fleet squash-merges, so a landed branch is usually not an ancestor of
+# origin/main; both landing shapes must still be pruned, even after origin/main
+# moves on past the landing.
+test_landed_gone_branches_are_pruned() {
+  local home clone work out
+  home=$(new_home)
+  clone=$(build_pair "$home" psi)
+  work="$home/work-psi"
+  git -C "$clone" checkout -q -b landed-ff
+  commit_file "$clone" ff.txt ff "lands by fast-forward"
+  git -C "$clone" push -q -u origin landed-ff
+  git -C "$clone" checkout -q -b landed-squash main
+  commit_file "$clone" squash.txt one "squashed part one"
+  commit_file "$clone" squash.txt two "squashed part two"
+  git -C "$clone" push -q -u origin landed-squash
+  git -C "$clone" checkout -q main
+  git -C "$work" fetch -q origin landed-ff
+  git -C "$work" merge -q --ff-only FETCH_HEAD
+  git -C "$work" push -q origin main
+  squash_land "$home" psi landed-squash
+  advance_origin "$home" psi C1
+  delete_origin_branch "$home" psi landed-ff
+  delete_origin_branch "$home" psi landed-squash
+
+  out=$(run_sync "$home" "$clone")
+
+  assert_equals "" "$(branch_tip "$clone" landed-ff)" "a gone branch that is an ancestor of origin/main was not pruned"
+  assert_equals "" "$(branch_tip "$clone" landed-squash)" "a squash-landed gone branch was not pruned"
+  assert_contains "$out" "psi: pruned landed-ff" "the ancestor prune is not reported"
+  assert_contains "$out" "psi: pruned landed-squash" "the squash prune is not reported"
+  assert_not_contains "$out" "kept" "a landed gone branch was kept"
+  pass "landed gone branches are pruned, by ancestry or by content already on origin/main"
+}
+
+# Patch ids (git patch-id, and git cherry, which uses them) ignore whitespace, so
+# they would call these two re-indents of one line the same change; the prune must
+# compare content byte for byte and keep the branch.
+test_gone_branch_landed_only_with_other_whitespace_is_kept() {
+  local home clone work out tip
+  home=$(new_home)
+  clone=$(build_pair "$home" omega)
+  work="$home/work-omega"
+  commit_file "$work" code.py "$(printf 'def f():\n  return 1')" "add code.py"
+  git -C "$work" push -q origin main
+  git -C "$clone" fetch -q origin
+  git -C "$clone" merge -q --ff-only origin/main
+  git -C "$clone" checkout -q -b reindent
+  commit_file "$clone" code.py "$(printf 'def f():\n    return 1')" "re-indent with spaces"
+  git -C "$clone" push -q -u origin reindent
+  tip=$(branch_tip "$clone" reindent)
+  git -C "$clone" checkout -q main
+  commit_file "$work" code.py "$(printf 'def f():\n\treturn 1')" "re-indent with a tab"
+  git -C "$work" push -q origin main
+  delete_origin_branch "$home" omega reindent
+  assert_not_equals "$(git -C "$clone" show reindent:code.py)" "$(git -C "$work" show main:code.py)" \
+    "fixture: the branch and origin/main must differ byte for byte"
+  assert_equals "$(git -C "$clone" show reindent:code.py | tr -d '[:space:]')" \
+    "$(git -C "$work" show main:code.py | tr -d '[:space:]')" \
+    "fixture: the branch and origin/main must differ only in whitespace"
+
+  out=$(run_sync "$home" "$clone")
+
+  assert_equals "$tip" "$(branch_tip "$clone" reindent)" \
+    "fleet sync deleted a gone branch whose change landed only in a whitespace-different form"
+  assert_contains "$out" "omega: kept reindent:" "the kept branch is not named in the sync output"
+  pass "a gone branch whose change differs from origin/main only in whitespace is kept"
+}
+
 test_detached_clean_ancestor_recovers
 test_detached_unique_commit_is_stuck_untouched
 test_detached_clean_ancestor_with_diverged_local_default_is_stuck_untouched
@@ -774,3 +956,8 @@ test_non_clone_dir_never_syncs_the_enclosing_repo
 test_non_clone_dir_named_directly_never_syncs_the_enclosing_repo
 test_symlinked_clone_still_syncs
 test_clone_root_named_by_another_spelling_still_syncs
+test_gone_branch_with_unpushed_commit_is_kept
+test_gone_branch_deleted_without_merging_is_kept
+test_gone_branch_with_removal_only_follow_up_is_kept
+test_landed_gone_branches_are_pruned
+test_gone_branch_landed_only_with_other_whitespace_is_kept
