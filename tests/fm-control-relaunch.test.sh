@@ -2502,6 +2502,30 @@ case "${1:-} ${2:-}" in
         : > "$D/herdr-agent-live" ;;
     esac
     exit 0 ;;
+  'pane run')
+    payload=${4:-}
+    case "$payload" in
+      ': > '*)
+        count=0
+        [ ! -f "$D/shell-probes" ] || count=$(cat "$D/shell-probes")
+        count=$((count + 1))
+        printf '%s' "$count" > "$D/shell-probes"
+        if [ -f "$D/shell-becomes-live" ]; then
+          : > "$D/herdr-agent-live"
+          exit 0
+        fi
+        if [ -f "$D/shell-never-ready" ] ||
+           { [ -f "$D/shell-stuck" ] && [ "${3:-}" = %7 ]; } ||
+           { [ -f "$D/shell-slow" ] && [ "$count" -lt 3 ]; }; then
+          printf '%s\n' "$payload" >> "$D/ignored-shell-input"
+          exit 0
+        fi
+        # Execute only the inert receipt command through a real shell. The
+        # harness launch remains the recording stub above, never a real agent.
+        bash -c "$payload"
+        ;;
+    esac
+    exit 0 ;;
   'workspace list')
     if [ -f "$D/herdr-order.json" ]; then
       cat "$D/herdr-order.json"
@@ -2616,6 +2640,60 @@ herdr_case_or_skip() {  # <name> <id> [session] [surviving-pane]
   add_herdr_ship_task "$HERDR_CASE_DIR" "$2" "${3:-fmlab}" "${4:-%7}"
   make_herdr_stub "$HERDR_CASE_DIR"
   return 0
+}
+
+test_herdr_relaunch_checks_shell_execution() {
+  local dir mode id out rc log old_head pending
+  for mode in stuck slow never-ready becomes-live; do
+    id="shell-$mode"
+    herdr_case_or_skip "$id" "$id" || { echo 'skip - shell execution checks need jq'; return 0; }
+    dir=$HERDR_CASE_DIR
+    rm -f "$dir/fake/herdr-stopped"
+    : > "$dir/fake/shell-$mode"
+    printf 'uncommitted work\n' > "$dir/wt/preserved.txt"
+    old_head=$(git -C "$dir/wt" rev-parse HEAD)
+    printf 'paused [wait=captain]: waiting for a choice\n' > "$dir/home/state/$id.status"
+    rc=0
+    out=$(FM_RELAUNCH_SHELL_READY_POLLS=30 run_control "$dir" "$id" relaunch --note 'continue after the choice') || rc=$?
+    log=$(cat "$dir/fake/herdr-log")
+    case "$mode" in
+      stuck)
+        expect_code 0 "$rc" "a stuck terminal must recover in one relaunch: $out"
+        assert_contains "$out" 'did not execute the shell probe' 'missing explanation for replacement'
+        [ "$(meta_field "$dir" "$id" window)" = 'fmlab:%9' ] || fail 'stuck terminal was adopted'
+        [ "$(wc -l < "$dir/fake/herdr-created-tabs" | tr -d ' ')" = 1 ] || fail 'recovery created more than one replacement'
+        assert_not_contains "$log" 'pane send-text %7' 'launch text reached the unresponsive terminal'
+        # A shell that wakes much later receives only inert probes, whose
+        # private destinations are already gone. It cannot start a duplicate.
+        while IFS= read -r pending; do
+          bash -e -c "$pending" 2>/dev/null || fail 'expired probe exited an errexit shell'
+        done < "$dir/fake/ignored-shell-input"
+        [ -z "$(find "$dir/home/data/$id" -name ready -print)" ] || fail 'expired probe recreated a receipt'
+        ;;
+      slow)
+        expect_code 0 "$rc" "a slow shell should become ready without replacement: $out"
+        [ "$(meta_field "$dir" "$id" window)" = 'fmlab:%7' ] || fail 'a slow shell was unnecessarily replaced'
+        assert_not_contains "$log" 'tab create' 'slow shell created a fresh terminal'
+        [ "$(cat "$dir/fake/shell-probes")" -eq 3 ] || fail 'delayed execution case did not exercise retry'
+        ;;
+      never-ready)
+        expect_code 1 "$rc" "a second unresponsive terminal must refuse: $out"
+        assert_contains "$out" 'fresh terminal did not execute' 'missing fresh-terminal failure'
+        [ "$(wc -l < "$dir/fake/herdr-created-tabs" | tr -d ' ')" = 1 ] || fail 'unbounded replacement attempts'
+        assert_not_contains "$log" 'pane send-text' 'an unverified terminal received a launch'
+        ;;
+      becomes-live)
+        expect_code 1 "$rc" "an agent appearing during the probe must refuse: $out"
+        assert_contains "$out" 'endpoint changed' 'missing race refusal'
+        assert_not_contains "$log" 'tab create' 'a live endpoint was duplicated'
+        [ "$(cat "$dir/fake/shell-probes")" -eq 1 ] || fail 'probes continued after an agent appeared'
+        ;;
+    esac
+    [ "$(git -C "$dir/wt" rev-parse HEAD)" = "$old_head" ] || fail 'shell recovery changed task HEAD'
+    [ "$(cat "$dir/wt/preserved.txt")" = 'uncommitted work' ] || fail 'shell recovery lost uncommitted work'
+    assert_contains "$(cat "$dir/home/state/$id.status")" 'waiting for a choice' 'shell recovery lost the parked decision'
+  done
+  pass 'Herdr relaunch proves shell execution, waits for readiness, replaces a stuck terminal once, and refuses a newly live agent'
 }
 
 test_herdr_relaunch_resumes_only_the_registered_pi_session() {
@@ -3245,6 +3323,7 @@ test_tmux_refuses_a_window_missing_from_its_session
 test_tmux_refuses_a_session_that_cannot_be_found
 test_tmux_refuses_when_the_server_is_gone
 test_reclaim_refuses_an_unreadable_endpoint
+test_herdr_relaunch_checks_shell_execution
 test_herdr_relaunch_resumes_only_the_registered_pi_session
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server
 test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server
