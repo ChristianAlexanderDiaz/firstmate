@@ -233,8 +233,11 @@ sed 's/harness=grok/harness=claude/' "$CASE/state/task-b.meta" > "$CASE/meta"
 mv "$CASE/meta" "$CASE/state/task-b.meta"
 in_home "$ROOT/bin/fm-busy-event.sh" arm "$CASE/state" task-b --state idle --source claude-hook --event Stop >/dev/null
 : > "$CASE/batch-calls"
-OUT=$(in_home env FM_TEST_PR_STATE=MERGED FM_CHECK_INTERVAL=0 FM_SIGNAL_GRACE=0 \
-  FM_HEARTBEAT=999999 timeout 60 bash "$ROOT/bin/fm-watch.sh") || fail "batch watcher failed: $OUT"
+# The repository's portable bound; GNU timeout is absent on stock macOS.
+# shellcheck disable=SC2016 # The child shell expands its positional arguments.
+OUT=$(in_home env FM_TEST_PR_STATE=MERGED FM_CHECK_INTERVAL=0 FM_SIGNAL_GRACE=0 FM_HEARTBEAT=999999 \
+  bash -c '. "$1/bin/fm-timeout-lib.sh"; fm_run_timed 60 bash "$1/bin/fm-watch.sh"' _ "$ROOT") \
+  || fail "batch watcher failed: $OUT"
 case "$OUT" in *'check: '*'task-a.check.sh: merged'*) ;; *) fail "batch merge was not surfaced: $OUT" ;; esac
 [ "$(wc -l < "$CASE/batch-calls")" -eq 1 ] || fail 'watcher performed more than one batch read in its sweep'
 [ ! -e "$CASE/state/task-a.check.sh" ] || fail 'merged task did not leave the polling list'

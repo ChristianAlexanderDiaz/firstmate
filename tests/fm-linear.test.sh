@@ -616,10 +616,11 @@ tasks update "$TASK" --body 'ABC-42' >/dev/null
 fm_test_track_watcher_state "$HOME_DIR/state"
 fm_write_meta "$HOME_DIR/state/$TASK.meta" "window=fm-$TASK" \
   "worktree=$CASE/wt" 'kind=ship' "pr=$PR"
+# The watcher's merge poll reads the PR through the shared GitHub cache.
 cat > "$FAKEBIN/gh" <<'SH'
 #!/usr/bin/env bash
-[ "$*" = 'pr view https://github.com/example/sample/pull/7 --json state -q .state' ] || exit 1
-printf 'MERGED\n'
+[ "$*" = 'pr view https://github.com/example/sample/pull/7 --json state,isDraft,headRefOid,url' ] || exit 1
+printf '{"url":"https://github.com/example/sample/pull/7","state":"MERGED","isDraft":false,"headRefOid":"0123456789abcdef0123456789abcdef01234567"}\n'
 SH
 chmod +x "$FAKEBIN/gh"
 run bash -c '
@@ -631,7 +632,8 @@ run bash -c '
 run env FM_CHECK_INTERVAL=0 FM_POLL=0.1 FM_HEARTBEAT=999999 FM_SIGNAL_GRACE=0 \
   bash -c '. "$1/bin/fm-timeout-lib.sh"; fm_run_timed 30 bash "$1/bin/fm-watch.sh"' _ "$ROOT" \
   > "$CASE/watch.out" 2> "$CASE/watch.err"
-assert_equals "$DONE" "$(jq -r '.[0].state.id' "$CASE/issues.json")" 'watcher syncs while holding its control lock'
+assert_equals "$DONE" "$(jq -r '.[0].state.id' "$CASE/issues.json")" \
+  "watcher syncs while holding its control lock; watcher said: $(tail -n 20 "$CASE/watch.out" "$CASE/watch.err" 2>&1)"
 assert_not_contains "$(cat "$CASE/watch.err")" 'timed out' 'watcher does not deadlock with Linear sync'
 pass 'real watcher syncs an externally merged PR under its existing control lock'
 

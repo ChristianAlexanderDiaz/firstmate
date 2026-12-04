@@ -16,12 +16,18 @@ FAKEBIN="$TMP_ROOT/transport"
 AGENTBIN="$TMP_ROOT/agentbin"
 mkdir -p "$FAKEBIN" "$AGENTBIN"
 HERDR_ORIGINAL_PATH="$AGENTBIN:$PATH"
+# Agent launches run with a throwaway HOME and no host-budget configuration, as
+# in CI, so a fixture launch never queues for one of this machine's real worker
+# seats; every Herdr call keeps the real HOME, under which the lab's sockets live.
+HERDR_ORIGINAL_HOME=$HOME
+AGENT_HOME="$TMP_ROOT/agent-home"
+mkdir -p "$AGENT_HOME"
 if [ "${FM_PRESENTATION_STUB:-0}" = 1 ]; then
   HERDR_LAB_SESSION=fixture-presentation
 else
   HERDR_LAB_SESSION=$("$HERDR_LAB_HELPER" name presentation-close)
 fi
-export HERDR_LAB_HELPER HERDR_ORIGINAL_PATH HERDR_LAB_SESSION
+export HERDR_LAB_HELPER HERDR_ORIGINAL_PATH HERDR_LAB_SESSION HERDR_ORIGINAL_HOME
 unset TMUX TMUX_PANE HERDR_PANE_ID HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_SOCKET_PATH \
   FM_BACKEND_HERDR_BIN FM_BACKEND_HERDR_CLIENT_SESSION FM_STATE_OVERRIDE FM_DATA_OVERRIDE \
   FM_CONFIG_OVERRIDE FM_ROOT_OVERRIDE FM_PROJECTS_OVERRIDE
@@ -108,9 +114,9 @@ if [ "${FM_PRESENTATION_STUB:-0}" = 1 ]; then
 fi
 # Production version checks are read-only and are routed to lab status too.
 if [ "${args[0]:-}" = --version ]; then
-  exec env PATH="$HERDR_ORIGINAL_PATH" "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" status --json
+  exec env HOME="$HERDR_ORIGINAL_HOME" PATH="$HERDR_ORIGINAL_PATH" "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" status --json
 fi
-exec env PATH="$HERDR_ORIGINAL_PATH" "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" "${args[@]}"
+exec env HOME="$HERDR_ORIGINAL_HOME" PATH="$HERDR_ORIGINAL_PATH" "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" "${args[@]}"
 SH
 chmod +x "$FAKEBIN/herdr"
 export PATH="$FAKEBIN:$HERDR_ORIGINAL_PATH"
@@ -120,6 +126,10 @@ lab() {
   else
     env PATH="$HERDR_ORIGINAL_PATH" "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" "$@"
   fi
+}
+# An agent-launching control verb, isolated from this machine's host budget.
+launch_control() {
+  HOME="$AGENT_HOME" FM_RESOURCE_CONFIG='' FM_CONTROL_LAUNCH_WAIT=15 "$ROOT/bin/fm-control.sh" "$@"
 }
 if [ "${FM_PRESENTATION_STUB:-0}" = 1 ]; then
   "$FM_FIXTURE_TMUX" -L "$FM_FIXTURE_SOCKET" -f /dev/null new-session -d -s fixture
@@ -331,7 +341,7 @@ pass 'interrupted close publication recovers against the unchanged task record'
 # Recreate through the public control path, including its note contract.
 # The agent fixture is placed on PATH by the named server and the replacement
 # is checked as a process, without submitting a model prompt.
-FM_CONTROL_LAUNCH_WAIT=15 "$ROOT/bin/fm-control.sh" sample relaunch --note 'Continue the fixture after presentation retirement.' \
+launch_control sample relaunch --note 'Continue the fixture after presentation retirement.' \
   > "$PROOF/relaunch.log" 2>&1 || { cat "$PROOF/relaunch.log"; fail 'relaunch failed'; }
 [ -z "$(field sample presentation)" ] || fail 'relaunch kept closed marker'
 lab workspace get "$(field sample herdr_workspace_id)" > "$PROOF/relaunched-workspace.json"
@@ -367,7 +377,7 @@ pass 'workspace containing a foreign tab is never closed'
 # enough for the same exact, absence-proving relaunch path.
 cp "$PROOF/extra.meta.before" "$HOME_DIR/state/extra.meta"
 [ -z "$(field extra presentation)" ] || fail 'manual-close case still has a marker'
-FM_CONTROL_LAUNCH_WAIT=15 "$ROOT/bin/fm-control.sh" extra relaunch --note 'Continue after a manually closed workspace.' \
+launch_control extra relaunch --note 'Continue after a manually closed workspace.' \
   > "$PROOF/manual-relaunch.log" 2>&1 || { cat "$PROOF/manual-relaunch.log"; fail 'unmarked missing endpoint relaunch failed'; }
 lab workspace get "$(field extra herdr_workspace_id)" > "$PROOF/manual-relaunched-workspace.json"
 [ -e "$HOME_DIR/state/extra.inbox/proceeded" ] || fail 'manual-close replacement did not proceed'
@@ -394,7 +404,7 @@ awk -F= -v window="$(field live window)" -v ws="$(field live herdr_workspace_id)
 cp "$HOME_DIR/state/live.meta" "$PROOF/reused-owner.meta.before"
 lab pane process-info --pane "$(field live herdr_pane_id)" > "$PROOF/reused-owner.process.before"
 rm -f "$HOME_DIR/state/extra.inbox/proceeded"
-FM_CONTROL_LAUNCH_WAIT=15 "$ROOT/bin/fm-control.sh" extra relaunch --note 'Continue after the retired address was reused.' \
+launch_control extra relaunch --note 'Continue after the retired address was reused.' \
   > "$PROOF/reused-relaunch.log" 2>&1 || { cat "$PROOF/reused-relaunch.log"; fail 'reused endpoint relaunch failed'; }
 [ "$(field extra window)" != "$(field live window)" ] || fail 'relaunch adopted another task endpoint'
 [ -e "$HOME_DIR/state/extra.inbox/proceeded" ] || fail 'replacement at fresh endpoint did not proceed'
@@ -491,7 +501,7 @@ if lab workspace get "$parked_ws" >/dev/null 2>&1; then fail 'the stopped worker
 [ "$(git -C "$TMP_ROOT/parked" symbolic-ref HEAD)" = refs/heads/fm/parked ] || fail 'closing the tab changed the branch'
 [ "$(cat "$TMP_ROOT/parked/draft.txt")" = uncommitted ] || fail 'closing the tab lost uncommitted work'
 pass 'stopping a worker closes its tab and keeps its unlanded branch and uncommitted work'
-out=$(FM_CONTROL_LAUNCH_WAIT=15 "$ROOT/bin/fm-control.sh" parked resume 2>&1) \
+out=$(launch_control parked resume 2>&1) \
   || { printf '%s\n' "$out"; fail 'resuming the parked worker failed'; }
 case "$out" in *"resumed parked session=$uuid"*) ;; *) fail "resume did not reopen the saved conversation: $out" ;; esac
 [ -z "$(field parked presentation)" ] || fail 'resume kept the closed marker'
