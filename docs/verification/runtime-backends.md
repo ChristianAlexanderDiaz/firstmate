@@ -1967,6 +1967,31 @@ ok - a re-adopted worker loses its tab when it stops
 ```
 
 That run covers real-server sidebar removal and restoration for stopped, resumed, and relaunched workers and the one-time `--repair` pass.
+Another run of the suite on 2026-12-05, against the same Herdr version on macOS 27.0 arm64 in a named lab session that `bin/fm-herdr-lab.sh` provisioned and tore down with the default-session tripwire intact, used the suite runner:
+
+```sh
+bash bin/fm-test-run.sh --jobs 1 tests/fm-presentation-close-e2e.test.sh
+```
+
+Its relaunch results included the conflicting-record cases:
+
+```text
+ok - public relaunch restores workspace and process, preserving work and task identity
+ok - a recycled endpoint creates a fresh workspace and preserves its current live owner
+ok - conflicting records refuse relaunch despite a matching label and preserve the other worker PID and worktree
+ok - a stale record naming the same endpoint leaves its proven live owner in control
+FM_TEST_SUMMARY total=1 failed=0 skipped_gate=0 duration_ms=71941
+```
+
+The relaunch refused while another task's record named the same pane and the live process ran in that task's worktree, and the other worker's process and both records stayed unchanged:
+
+```text
+error: task live's endpoint fm-lab-presentation-54083-10173:w3:p2 is also recorded by task occupant, and the process there is not proven to run in task live's own worktree; refusing to act on a worker that may belong to another task
+error: task live's endpoint reads 'ambiguous' rather than a positively classified state; refusing to send a lifecycle command into an unattributed endpoint
+error: relaunch of live failed while stopping the old agent and its state is 'ambiguous', so it was not proven stopped; its original instructions were restored and the durable record was retained for recovery
+```
+
+The suite asserts workspace removal, restoration, and refusal through Herdr's own reads; it does not assert sidebar focus.
 
 ### Per-home and presentation topology
 

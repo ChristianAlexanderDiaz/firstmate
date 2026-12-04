@@ -765,7 +765,8 @@ Stopping a worker with `fm-control.sh exit` closes its pane the same way and lea
 Live agents, secondmates, additional panes, open boards it authored, and uncertain ownership or process reads prevent closure.
 The task's decision or PR remains visible in fleet reporting, while its intentionally absent pane no longer produces recovery alarms, and a closed pane keeps its PR merge watch running.
 Use `fm-control.sh resume` to reopen a stopped worker's saved conversation, or the normal `fm-control.sh relaunch` with a progress note, to continue in a new workspace from the same local copy.
-If Herdr has recycled its old address for another task, relaunch creates a fresh workspace and leaves the new owner untouched; an ambiguous live binding refuses control input.
+If Herdr has recycled its old address for another task, relaunch creates a fresh workspace and leaves the new owner untouched.
+An ambiguous live binding refuses every control action, relaunch included, and so does another task's record still naming the same pane unless that pane's process is proven to run in the requested task's own local copy.
 `fm-presentation-close.sh --sweep` runs the same pass on demand, waiting for a running heartbeat pass instead of skipping, and finishes by retiring the home's orphaned projections; a PC home's own watcher runs the identical pass on its heartbeat.
 A relaunched worker whose earlier tab was gone opens a projected tab bound like a fresh spawn's ([Presentation journal](#presentation-journal)), so the same pass closes it later.
 `fm-presentation-close.sh --repair [--dry-run]` is the one-time pass for plain `fm-<id>` spaces that relaunches opened before that: it closes them when the rules above allow or when no record names them and only an idle shell remains, re-adopts a live worker's space under its projected label, and prints one line per space; its header owns the exact rules.
