@@ -1,6 +1,7 @@
 {
   "schema": "fm-research-brief.v1",
   "ticket": "LIFE-1",
+  "ticket_link": "https://linear.app/example/issue/LIFE-1",
   "title": "LIFE-1: is the short review working",
   "answer": "Yes, reviews now open on 120 words, and nobody has asked for the long form back.",
   "words": {"quote": "did the shorter review actually help or is it just shorter", "from": "You, on Nov 20"},

@@ -688,6 +688,7 @@ fi
 BOARD_INSTRUCTIONS="Board required: $NEEDS_BOARD
 
 Before putting any question on a board, read the project vision document and the full task ticket, including its recorded decisions. Ask only about forks those sources leave open; do not ask again about settled choices.
+Every board you show opens on its ticket line, the ticket id and a few words of its title linked to the ticket: bin/fm-plan-board.sh writes it, and a board you make by hand carries the same line at its top.
 While your board is open, stay available in this same session and answer its feedback within a minute. Do not exit or treat an unanswered board as completed work.
 New decision boards use the builder's two-round policy and requires_explicit flags; follow bin/fm-plan-board.sh --help, mark destructive, irreversible, security-sensitive and merge picks, and conclude when the adapter reports all picks answered or settled.
 When the plan is accepted, end its session with bin/fm-procevent-lavish.sh finish <artifact.html> --for $ID, read and acknowledge the terminal round, and conclude the review before reporting completion. A session ended by the user follows the same terminal acknowledgement path."

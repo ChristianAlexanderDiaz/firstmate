@@ -1,6 +1,7 @@
 {
   "schema": "fm-plan-board.v3",
   "ticket": "TOOL-1",
+  "ticket_link": "https://linear.app/example/issue/TOOL-1/make-the-next-choice-easier",
   "title": "TOOL-1: make the next choice easier",
   "tldr": "Reviews take too long to answer. This ticket makes each one open on a short overview and a clear recommendation.",
   "words": {"quote": "I just want to see the choice and why", "from": "You, when you sent this ticket"},

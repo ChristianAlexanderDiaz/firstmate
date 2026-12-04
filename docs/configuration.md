@@ -2468,7 +2468,8 @@ Local board reminders use the existing supervision cycle and captured results; [
 An unanswered board receives a recap-or-close reminder every two days, measured from registration or the latest captured answer.
 New decision boards settle unanswered ordinary picks to their recommendations after two answer submissions, and display and record those choices.
 Protected destructive, irreversible, security-sensitive and merge picks continue waiting for an explicit option selection.
-The builder's [payload and round-policy reference](../bin/fm-plan-board.sh) owns the flags and configurable limit; existing unmarked boards and fleet boards are unchanged.
+Every board the builder makes opens on its ticket line, the ticket id and a few words of its title linked to the ticket, and a payload without its ticket and the ticket's web address is refused; the bearings fleet board is the one board without a ticket line.
+The builder's [payload and round-policy reference](../bin/fm-plan-board.sh) owns the payload, the flags and configurable limit; existing unmarked boards and fleet boards are unchanged.
 
 Board authors remain resident until their registered review is concluded, including between feedback rounds and while a terminal result awaits acknowledgement.
 Exit, captain-wait parking, and cleanup refuse while that author still owns a registered board.

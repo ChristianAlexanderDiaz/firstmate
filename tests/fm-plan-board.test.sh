@@ -63,6 +63,9 @@ class Inspect(HTMLParser):
         self.text = []
         self.title = ''
         self.heading = ''
+        self.links = []
+        self.linked = ''
+        self.opening = None
         self.stack = []
         self.unshown = []
         self.labelled = []
@@ -70,6 +73,8 @@ class Inspect(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         self.tags.append((tag, attrs))
+        if tag == 'a' and any(name == 'h1' for name, _ in self.stack):
+            self.links.append(attrs)
         if tag not in self.voids:
             self.stack.append((tag, attrs))
 
@@ -79,10 +84,15 @@ class Inspect(HTMLParser):
 
     def handle_data(self, text):
         self.text.append(text)
-        if any(tag == 'title' for tag, _ in self.stack) and not any(tag == 'body' for tag, _ in self.stack):
+        names = [tag for tag, _ in self.stack]
+        if 'title' in names and 'body' not in names:
             self.title += text
-        if any(tag == 'h1' for tag, _ in self.stack):
+        if 'h1' in names:
             self.heading += text
+            if 'a' in names:
+                self.linked += text
+        if self.opening is None and 'body' in names and text.strip() and not {'script', 'style'} & set(names):
+            self.opening = text  # the first words the page shows
         if any('hidden' in attrs for _, attrs in self.stack):
             self.unshown.append(text)
         if any(tag == 'label' for tag, _ in self.stack):
@@ -99,26 +109,65 @@ def inspect():
     return parsed
 
 
+def ticketed(base, ticket, title, link=None):
+    """The base payload for another ticket: its id, its ticket line and the web address of that ticket."""
+    return changed(lambda d: d.update(ticket=ticket, title=title,
+                                      ticket_link=link or 'https://linear.app/example/issue/' + ticket), base)
+
+
+def linked_to(link):
+    """Point the payload's ticket link somewhere else, or leave it out when link is None."""
+    return lambda d: d.pop('ticket_link') if link is None else d.update(ticket_link=link)
+
+
 for base in (sample, research):
     for ticket in ('BOWL-398', 'LC-12', 'TOOL-91', 'LIFE-58'):
         title = ticket + ' · deploy safety'
-        build(changed(lambda d: d.update(ticket=ticket, title=title), base))
+        link = 'https://linear.app/example/issue/' + ticket + '/deploy-safety'
+        build(ticketed(base, ticket, title, link))
         parsed = inspect()
         assert parsed.title == title, parsed.title
         assert parsed.heading == title, parsed.heading
+        # The whole ticket line is one link to the ticket, and the page opens on it.
+        assert [attrs['href'] for attrs in parsed.links] == [link], parsed.links
+        assert parsed.links[0].get('target') == '_blank' and parsed.links[0].get('rel') == 'noopener'
+        assert parsed.linked == title, parsed.linked
+        assert parsed.opening == ticket, parsed.opening
         run(['lint', board])
     previous = board.read_text()
+    with_ticket = ticketed(base, 'BOWL-398', 'BOWL-398 · deploy safety')
+    for mutate, expected in [
+        (lambda d: d.pop('ticket'), 'ticket: an id such as TOOL-112 is required'),
+        (lambda d: d.update(ticket=''), 'ticket: an id such as TOOL-112 is required'),
+        (lambda d: d.update(ticket=None), 'ticket: an id such as TOOL-112 is required'),
+        (lambda d: d.update(ticket='OTHER-398'), 'ticket: an id such as TOOL-112 is required'),
+    ] + [(linked_to(link), 'ticket_link: the web address of BOWL-398 is required') for link in (
+        None, '', ['https://linear.app/example/issue/BOWL-398'], 'linear.app/example/issue/BOWL-398',
+        'http://linear.app/example/issue/BOWL-398', 'https:///issue/BOWL-398',
+        'https://linear.app/example/issue/BOWL-399', 'https://linear.app/example/issue/BOWL-3980',
+        'https://linear.app/example/issue/BOWL-398x', 'https://linear.app/example/issue/bowl-398',
+        'https://linear.app/example/issue?id=BOWL-398', 'https://linear.app/example/issue#BOWL-398',
+        'https://linear.app/example/issue/BOWL-398 x', 'https://linear.app/example/issue/BOWL-398"onclick="x',
+        'https://linear.app/example/issue/BOWL-398<b>', 'https://[linear.app/example/issue/BOWL-398')]:
+        build(changed(mutate, with_ticket), expected)
+        assert board.read_text() == previous
     for title in ('deploy safety', 'Plan review', 'review BOWL-398', 'BOWL-', 'BOWL-x',
                   'BOWL-398suffix', 'BOWL-3980suffix', 'BOWL-1234567 · deploy safety',
                   'bowl-398 · deploy safety', ' BOWL-398 · deploy safety',
                   'OTHER-398 · deploy safety', 'TOO-398 · deploy safety'):
-        build(changed(lambda d: d.update(ticket='BOWL-398', title=title), base),
-              'title: must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id')
+        build(ticketed(base, 'BOWL-398', title), 'title: must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id')
         assert board.read_text() == previous
-    build(changed(lambda d: d.update(ticket='BOWL-398', title='BOWL-399 · deploy safety'), base),
-          'title: ticket id must match ticket')
+    for title, count in (('BOWL-398', 0), ('BOWL-398 ·', 0), ('BOWL-398: ', 0),
+                         ('BOWL-398 · ' + ' '.join(['safe'] * 9), 9)):
+        build(ticketed(base, 'BOWL-398', title),
+              'title: must name its ticket in a few words after the id, 1 to 8; it has %d' % count)
+        assert board.read_text() == previous
+    build(ticketed(base, 'BOWL-398', 'BOWL-399 · deploy safety'), 'title: ticket id must match ticket')
     assert board.read_text() == previous
-print('ok - both formats use the exact ticket-prefixed title and refuse missing, invalid or mismatched ids without replacing the board')
+    build(ticketed(base, 'BOWL-398', 'BOWL-398 · ' + ' '.join(['safe'] * 8)))
+    build(ticketed(base, 'BOWL-398', 'BOWL-398: safe'))
+print('ok - both formats open on the ticket line, the id and a few words linked to the ticket, and refuse a missing, '
+      'invalid or mismatched ticket or link without replacing the board')
 
 build(sample)
 original = board.read_text()
@@ -169,8 +218,10 @@ for option in plan['questions'][0]['options']:
     assert option['detail'] not in parsed.labelled
 print('ok - option words sit outside the pick control so a note can land on them')
 
-for key in ('schema', 'ticket', 'title', 'tldr', 'plans', 'builder_detail'):
+for key in ('schema', 'title', 'tldr', 'plans', 'builder_detail'):
     build(changed(lambda d: d.pop(key)), 'missing or unexpected fields')
+build(changed(lambda d: d.pop('ticket')), 'ticket: an id such as TOOL-112 is required')
+build(changed(lambda d: d.pop('ticket_link')), 'ticket_link: the web address of TOOL-1 is required')
 for key in plan:
     build(changed(lambda d: d['plans'][0].pop(key)), 'missing or unexpected fields')
 for key in ('key', 'question', 'options', 'recommended', 'why'):
@@ -437,6 +488,23 @@ for content, expected in [
     (original.replace('<title>TOOL-1: ', '<title>'), 'page title must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id'),
     (original.replace('<title>TOOL-1:', '<title>OTHER-1:'), 'page title must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id'),
     (original.replace('<span class="bd-id">TOOL-1</span>', '<span class="bd-id">TOOL-2</span>'), 'heading must repeat the page title'),
+    (re.sub(r'<title>TOOL-1: [^<]*', '<title>TOOL-1: ', original),
+     'page title must name its ticket in a few words after the id, 1 to 8; it has 0'),
+    (re.sub(r'<title>TOOL-1: [^<]*', '<title>TOOL-1: ' + 'safe ' * 9, original),
+     'page title must name its ticket in a few words after the id, 1 to 8; it has 9'),
+    (re.sub(r'<a class="bd-ticket"[^>]*>', '', original).replace('</a></h1>', '</h1>'),
+     'the board must open on its ticket line'),
+    (original.replace('</span>: make the next choice easier</a></h1>', '</span></a>: make the next choice easier</h1>'),
+     'the board must open on its ticket line'),
+    (original.replace('<a class="bd-ticket"', '<a href="https://linear.app/example/issue/TOOL-1"></a><a class="bd-ticket"'),
+     'the board must open on its ticket line'),
+    (original.replace('<header class="bd-head">', '<header class="bd-head"><p>Read this first.</p>'),
+     'the board must open on its ticket line'),
+    (original.replace(sample['ticket_link'], 'https://linear.app/example/issue/TOOL-2'),
+     'the heading must link to the web address of TOOL-1'),
+    (original.replace(sample['ticket_link'], 'http://linear.app/example/issue/TOOL-1'),
+     'the heading must link to the web address of TOOL-1'),
+    (original.replace(' href="' + sample['ticket_link'] + '"', ''), 'the heading must link to the web address of TOOL-1'),
     (original.replace('id="builder-detail"', 'id="builder-detail" open'), 'must start collapsed'),
     (original.replace(sample['tldr'], 'Review the JSON.'), 'code words above the fold'),
     (original.replace(sample['tldr'], '<code>value</code>'), 'code markup above the fold'),
@@ -499,7 +567,8 @@ kinds = [attrs['class'].split()[1] for attrs in parsed.having('li') if 'id' in a
 assert kinds == ['rb-fact'] * 3 + ['rb-guess'] + ['rb-gap'] * 2 + ['rb-date'] * 2
 for fact in research['found']:
     assert fact['claim'] in parsed.text and fact['source'] in parsed.text
-assert [attrs['href'] for attrs in parsed.having('a')] == ['https://example.com/reviews/nov-19']
+# The ticket line comes first, then the one source that gives a link.
+assert [attrs['href'] for attrs in parsed.having('a')] == [research['ticket_link'], 'https://example.com/reviews/nov-19']
 assert 'Before' in parsed.text and 'After' in parsed.text and parsed.text.count('Source') == 3
 assert research['watch'][0]['when'] in parsed.text and research['unverified'][0]['why'] in parsed.text
 assert len(parsed.having('svg', **{'class': 'bd-art'})) == 1
@@ -733,6 +802,7 @@ build(sample)
 data = copy.deepcopy(sample)
 data['ticket'] = 'TOOL-2'
 data['title'] = 'TOOL-2: make the next choice easier'
+data['ticket_link'] = 'https://linear.app/example/issue/TOOL-2'
 build(data)
 apply('ordinary', one)
 assert len(record('ordinary')['rounds']) == 1 and 'rollout' not in record('ordinary')['answers']

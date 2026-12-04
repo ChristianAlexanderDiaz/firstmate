@@ -17,8 +17,16 @@
 #   fm-plan-board.v3      a decision board: a plan and the picks it waits on.
 #   fm-research-brief.v1  a research brief: what a research run found.
 #
+# THE TICKET LINE. Every board opens on its ticket: the id and a few words of
+# its title, linked to the ticket, such as "BOWL-333 · Show who the host is",
+# with an arrow that opens the ticket. It is the page title and the heading,
+# the first words on the page, on both formats. A payload with no ticket, or
+# no link to it, is refused. A board made by hand opens on the same line. The
+# fleet board of bin/fm-bearings-board.sh spans every ticket, so it is the one
+# board without a ticket line.
+#
 # THE DECISION BOARD reads at a fifth-grade level from start to finish. Top to
-# bottom on the left: the ticket-prefixed title, the TL;DR, one line of what could go
+# bottom on the left: the ticket line, the TL;DR, one line of what could go
 # wrong, his words, one picture, "If you say go" as a plain list of what
 # changes for him, what it touches and will not do, risk, undo, done-when and
 # proof, what is already decided, and a closed builder detail. The questions
@@ -27,6 +35,7 @@
 #
 # Payload (text is plain, never HTML; fields marked optional may be left out):
 #   {"schema":"fm-plan-board.v3", "ticket":"TOOL-112", "title":"TOOL-112 · what one task costs",
+#    "ticket_link":"https://linear.app/acme/issue/TOOL-112",
 #    "tldr":"The ticket at a glance: what it is and where it stands.",
 #    "words":{"quote":"his own words", "from":"You, when you sent it"},   optional
 #    "picture":{"caption":"What one task costs", "file":"picture.svg",    optional
@@ -77,7 +86,7 @@
 # becomes "Which direction?", the cards sit side by side, a pick swaps the whole
 # plan, and the later questions are that plan's own. At most one is recommended.
 #
-# THE RESEARCH BRIEF, top to bottom: the ticket-prefixed title, the answer in one plain
+# THE RESEARCH BRIEF, top to bottom: the ticket line, the answer in one plain
 # line, his question in his words, one picture of the key finding, what we
 # found, what we expect, what we could not check and how sure we are, what to
 # watch next, and closed notes and sources. There is no question column: his
@@ -89,6 +98,7 @@
 #
 # Payload:
 #   {"schema":"fm-research-brief.v1", "ticket":"LIFE-58", "title":"LIFE-58 · card price after the news",
+#    "ticket_link":"https://linear.app/acme/issue/LIFE-58",
 #    "answer":"The one-line answer to his question.",
 #    "words":{"quote":"his question, in his words", "from":"You, on Nov 26"},
 #    "picture":{...},                                 optional, same as above
@@ -143,10 +153,11 @@
 # found, up to 6 expect, 1-8 unverified, up to 8 watch. Keys and values are
 # 1-128 ASCII letters, digits, dots, underscores or dashes; question keys
 # direction, go and defaults and option value reconcile are reserved. ticket is
-# an id such as TOOL-112. title is the full page title, used unchanged for the
-# document title and heading. It must start with the same ticket id, using
-# TOOL-, BOWL-, LC- or LIFE- and 1-6 digits, followed by whitespace, a colon,
-# a middle dot or the end of the title. Every text field is nonblank.
+# the id, TOOL-, BOWL-, LC- or LIFE- and 1-6 digits, such as TOOL-112.
+# ticket_link is the ticket's https web address, whose path names that id as a
+# whole part. title is the ticket line, used unchanged for the document title
+# and heading: the same id, then whitespace, a colon or a middle dot, then 1 to
+# 8 words of the ticket's title. Every text field is nonblank.
 #
 # Plain words. A decision board holds every word it shows, outside a footnote,
 # his quoted words and builder_detail, to three rules. None of PR, PRs, CI, API,
@@ -191,8 +202,10 @@
 # on any words, option tiles included, because only the small pick control is a
 # native input.
 #
-# Pre-show lint requires a ticket-prefixed page title and matching heading, the
-# title section as the first block, exactly one closed detail disclosure, and
+# Pre-show lint requires the ticket line: a page title of that shape and a
+# heading that repeats it as the first words on the page, linked to the web
+# address of that ticket. It also requires the title section as the first
+# block, exactly one closed detail disclosure, and
 # at most one picture: one svg inside the fixed frame that passes every picture
 # rule above, with no image or embed anywhere else on the page. It rejects, in
 # text that is visible when the board opens, code/pre tags, backticks, flags,
@@ -223,6 +236,7 @@ import re
 import stat
 import sys
 import tempfile
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
@@ -231,6 +245,7 @@ from fm_board_rounds import embedded, json_text, policy, validate_policy
 
 TICKET = r'(?:TOOL|BOWL|LC|LIFE)-[0-9]{1,6}'
 TITLE_TICKET = TICKET + r'(?=$|[\s:·])'
+TITLE_WORDS = 8
 FRAME_RULE = '.bd-frame { height: 216px;'
 WIDE, TALL = 640, 216
 VIEWBOX = '0 0 %d %d' % (WIDE, TALL)
@@ -322,6 +337,27 @@ def simple(value, label, one_sentence=True, most=24):
 def footnote(value, label):
     text(value, label)
     require(len(re.findall(WORD, value)) <= 60, f'{label}: a footnote is at most 60 words; the rest belongs in builder_detail')
+
+
+def ticket_line(title, label):
+    """The ticket id a ticket line opens with. The line is that id and a few words of the ticket's title."""
+    titled = re.match(TITLE_TICKET, title)
+    require(titled, label + ' must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id')
+    count = len(re.findall(WORD, title[titled.end():]))
+    require(1 <= count <= TITLE_WORDS,
+            f'{label} must name its ticket in a few words after the id, 1 to {TITLE_WORDS}; it has {count}')
+    return titled.group()
+
+
+def ticket_link(link, ticket):
+    """True when link is the ticket's own web address: https, with the ticket id as a whole part of its path."""
+    if not isinstance(link, str) or not re.fullmatch(r'https://[^\s"\'<>\\]+', link):
+        return False
+    try:
+        parts = urlsplit(link)
+    except ValueError:
+        return False
+    return bool(parts.netloc) and ticket in parts.path.split('/')
 
 
 def validate_question(question, decision=True):
@@ -531,7 +567,8 @@ def validate_picture(picture, base, decision):
 
 
 def validate_plan_board(data, base):
-    fields(data, 'schema ticket title tldr plans builder_detail', 'payload', 'words picture defaults direction_requires_explicit')
+    fields(data, 'schema ticket ticket_link title tldr plans builder_detail', 'payload',
+           'words picture defaults direction_requires_explicit')
     simple(data['title'], 'title', one_sentence=False)
     simple(data['tldr'], 'tldr', one_sentence=False, most=60)
     require('say go' not in data['tldr'].lower(), 'plain words: tldr is the ticket at a glance, not the plan')
@@ -570,7 +607,7 @@ def listed(data, key, low, high, label=None):
 
 
 def validate_research(data, base):
-    fields(data, 'schema ticket title answer words found sure unverified builder_detail', 'payload',
+    fields(data, 'schema ticket ticket_link title answer words found sure unverified builder_detail', 'payload',
            'picture expect watch questions')
     plain(data['answer'], 'answer')
     validate_words(data['words'])
@@ -615,14 +652,15 @@ def validate(data, base):
             'fm-plan-board.v2 is retired: write the payload as fm-plan-board.v3, a plain list of changes and '
             'yes-or-no questions with footnotes (see --help)')
     require(data['schema'] in FORMATS, 'unsupported schema')
+    # The ticket comes first: a board that does not name and link its ticket is refused before anything else.
+    ticket = data.get('ticket')
+    require(isinstance(ticket, str) and re.fullmatch(TICKET, ticket), 'ticket: an id such as TOOL-112 is required')
+    require(ticket_link(data.get('ticket_link'), ticket),
+            f'ticket_link: the web address of {ticket} is required, such as https://linear.app/acme/issue/{ticket}')
     FORMATS[data['schema']][0](data, base)
-    text(data['ticket'], 'ticket')
-    require(re.fullmatch(TICKET, data['ticket']), 'ticket: an id such as TOOL-112 is required')
     for key in ('title', 'builder_detail'):
         text(data[key], key)
-    titled = re.match(TITLE_TICKET, data['title'])
-    require(titled, 'title: must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id')
-    require(titled.group() == data['ticket'], 'title: ticket id must match ticket')
+    require(ticket_line(data['title'], 'title:') == ticket, 'title: ticket id must match ticket')
     return validate_picture(data['picture'], base, data['schema'] == DECISION) if 'picture' in data else None
 
 
@@ -639,6 +677,9 @@ class BoardLint(HTMLParser):
         self.tldr = 0
         self.title = ''
         self.heading = []
+        self.links = []
+        self.linked = []
+        self.opens = False
         self.figures = 0
         self.frames = 0
         self.arts = 0
@@ -674,6 +715,8 @@ class BoardLint(HTMLParser):
             self.builder += 1
         if attrs.get('id') == 'tldr':
             self.tldr += 1
+        if tag == 'a' and self.inside('h1'):
+            self.links.append(attrs.get('href') or '')
         if tag == 'main' and 'data-board' in attrs:
             self.kind = attrs['data-board']
         if tag == 'figure':
@@ -713,9 +756,13 @@ class BoardLint(HTMLParser):
             self.style.append(value)
         if self.inside('h1'):
             self.heading.append(value)
+            if self.inside('a'):
+                self.linked.append(value)
         if self.inside('body') and not self.hidden() and value.strip():
             if self.first is None:
                 self.first = ('text', None)
+            if not self.visible:
+                self.opens = self.inside('h1') and self.inside('a')
             self.visible.append(value)
             if not self.within('bd-foot'):
                 self.unfooted.append(value)
@@ -732,10 +779,12 @@ def lint(board):
     parser.close()
     require(not parser.stack, 'unclosed board HTML')
     require(parser.first == ('section', 'tldr') and parser.tldr == 1, 'the title section must be the first block')
-    titled = re.match(TITLE_TICKET, parser.title)
-    require(titled, 'page title must start with a TOOL-, BOWL-, LC-, or LIFE- ticket id')
-    require(' '.join(''.join(parser.heading).split()) == ' '.join(parser.title.split()),
-            'the heading must repeat the page title')
+    ticket = ticket_line(parser.title, 'page title')
+    heading = ' '.join(''.join(parser.heading).split())
+    require(heading == ' '.join(parser.title.split()), 'the heading must repeat the page title')
+    require(len(parser.links) == 1 and ' '.join(''.join(parser.linked).split()) == heading and parser.opens,
+            'the board must open on its ticket line: the heading, linked as a whole to its ticket')
+    require(ticket_link(parser.links[0], ticket), 'the heading must link to the web address of ' + ticket)
     require(parser.builder == 1, 'one collapsed builder detail is required')
     require(parser.figures <= 1 and parser.frames == parser.figures == parser.arts,
             'one picture at most: one svg inside the fixed frame')
@@ -892,8 +941,10 @@ def directions_html(plans):
 
 
 def head_html(data):
-    return '<h1 class="bd-title"><span class="bd-id">%s</span>%s</h1>' % (
-        esc(data['ticket']), esc(data['title'][len(data['ticket']):]))
+    """The ticket line: the id and a few words of the ticket's title, linked as a whole to the ticket."""
+    return ('<h1 class="bd-title"><a class="bd-ticket" href="%s" target="_blank" rel="noopener">'
+            '<span class="bd-id">%s</span>%s</a></h1>'
+            % (esc(data['ticket_link']), esc(data['ticket']), esc(data['title'][len(data['ticket']):])))
 
 
 def words_html(words):
