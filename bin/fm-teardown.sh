@@ -41,6 +41,9 @@
 # lift the deferral (it authorizes discarding unlanded WORK, never the
 # captain's question), and bin/fm-captain-hold.sh answer stays the only act
 # that closes the call.
+# Without --force, a ship also REFUSES while its Steps left after merge
+# declaration lists steps or cannot be read (bin/fm-merge-steps-lib.sh), since
+# landed code is not a finished ticket.
 # REFUSES if the worktree holds work that has not LANDED, because cleanup
 # hard-resets/removes the worktree and kills its processes. Work has landed when it is
 # reachable from any remote-tracking branch (a fork counts as a remote, so
@@ -1207,6 +1210,19 @@ ORCA_PATH_MATCH_VERIFIED=0
 CLEANUP_RECOVERY=$TEARDOWN_CLEANUP_RECOVERY
 
 KIND=$TEARDOWN_META_KIND
+# A landed branch is not proof that its ticket is finished.
+if [ "$KIND" = ship ] && [ "$FORCE" != --force ]; then
+  # shellcheck source=bin/fm-merge-steps-lib.sh
+  . "$SCRIPT_DIR/fm-merge-steps-lib.sh"
+  if ! fm_merge_steps_read "$DATA" "$ID"; then
+    echo "REFUSED: task $ID has an unreadable Steps left after merge declaration in $DATA/$ID/brief.md; fix it before cleanup; nothing was changed" >&2
+    exit 1
+  fi
+  if [ "$FM_MERGE_STEPS_COUNT" -gt 0 ]; then
+    echo "REFUSED: task $ID still lists steps left after merge in $DATA/$ID/brief.md; clear each step once it is verified done, or the whole list when the ship will not merge, before cleanup; nothing was changed" >&2
+    exit 1
+  fi
+fi
 TEARDOWN_POOL_SLOT_LOST=0
 EXPECTED_TREEHOUSE_PROJECT_LOCK=
 if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ] \

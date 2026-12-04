@@ -476,6 +476,17 @@ fm_dod_block() {  # <mode> <task-id> [branch] [<forge>] [<base>] [<consent>]
     nm_base="This task's base branch is \`$base\`, not the repository default: pass \`--base-branch $base_q\` on every \`no-mistakes axi run\` that starts a run, so the pipeline rebases onto, opens its PR against, and watches CI for that branch.
 "
   fi
+  # Shared with promoted scouts; bin/fm-brief.sh owns this ready-note contract.
+  cat <<EOF
+# Merge completion
+Keep the \`## Steps left after merge\` section below current in \`data/$id/brief.md\` under the owning firstmate home, as the work changes.
+List each step still needed after merge on its own \`- \` line, such as setup, secrets, an infrastructure apply, or work in another environment, naming its owner when known.
+Leave the section empty only when the ticket will be done at merge, and never write "None" there.
+Before reporting ready, copy the section into \`data/$id/ready.md\` there, alongside your change summary and your PR URL or local branch.
+
+## Steps left after merge
+
+EOF
   case "$mode:$forge" in
     direct-PR:gerrit)
       cat <<EOF

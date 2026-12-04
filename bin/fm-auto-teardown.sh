@@ -25,6 +25,8 @@
 # teardown's landed-work test then decides whether its copy still holds work.
 # Its refusals print "kept: <reason>" (needs the captain) or "waiting:
 # <reason>" (passes on its own), and --eligible prints which proof applied.
+# Under either proof, a ship whose Steps left after merge declaration
+# (bin/fm-merge-steps-lib.sh) still lists steps or cannot be read is kept.
 # All kinds require an idle or exited harness (a closed presentation proves the
 # exit) and no unhandled steering inbox records; active runs, resumed work, and
 # open status decisions remain ineligible.
@@ -60,6 +62,8 @@ if [ "${1:-}" = --sweep ] && [ "$#" -eq 1 ]; then SWEEP=1; fi
 . "$SCRIPT_DIR/fm-classify-lib.sh"
 # shellcheck source=bin/fm-dod-lib.sh
 . "$SCRIPT_DIR/fm-dod-lib.sh"
+# shellcheck source=bin/fm-merge-steps-lib.sh
+. "$SCRIPT_DIR/fm-merge-steps-lib.sh"
 if [ "$CHECK_ONLY" -eq 1 ]; then
   [ "$#" -eq 2 ] && [ -n "$2" ] || exit 2
 else
@@ -130,13 +134,25 @@ refuse() {  # <reason>; the caller returns 1 after it
   [ "$COMPLETION" != ticket-closed ] || REASON=$1
 }
 eligible() {
-  local meta=$1 id=$2 kind mode project branch default ref current inbox record activity hold
+  local meta=$1 id=$2 kind mode project branch default ref current inbox record activity hold steps
   COMPLETE=0
   COMPLETION=normal
   REASON=
   if grep -qx 'keep_open=1' "$meta"; then
     if ticket_closed "$meta" "$id"; then COMPLETION=ticket-closed; fi
     refuse 'kept: kept open on purpose (keep_open=1)'
+    return 1
+  fi
+  # A landed ship is not a finished ticket while steps remain after merge.
+  steps='kept: steps left after merge'
+  if fm_merge_steps_read "$DATA" "$id" 2>/dev/null; then
+    [ "$FM_MERGE_STEPS_COUNT" -gt 0 ] || steps=
+  else
+    steps='kept: its steps left after merge cannot be read'
+  fi
+  if [ -n "$steps" ]; then
+    if ticket_closed "$meta" "$id"; then COMPLETION=ticket-closed; fi
+    refuse "$steps"
     return 1
   fi
   current=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \

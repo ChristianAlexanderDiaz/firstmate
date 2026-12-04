@@ -175,6 +175,8 @@
 # away-record read, or a captain hold.
 #
 # Usage: fm-pr-merge.sh <task-id> <pr-url> [--attended-override] [--allow-red <check-name>] [--allow-missing <check-name>] [--allow-no-pipeline] [-- <extra forge merge args>]
+# Prints the completion prompt from bin/fm-merge-steps-lib.sh before merging;
+# a malformed remaining-step declaration refuses before any forge command.
 #
 # On GitLab, this script confirms the MR is actually merged before reporting it;
 # an auto-merge-queued or unconfirmed request leaves the poll armed and records
@@ -211,6 +213,7 @@ if ! fm_pr_task_id_valid "$ID" || ! fm_pr_url_parse "$RAW_URL"; then
   exit 2
 fi
 URL=$FM_PR_URL
+fm_merge_steps_prompt "${FM_DATA_OVERRIDE:-$FM_HOME/data}" "$ID" || exit 1
 PROVIDER=$FM_PR_PROVIDER
 PR_HOST=$FM_PR_HOST
 PR_PATH=$FM_PR_PATH

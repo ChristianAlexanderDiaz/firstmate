@@ -106,6 +106,7 @@ Compose the payload from the same snapshot with the same ranking judgment as the
 - Compose exactly one decision card per task id. When one task carries multiple questions, consolidate all of them and their options into that card; never emit duplicate cards with the same task-id key.
 - Decision cards carry agent-authored copy: a short noun-phrase title, one-line `about` and `decide` context rows, and option labels with hints, with the recommended option marked.
 - Card `type` (decision, merge, credential) is your composing judgment from the row's content; no backlog field types a card for you.
+- Every merge call, in chat or on a card, uses the completion prompt and remaining-step list from `ship-landing`; read it from the owning task before composing the card, including a secondmate task through its routed report.
 - When the card's task is a captain-gated WORK item (the answer should free it to proceed rather than complete it), set the card's `close: "release"` so the answer lifts the hold instead of closing the task; question-shaped items omit it.
 - A Charted Next row's optional `kind` separates work from alarms: omit it (or set `"queued"`) for real queued work, and set `"warning"` on every action-free fleet-integrity notice - the `(main-inventory)` gate, the `(return-catchup)` gate, an unavailable secondmate home, and an inventory-mismatch repair notice. The board badges a warning row `needs repair` instead of `waiting` and leaves it out of the Charted Next count, so those rows never read as dispatchable queued work.
 - `charted_more` counts omitted queued rows only, while `charted_warning_more` counts omitted warning rows only; keep both counts separate whenever the board payload truncates Charted Next.
@@ -146,7 +147,7 @@ Echo every action taken in chat so the board and chat never diverge silently.
 
 ### The merge-click ruling (captain-decided)
 
-A board "Merge now" answer IS the captain's explicit merge word for that one exact PR; ask no second confirmation.
+A board answer with value `merge` IS the captain's explicit merge word for that one exact PR; ask no second confirmation.
 The safeguards are mandatory, not optional: resolve the PR from the task's own `state/<task-id>.meta` `pr=` record, never from board bytes; compare it with the card's recorded PR and refuse a changed PR; re-verify at wake time that the PR is still open and CI-green; refuse and report a red PR rather than merging it; merge only through `bin/fm-pr-merge.sh`; and echo every merge in chat with the full PR URL.
 If the task is held for this merge call, record the exact `merge` answer through `bin/fm-captain-hold.sh answer <task-id> --decision-file <file> --release` before invoking the merge and proceed only when that release succeeds.
 A merge card on a task with no captain hold needs no synthetic hold; only its confirmed landing completes the board pick.

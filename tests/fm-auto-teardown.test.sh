@@ -89,6 +89,21 @@ neighbor() {
 neighbor_retained() { [ -f "$CASE/state/task-b.meta" ] && [ -d "$CASE/neighbor-wt" ] || fail 'unacknowledged neighbor was removed'; }
 
 # Eligibility-only regressions never invoke teardown or a runtime lifecycle.
+make_case remaining-steps
+printf '## Steps left after merge\n- Finish dev setup.\n' > "$CASE/data/task-a/brief.md"
+OUT=$(in_home "$ROOT/bin/fm-merge-local.sh" task-a 2>&1)
+assert_contains "$OUT" 'merge, 1 step left' 'local landing states remaining work'
+assert_contains "$(cat "$CASE/data/task-a/post-merge.md")" '- Finish dev setup.' 'manual backlog still retains next stage'
+if in_home "$ROOT/bin/fm-auto-teardown.sh" --eligible task-a auto-teardown-test; then fail 'unfinished ticket became eligible for cleanup'; fi
+rc=0
+in_home "$ROOT/bin/fm-teardown.sh" task-a > "$CASE/refusal" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail 'ordinary cleanup discarded next stage'
+assert_contains "$(cat "$CASE/refusal")" 'steps left after merge' 'cleanup names unfinished work'
+retained
+printf '## Steps left after merge\n\n' > "$CASE/data/task-a/brief.md"
+in_home "$ROOT/bin/fm-auto-teardown.sh" --eligible task-a auto-teardown-test || fail 'finished next stage could not be cleaned up'
+pass 'landing retains unfinished ticket until remaining steps are cleared'
+
 make_case resolved-completion
 land
 printf 'resolved [key=review]: recorded\nresolved: acknowledged\n' >> "$CASE/state/task-a.status"
@@ -657,6 +672,20 @@ retained
 git -C "$CASE/wt" cat-file -e "$(git -C "$CASE/wt" rev-parse fm/task-a):change" || fail 'the unlanded commit was lost'
 [ -f "$CASE/state/task-a.auto-teardown-retry" ] || fail 'the refused closed-ticket cleanup was not remembered'
 pass 'a closed ticket never removes a copy that holds unlanded work'
+
+make_case ticket-closed-steps-left
+land
+printf 'working: finishing the next stage\n' > "$CASE/state/task-a.status"
+ticket_record 'done'
+printf '## Steps left after merge\n- Apply production infrastructure.\n' > "$CASE/data/task-a/brief.md"
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a kept: steps left after merge' 'a closed ticket hid steps left after merge'
+[ ! -e "$CASE/state/task-a.auto-teardown-retry" ] || fail 'listed steps were remembered as finished work'
+printf '## Steps left after merge\nUnstructured work remains.\n' > "$CASE/data/task-a/brief.md"
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a kept: its steps left after merge cannot be read' 'an unreadable declaration was not named'
+retained
+pass 'a closed ticket never cleans up a ship whose steps left after merge remain'
 
 if command -v tasks-axi >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
   # The heartbeat check end to end: Linear reads the ticket closed, and the

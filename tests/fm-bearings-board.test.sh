@@ -939,6 +939,15 @@ completion_capture() {  # <home> <sequence> <key> <selection> [generation]
   printf '%s\n' "$result"
 }
 
+# Record the merge outcome of task `ship`, carrying one captured board pick.
+completion_merge_report() {  # <home> <capture> <pr-url> <origin> <pick-key>
+  PATH="$1/fakebin:$PATH" FM_HOME="$1" FM_STATE_OVERRIDE="$1/state" \
+    LAVISH_FAKE_STATE="$1/lavish-state" LAVISH_AXI_STATE_DIR="$1/lavish-state" \
+    FM_BOARD_PICK_RESULT="$2" FM_BOARD_PICK_KEY="$5" \
+    bash -c '. "$1/bin/fm-merge-outcome-lib.sh"; fm_merge_outcome_report "$2" "$2/state" ship "$3" "$4" attended' \
+    _ "$ROOT" "$1" "$3" "$4" 2>&1
+}
+
 # A stub tmux that lets fm-send deliver to a task's durable inbox and ring it.
 send_stubs() {  # <home> -> echoes the stub directory
   local dir="$1/sendbin"
@@ -1098,11 +1107,7 @@ test_confirmed_merge_completes_without_a_hold() {
   expect_refused "$home" 'no confirmed landing' picked "$result" merge.ship
 
   merge_report() {  # <origin> <pick-key>
-    PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
-      LAVISH_FAKE_STATE="$home/lavish-state" LAVISH_AXI_STATE_DIR="$home/lavish-state" \
-      FM_BOARD_PICK_RESULT="$result" FM_BOARD_PICK_KEY="$2" \
-      bash -c '. "$1/bin/fm-merge-outcome-lib.sh"; fm_merge_outcome_report "$2" "$2/state" ship "$3" "$4" attended' \
-      _ "$ROOT" "$home" "$url" "$1" 2>&1
+    completion_merge_report "$home" "$result" "$url" "$1" "$2"
   }
   # A poll only observes a landing; it never completes a board pick.
   out=$(merge_report poll merge.ship) || fail "the polled merge outcome failed: $out"
@@ -1120,6 +1125,44 @@ test_confirmed_merge_completes_without_a_hold() {
   [ "$(end_count "$home")" = 1 ] || fail "the confirmed merge ended the board $(end_count "$home") times"
   assert_absent "$home/data/backlog.md" 'merge completion invented a captain-held task'
   pass 'only the confirmed merge this home carried out completes its pick, without a fake hold'
+}
+
+test_merge_with_steps_left_completes_once_its_stage_is_recorded() {
+  local home sid result out rc url='https://github.com/example/project/pull/9'
+  home=$(make_home completion-merge-steps)
+  completion_fixture "$home"
+  jq --arg url "$url" '.charted=[] | .captains_call=[{key:"merge.ship",type:"merge",repo:"sample",
+    title:"Merge?",risk:"normal",pr_url:$url,options:[{value:"merge",label:"merge, 2 steps left"}]}]' \
+    "$home/payload.json" > "$home/payload.tmp"
+  mv "$home/payload.tmp" "$home/payload.json"
+  completion_publish "$home"
+  sid=$(run_lavish_source_id "$home" "$home/.lavish/bearings-board.html")
+  result=$(completion_capture "$home" 1 merge.ship merge)
+  printf 'pr=%s\n' "$url" > "$home/state/ship.meta"
+  mkdir -p "$home/config" "$home/data/ship"
+  printf 'manual\n' > "$home/config/backlog-backend"
+  printf '## Steps left after merge\n- Set the dev secret.\n- Apply the prod infrastructure.\n' \
+    > "$home/data/ship/brief.md"
+
+  # A next stage that cannot be recorded leaves the landing unrecorded, so the
+  # pick stays open and the same merge stays eligible for retry.
+  mkdir "$home/data/ship/post-merge.md"
+  rc=0
+  out=$(completion_merge_report "$home" "$result" "$url" self merge.ship) || rc=$?
+  [ "$rc" -eq 1 ] || fail "a merge whose next stage was not recorded returned rc=$rc: $out"
+  expect_board_open "$home" "$sid" 'a merge whose next stage was not recorded completed its pick'
+  rmdir "$home/data/ship/post-merge.md"
+
+  # The pick asked for the merge, so it completes once the landing and its
+  # next stage are recorded, while the remaining steps stay with the task.
+  out=$(completion_merge_report "$home" "$result" "$url" self merge.ship) \
+    || fail "the merge with steps left was not recorded: $out"
+  run_captain "$home" answered "$sid" --ended || fail 'the merge with steps left did not complete its pick'
+  assert_grep 'Apply the prod infrastructure.' "$home/data/ship/post-merge.md" \
+    'the next stage lost a remaining step'
+  assert_grep "merge landed: ship $url; 2 steps left" "$home/state/.wake-queue" \
+    'the merge outcome hid the remaining steps'
+  pass 'a merge with steps left completes its board pick once its next stage is recorded'
 }
 
 test_held_answer_records_completion() {
@@ -1239,6 +1282,7 @@ SH
 test_completion_receipts_and_versions
 test_rechecks_and_failed_actions_stay_open
 test_confirmed_merge_completes_without_a_hold
+test_merge_with_steps_left_completes_once_its_stage_is_recorded
 test_held_answer_records_completion
 test_listener_answer_closes_the_board
 test_path_is_stable_and_home_scoped

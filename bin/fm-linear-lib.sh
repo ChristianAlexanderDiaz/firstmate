@@ -38,10 +38,18 @@
 # produces it with the recorded PR URL; the heartbeat produces it for a ship
 # whose worker the busy classifier reports idle or dead.
 # A relaunch (FM_LINEAR_RELAUNCH=1) preserves a started In Review issue.
-# `merge` skips an attachment the issue already has for that PR URL.
+# `merge` skips an attachment the issue already has for that PR URL. While the
+# ship declares steps left after merge (bin/fm-merge-steps-lib.sh), it selects
+# In Progress instead of Done and records <id>.linear-merge before any network
+# call. The team's GitHub automation can move the issue after that first write
+# and is never changed here, so the first heartbeat at least a minute later
+# repeats the merge event once, retiring the record when it succeeds or the work
+# is excluded, unmapped, unlinked, ambiguous, Triage, or without a credential.
+# Idle and teardown demotion leave a recorded next stage that still lists steps.
 # Private runtime records: <id>.linear-idle stores observation signature and
 # epoch, <id>.linear-dependencies keeps dependency clearing eligible after the
-# worker ends, and .linear-cursor rotates the existing heartbeat over tasks.
+# worker ends, <id>.linear-merge stores that pending confirmation's epoch and PR
+# URL, and .linear-cursor rotates the existing heartbeat over tasks.
 # Dependencies use deterministic home/source/target UUIDs; only owned blocking
 # relations are removed. No issue is deleted.
 # Triage issues and excluded/unmapped work are never mutated.
@@ -325,6 +333,16 @@ fm_linear_closed_due() {  # <state> <task>; sets LINEAR_CLOSED_URL
   fm_linear_pr_closed "$LINEAR_CLOSED_URL"
 }
 
+# A merge that left steps, once the team's GitHub automation has had a minute.
+fm_linear_merge_due() {  # <state> <task>; sets LINEAR_MERGE_URL
+  local file="$1/$2.linear-merge" since
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  since=$(sed -n '1p' "$file")
+  LINEAR_MERGE_URL=$(sed -n '2p' "$file")
+  case "$since" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$(($(date +%s) - since))" -ge 60 ]
+}
+
 fm_linear_idle_due() {  # <state> <task>; classifier owns all harness/backend facts
   local state=$1 task=$2 meta="$1/$2.meta" verdict signature old since now backend target harness
   [ -f "$meta" ] || return 1
@@ -355,11 +373,11 @@ fm_linear_idle_due() {  # <state> <task>; classifier owns all harness/backend fa
   [ "$((now - since))" -gt 86400 ]
 }
 
-# Each heartbeat refreshes ship records and dependency markers in rotation
-# within one ten-second budget, starting no task with less than five seconds
-# left. The cursor names the last task attempted, so a timed-out task waits for
-# its next turn instead of starving the rest. This is part of the existing
-# watcher, not a daemon.
+# Each heartbeat refreshes ship records, dependency markers and pending merge
+# confirmations in rotation within one ten-second budget, starting no task with
+# less than five seconds left. The cursor names the last task attempted, so a
+# timed-out task waits for its next turn instead of starving the rest. This is
+# part of the existing watcher, not a daemon.
 fm_linear_tick() {
   local state=${FM_STATE_OVERRIDE:-${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$LINEAR_DIR/.." && pwd)}}/state}
   local previous task ids file deadline=$((SECONDS + 10)) LINEAR_BOUND
@@ -370,9 +388,9 @@ fm_linear_tick() {
       [ "$(sed -n 's/^kind=//p' "$file" | tail -1)" = ship ] || continue
       task=${file##*/}; printf '%s\n' "${task%.meta}"
     done
-    for file in "$state"/*.linear-dependencies; do
+    for file in "$state"/*.linear-dependencies "$state"/*.linear-merge; do
       [ -f "$file" ] || continue
-      task=${file##*/}; printf '%s\n' "${task%.linear-dependencies}"
+      task=${file##*/}; task=${task%.linear-dependencies}; printf '%s\n' "${task%.linear-merge}"
     done
   } | LC_ALL=C sort -u | LC_ALL=C awk -v previous="$previous" '
     $0 > previous {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}')
@@ -389,7 +407,7 @@ fm_linear_tick() {
 fm_linear_event() {
   local event=$1 id=$2 url=${3:-} home state data config row project kind team ids
   local key_command key_count pattern label title body linked candidates issue issue_id issue_team state_id input
-  local idle_due=0 closed_due=0 attached
+  local idle_due=0 closed_due=0 merge_due=0 attached confirm
   local identifier marker pr_body create_id lock='' metadata meta_kind meta_project issue_type merged
   home=${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$LINEAR_DIR/.." && pwd)}}
   state=${FM_STATE_OVERRIDE:-$home/state}
@@ -419,17 +437,24 @@ fm_linear_event() {
   . "$LINEAR_DIR/fm-backlog-transition-lib.sh"
   # shellcheck source=bin/fm-wake-lib.sh
   . "$LINEAR_DIR/fm-wake-lib.sh"
+  # shellcheck source=bin/fm-merge-steps-lib.sh
+  . "$LINEAR_DIR/fm-merge-steps-lib.sh"
   # A heartbeat with nothing due must not contend for the lifecycle lock.
   if [ "$event" = refresh ]; then
+    if fm_linear_merge_due "$state" "$id"; then merge_due=1; fi
     if fm_linear_idle_due "$state" "$id"; then idle_due=1; fi
     if [ "$idle_due" = 0 ] && fm_linear_closed_due "$state" "$id"; then closed_due=1; fi
-    [ "$idle_due" = 1 ] || [ "$closed_due" = 1 ] || [ -f "$state/$id.linear-dependencies" ] || exit 0
+    [ "$merge_due" = 1 ] || [ "$idle_due" = 1 ] || [ "$closed_due" = 1 ] ||
+      [ -f "$state/$id.linear-dependencies" ] || exit 0
   fi
   if [ "${FM_LINEAR_CONTROL_LOCK_HELD:-0}" != 1 ]; then
     lock="$state/.control-$id.lock"
     fm_lock_acquire_wait "$lock"
     LINEAR_LOCK=$lock
     trap 'fm_lock_release "$LINEAR_LOCK"' EXIT
+  fi
+  if [ "$merge_due" = 1 ]; then
+    fm_linear_merge_due "$state" "$id" || merge_due=0
   fi
   if [ "$idle_due" = 1 ]; then
     fm_linear_idle_due "$state" "$id" || idle_due=0
@@ -438,14 +463,32 @@ fm_linear_event() {
     fm_linear_closed_due "$state" "$id" || closed_due=0
   fi
   if [ "$event" = refresh ]; then
-    [ "$idle_due" = 1 ] || [ "$closed_due" = 1 ] || [ -f "$state/$id.linear-dependencies" ] || exit 0
+    [ "$merge_due" = 1 ] || [ "$idle_due" = 1 ] || [ "$closed_due" = 1 ] ||
+      [ -f "$state/$id.linear-dependencies" ] || exit 0
   fi
-  if [ "$closed_due" = 1 ]; then url=$LINEAR_CLOSED_URL; fi
-  case "$event" in merge|closed) fm_pr_url_parse "$url" ;; *) [ "$closed_due" = 1 ] || url='' ;; esac
+  if [ "$merge_due" = 1 ]; then
+    url=$LINEAR_MERGE_URL
+    # A record naming no PR can never be confirmed.
+    fm_pr_url_parse "$url" || { rm -f "$state/$id.linear-merge"; exit 1; }
+  elif [ "$closed_due" = 1 ]; then
+    url=$LINEAR_CLOSED_URL
+  fi
+  case "$event" in
+    merge|closed) fm_pr_url_parse "$url" ;;
+    *) [ "$merge_due" = 1 ] || [ "$closed_due" = 1 ] || url='' ;;
+  esac
+  if [ "$event" = merge ]; then
+    fm_merge_steps_read "$data" "$id"
+    if [ "$FM_MERGE_STEPS_COUNT" -gt 0 ] && [ ! -e "$state/$id.linear-merge" ]; then
+      confirm=$(mktemp "$state/.$id.linear-merge.XXXXXX")
+      printf '%s\n%s\n' "$(date +%s)" "$url" > "$confirm"
+      mv "$confirm" "$state/$id.linear-merge"
+    fi
+  fi
   row=$(fm_backlog_row_show "$data" "$id" --full) || {
-    # An archived or removed task has no dependencies left to clear.
+    # An archived or removed task has no dependencies or merge left to sync.
     [ "$event" = refresh ] && printf '%s\n' "$row" | grep -q '^code: NOT_FOUND$' || exit 1
-    rm -f "$state/$id.linear-dependencies"
+    rm -f "$state/$id.linear-dependencies" "$state/$id.linear-merge"
     exit 0
   }
   body=$(fm_linear_field "$row" body)
@@ -561,7 +604,9 @@ fm_linear_event() {
     ;; esac
   case "$event" in dependencies|refresh)
     fm_linear_dependencies "$data" "$state" "$id" "$row" "$issue_id"
-    if [ "$event" = refresh ] && [ "$closed_due" = 1 ]; then
+    if [ "$event" = refresh ] && [ "$merge_due" = 1 ]; then
+      event=merge
+    elif [ "$event" = refresh ] && [ "$closed_due" = 1 ]; then
       event=closed
     elif [ "$event" = refresh ] && [ "$idle_due" = 1 ]; then
       event=idle
@@ -571,6 +616,8 @@ fm_linear_event() {
     ;; esac
   case "$event" in
     idle|teardown)
+      # A merged ship whose next stage still lists steps is still being worked.
+      ! fm_merge_steps_open "$data" "$id" || exit 0
       # Only the In Progress state this sync sets means a working ship. Other
       # states, including custom review or waiting states, and captain-held
       # work keep their status.
@@ -602,6 +649,8 @@ fm_linear_event() {
         if [ "${FM_LINEAR_RELAUNCH:-0}" = 1 ] && fm_linear_review_state "$issue"; then kind=''; fi
       else
         kind=completed
+        fm_merge_steps_read "$data" "$id"
+        [ "$FM_MERGE_STEPS_COUNT" -eq 0 ] || kind=started
       fi
       if [ -n "$kind" ]; then
         state_id=$(fm_linear_state "$issue_team" "$kind")
@@ -638,10 +687,12 @@ fm_linear_event() {
           'any(.data.issue.attachments.nodes[]?; (.url | rtrimstr("/")) == $url)' >/dev/null; then
       attached=1
     fi
-    [ "$attached" = 0 ] || return 0
-    fm_linear_api 'mutation AttachPR($input:AttachmentCreateInput!){attachmentCreate(input:$input){success}}' \
-      "$(jq -cn --arg id "$issue_id" --arg url "$url" '{input:{issueId:$id,url:$url,title:"Merged pull request"}}')"
-    printf '%s' "$LINEAR_RESPONSE" | jq -e '.data.attachmentCreate.success == true' >/dev/null
+    if [ "$attached" = 0 ]; then
+      fm_linear_api 'mutation AttachPR($input:AttachmentCreateInput!){attachmentCreate(input:$input){success}}' \
+        "$(jq -cn --arg id "$issue_id" --arg url "$url" '{input:{issueId:$id,url:$url,title:"Merged pull request"}}')"
+      printf '%s' "$LINEAR_RESPONSE" | jq -e '.data.attachmentCreate.success == true' >/dev/null
+    fi
+    [ "$merge_due" = 0 ] || rm -f "$state/$id.linear-merge"
   fi
 }
 
@@ -884,8 +935,16 @@ fm_linear_main() {
     return "$result"
   fi
   fm_run_timed "${LINEAR_BOUND:-10}" bash "$LINEAR_DIR/fm-linear-lib.sh" --run "$@" >/dev/null 2>&1 || result=$?
-  # Heartbeat refreshes revisit excluded, unmapped and unlinked work routinely.
-  [ "${1:-}" != refresh ] || case "$result" in 22|23|24) return 0 ;; esac
+  if [ "${1:-}" = refresh ]; then
+    # Work this sync skips, or a home without a credential, can never confirm a
+    # merge, so its pending confirmation retires instead of retrying forever.
+    case "$result:${2:-}" in
+      2[1-4]:*[!A-Za-z0-9._-]*|2[1-4]:) ;;
+      2[1-4]:*) rm -f "${FM_STATE_OVERRIDE:-${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$LINEAR_DIR/.." && pwd)}}/state}/$2.linear-merge" ;;
+    esac
+    # Heartbeat refreshes revisit excluded, unmapped and unlinked work routinely.
+    case "$result" in 22|23|24) return 0 ;; esac
+  fi
   case "$result" in
     0) ;;
     20) printf 'linear: sync off (no config)\n' >&2 ;;
