@@ -109,8 +109,9 @@ files() {
 CLEAN_FILES='[{"filename":"src/components/Button.tsx","status":"modified","additions":1,"deletions":0,"patch":"@@ -1 +1,2 @@\n export const a = 1\n+export const b = 2"}]'
 MIGRATION_FILES='[{"filename":"supabase/migrations/20261203_rooms.sql","status":"added","additions":1,"deletions":0,"patch":"@@ -0,0 +1 @@\n+create table rooms (id int);"}]'
 
+# verdict_of: "<verdict> [<categories>] [<gates>]", leaving out an empty list.
 verdict_of() {
-  python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["verdict"], ",".join(d["categories"]), ",".join(d["gates"]))'
+  python3 -c 'import json,sys; d=json.load(sys.stdin); print(" ".join(x for x in (d["verdict"], ",".join(d["categories"]), ",".join(d["gates"])) if x))'
 }
 
 ledger_events() {  # <home>: one "event verdict source" line per row
@@ -154,9 +155,9 @@ test_review_gate() {
   home=$(new_home review-gate)
   diff=$(staged_diff src/components/Button.tsx 'export const c = 3' append)
   out=$(printf '%s\n' "$diff" | am "$home" classify shop --mode direct-PR | verdict_of)
-  assert_equals "needs-you  review" "$out" "direct-PR work without a separate review"
+  assert_equals "needs-you review" "$out" "direct-PR work without a separate review"
   out=$(printf '%s\n' "$diff" | am "$home" classify shop --mode direct-PR --reviewed | verdict_of)
-  assert_equals "would-auto-merge  " "$out" "direct-PR work with a clean separate review"
+  assert_equals "would-auto-merge" "$out" "direct-PR work with a clean separate review"
   printf '%s\n' "$diff" | am "$home" classify shop --mode local-only >/dev/null; rc=$?
   expect_code 1 "$rc" "local-only work has no independent review and is never safe alone"
   printf '%s\n' "$diff" | am "$home" classify shop --mode no-mistakes >/dev/null; rc=$?
@@ -180,7 +181,7 @@ JSON
   out=$(printf '%s\n' "$diff" | am "$home" classify shop --mode no-mistakes | verdict_of)
   assert_equals "needs-you design deny" "$out" "a project's own design surface"
   out=$(printf '%s\n' "$diff" | am "$home" classify notes --mode no-mistakes | verdict_of)
-  assert_equals "would-auto-merge  " "$out" "another project's additions do not apply"
+  assert_equals "would-auto-merge" "$out" "another project's additions do not apply"
   out=$(staged_diff src/components/Button.tsx 'const lounge_points = 5' append \
     | am "$home" classify shop --mode no-mistakes | verdict_of)
   assert_equals "needs-you money deny" "$out" "a project's own money keyword"
