@@ -8,8 +8,11 @@
 # which is dead moments after it is written. For a Claude session that proves a
 # trusted session id the anchor is CLAUDE_PID, the model-loop process, so a
 # shared transient daemon or a front-end that outlives the session never keeps
-# a dead session's lock alive. Line 1 keeps its whole-line pid format because
-# every other reader takes the first line as the pid.
+# a dead session's lock alive. A Codex app session has no process of its own,
+# so it records the shared app-server and its thread id; the lock is then held
+# only while that daemon still has the thread loaded. Line 1 keeps its
+# whole-line pid format because every other reader takes the first line as the
+# pid.
 #
 # The trusted id itself is recorded beside the lock in state/.lock-session, a
 # sidecar written only here and only under the claim lock: refreshed on every
@@ -81,7 +84,15 @@ if [ "${1:-}" = "status" ]; then
   exit 0
 fi
 
-me=$(fm_session_lock_anchor_pid) || { echo "error: cannot locate harness process in ancestry" >&2; exit 1; }
+me=$(fm_session_lock_anchor_pid) || { echo "error: cannot locate harness process in ancestry, or a trusted Codex app thread" >&2; exit 1; }
+# A Codex app session's anchor is the shared app-server, which every other
+# session that daemon hosts reports too, so pid equality is never ownership
+# there: only fm_session_lock_owned_by_self, through the recorded thread, is.
+ME_SHARED=0
+fm_codex_server_process "$(ps -o comm= -p "$me" 2>/dev/null)" "$(ps -o args= -p "$me" 2>/dev/null)" && ME_SHARED=1
+lock_pid_is_me() {  # <recorded-pid>
+  [ "$ME_SHARED" -eq 0 ] && [ "$1" = "$me" ]
+}
 probe=$(mktemp "$STATE/.lock-write.XXXXXX" 2>/dev/null) || {
   echo "error: cannot write session lock; operate read-only until resolved" >&2
   exit 1
@@ -167,19 +178,20 @@ remember_lock_session() {
   LOCK_SESSION_PHASE=1
 }
 
-# Record the trusted session id beside the lock, or remove a sidecar that no
-# trusted id backs. Called only while the claim lock is held. A sidecar already
-# naming this id is left untouched, so a same-session confirmation keeps it
-# byte-identical.
+# Record the trusted session id beside the lock (fm_session_lock_sidecar_content
+# owns its lines), or remove a sidecar that no trusted id backs. Called only
+# while the claim lock is held. A sidecar already holding exactly that content
+# is left untouched, so a same-session confirmation keeps it byte-identical.
 publish_lock_session() {
-  local trusted recorded tmp
-  if trusted=$(fm_session_lock_trusted_session_id); then
-    if recorded=$(fm_session_lock_recorded_session_id "$STATE") && [ "$recorded" = "$trusted" ]; then
+  local content tmp
+  if content=$(fm_session_lock_sidecar_content); then
+    if [ -f "$LOCK_SESSION" ] && [ ! -L "$LOCK_SESSION" ] \
+      && [ "$(cat "$LOCK_SESSION" 2>/dev/null)" = "$content" ]; then
       return 0
     fi
     remember_lock_session || return 1
     tmp=$(mktemp "$STATE/.lock-session.XXXXXX" 2>/dev/null) || return 1
-    if ! { printf '%s\n' "$trusted" > "$tmp" && mv -f "$tmp" "$LOCK_SESSION"; } 2>/dev/null; then
+    if ! { printf '%s\n' "$content" > "$tmp" && mv -f "$tmp" "$LOCK_SESSION"; } 2>/dev/null; then
       rm -f "$tmp" 2>/dev/null
       return 1
     fi
@@ -218,7 +230,7 @@ confirm_own_lock() {  # <recorded-pid>
     waited=1
   fi
   recorded=$(cat "$LOCK" 2>/dev/null || true)
-  if [ "$recorded" = "$me" ] || fm_session_lock_owned_by_self "$STATE"; then
+  if lock_pid_is_me "$recorded" || fm_session_lock_owned_by_self "$STATE"; then
     if [ "$recorded" != "$me" ] && pids=$(fm_harness_ancestry_pids) \
       && ! fm_harness_pid_listed "$recorded" "$pids" \
       && fm_lock_acquire_wait_max "$LEASE_LOCK" "$LEASE_LOCK_WAIT"; then
@@ -251,7 +263,7 @@ refuse_live_owner() {  # <recorded-pid>
 
 if [ -f "$LOCK" ] && [ ! -L "$LOCK" ]; then
   old=$(cat "$LOCK" 2>/dev/null || true)
-  if [ "$old" = "$me" ] || fm_session_lock_owned_by_self "$STATE"; then
+  if lock_pid_is_me "$old" || fm_session_lock_owned_by_self "$STATE"; then
     confirm_own_lock "$old"
     old=$(cat "$LOCK" 2>/dev/null || true)
   fi
@@ -283,10 +295,10 @@ if [ -e "$LOCK" ] || [ -L "$LOCK" ]; then
   }
   # A re-anchor decided above has held the claim lock since, so line 1 is the
   # pid it recorded and needs no second verdict.
-  if [ -z "$REANCHOR" ] && [ "$old" != "$me" ] && fm_session_lock_holder_alive "$STATE" "$old"; then
+  if [ -z "$REANCHOR" ] && ! lock_pid_is_me "$old" && fm_session_lock_holder_alive "$STATE" "$old"; then
     fm_session_lock_owned_by_self "$STATE" && confirm_own_lock "$old"
     old=$(cat "$LOCK" 2>/dev/null || true)
-    if [ -z "$REANCHOR" ] && [ "$old" != "$me" ] && fm_session_lock_holder_alive "$STATE" "$old"; then
+    if [ -z "$REANCHOR" ] && ! lock_pid_is_me "$old" && fm_session_lock_holder_alive "$STATE" "$old"; then
       refuse_live_owner "$old"
     fi
   fi

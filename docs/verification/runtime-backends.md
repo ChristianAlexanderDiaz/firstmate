@@ -241,6 +241,31 @@ A single-process harness has no descendant that adds a distinct verdict, which i
 The portable regression pins every half without any harness installed: `tests/fm-harness-precedence.test.sh` asserts that this two-process topology decides at comm strength, that the descent probe reaches a strength the top-of-session probe cannot, that a sibling branch answering a foreign harness contributes no verdict, that a foreign args-only verdict at the deepest vantage leaves the comm-strength identity intact, and that equal-depth ties choose the comm-strength leaf regardless of process ordering.
 The run did not reach `opencode`, `pi`, `pi-signed`, `grok`, `kimi`, or `muse`, which were not installed, and stopped at the same pre-existing liveness failure for `cursor` 3.18.9, whose resolved binary on that machine is the editor rather than `cursor-agent`; those adapters are unverified by this run.
 
+## Codex app session lock
+
+A Codex app (app-server) session has no process of its own: the shared `codex app-server` daemon runs each thread's tool shell as its own direct child and sets `CODEX_THREAD_ID` and `CODEX_SESSION_ID` to the thread id.
+The daemon outlives every session it hosts, so a lock recorded against it alone never frees.
+`bin/fm-session-lock-lib.sh` therefore records the daemon pid with the trusted thread id and the daemon's control socket beside it, and reads the session as alive while the daemon still lists that thread in `thread/loaded/list` (`bin/fm-codex-threads.py`).
+An unanswerable query keeps the lock held.
+A Codex terminal session is unaffected: its tool shells still run under the per-session `codex` process the ancestry walk already anchors to.
+
+Verified on 2026-12-04 with codex-cli 0.171.0 on macOS 27.0, by the token-free live guard, which starts a private daemon, opens real threads, and runs `bin/fm-lock.sh` as each thread's own tool shell through `thread/shellCommand`:
+
+```sh
+bin/fm-test-run.sh tests/fm-codex-session-lock-live-e2e.test.sh
+```
+
+```text
+ok - Codex codex-cli 0.171.0: a Codex app thread's tool shell is the daemon's own child, and the lock records the daemon with that thread
+ok - Codex codex-cli 0.171.0: a live Codex app thread keeps its lock against another thread of the same daemon
+ok - Codex codex-cli 0.171.0: once a thread's client leaves, the next thread takes the lock while the daemon keeps running
+ok - Codex codex-cli 0.171.0: a lock recorded against the bare daemon frees once no thread is loaded at the home
+```
+
+The guard shortens the unload delay with `-c thread_unload_delay_secs=1`.
+With the shipped default, a thread whose only client had left was still loaded 30 seconds later and gone at 60 seconds, so a departed session's lock frees within about a minute.
+The portable regression `tests/fm-session-lock-ancestry.test.sh` pins the same verdicts against a stand-in daemon (`tests/codex-app-server-fixture.py`), including the held verdict when the control socket cannot be reached.
+
 ## Runtime marker liveness
 
 Verified on 2026-10-18 with GNU Bash 5.2.21 and tmux 3.4:

@@ -1348,6 +1348,174 @@ test_reanchor_keeps_autoarm_midturn_healthy() {
   pass "session-lock: a re-anchor during a rewake turn keeps the mid-turn auto-arm proof healthy"
 }
 
+# The Codex app-server classifier reads the subcommand in command position only.
+test_codex_server_is_identified_by_its_subcommand() {
+  local comm args want
+  while IFS='|' read -r want comm args; do
+    if env -u CODEX_THREAD_ID bash -c '. "$0"; fm_codex_server_process "$1" "$2"' "$LIB" "$comm" "$args"; then
+      [ "$want" = server ] || fail "codex classifier called '$args' a server"
+    else
+      [ "$want" = other ] || fail "codex classifier missed the server '$args' (comm $comm)"
+    fi
+  done <<'EOF'
+server|/opt/codex/bin/codex|/opt/codex/bin/codex app-server --listen unix:// --analytics-default-enabled --managed-daemon
+server|codex|codex --disable hooks -c a=b app-server --stdio
+server|codex-aarch64-a|/usr/lib/codex app-server --listen unix://
+server|node|node /usr/lib/node_modules/@openai/codex/bin/codex.js app-server
+other|codex|codex --model example explain app-server
+other|codex|codex -c model_auto_compact_token_limit=1
+other|/opt/codex/codex-code-mode-host|/opt/codex/codex-code-mode-host --listen grpc+stdio://
+other|bash|bash app-server
+other|node|node /srv/app-server.js app-server
+EOF
+  pass "session-lock: a Codex app-server is identified by its subcommand, never by a prompt or path"
+}
+
+# The interpreter that actually runs, not a launcher stub that re-executes and
+# drops argv[0] (macOS framework Python does), so `exec -a codex` sticks.
+fixture_python() {
+  python3 -c 'import os, subprocess
+if os.path.exists("/proc/self/exe"):
+    print(os.readlink("/proc/self/exe"))
+else:
+    print(subprocess.check_output(["ps", "-o", "comm=", "-p", str(os.getpid())]).decode().strip())'
+}
+
+# codex_app_run <fixture> <n> <thread-id> <cwd> <command>: run <command> as that
+# thread's tool shell, a direct child of the stand-in daemon, and wait for it.
+codex_app_run() {
+  printf '%s %s\n%s\n' "$3" "$4" "$5" > "$1/ctl/run-$2.tmp"
+  mv "$1/ctl/run-$2.tmp" "$1/ctl/run-$2"
+  wait_for_file "$1/ctl/run-$2.rc" "Codex app tool shell $2"
+}
+
+# The daemon's control socket comes from its own --listen flag. A listener the
+# lock cannot ask (WebSocket over TCP, or stdio) yields no socket, and a lock on
+# such a server stays held rather than freeing on a guess.
+test_codex_server_socket_follows_its_listen_flag() {
+  local dir py pid want listen got i
+  dir="$TMP_ROOT/codex-listen"
+  mkdir -p "$dir/bin" "$dir/home/state"
+  py=$(fixture_python)
+  printf 'codex-thread:thread-a\n' > "$dir/home/state/.lock-session"
+  while IFS='|' read -r want listen; do
+    bash -c 'exec -a "$1/bin/codex" "$2" -c "__import__(\"time\").sleep(60)" app-server $3' _ "$dir" "$py" "$listen" &
+    pid=$!
+    BG_FIXTURE_PIDS+=("$pid")
+    i=0
+    while [ "$i" -lt 200 ]; do
+      case "$(ps -ww -o args= -p "$pid" 2>/dev/null)" in *app-server*) break ;; esac
+      sleep 0.05
+      i=$((i + 1))
+    done
+    bash -c '. "$0"; fm_codex_server_process "$(ps -o comm= -p "$1")" "$(ps -o args= -p "$1")"' "$LIB" "$pid" \
+      || fail "the stand-in for '$listen' does not look like a Codex app-server: $(ps -o comm=,args= -p "$pid")"
+    got=$(CODEX_HOME=/codex-home bash -c '. "$0"; fm_codex_server_socket "$1"' "$LIB" "$pid") || got=none
+    [ "$got" = "$want" ] || fail "an app-server started with '$listen' resolved its socket to '$got', expected '$want'"
+    if [ "$want" = none ]; then
+      FM_HOME="$dir/home" bash -c '. "$0"; fm_session_lock_codex_session_live "$1" "$2"' "$LIB" "$dir/home/state" "$pid" \
+        || fail "a lock on an app-server started with '$listen', which cannot be asked, was released"
+    fi
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+  done <<'EOF'
+/srv/s.sock|--listen unix:///srv/s.sock
+/srv/s.sock|--listen=unix:///srv/s.sock
+/codex-home/app-server-control/app-server-control.sock|--listen unix://
+none|--listen ws://127.0.0.1:4500
+none|--stdio
+EOF
+  pass "session-lock: a Codex app-server's socket follows its --listen flag, and a server that cannot be asked keeps its lock"
+}
+
+codex_app_unload() {  # <fixture> <thread-id>
+  : > "$1/ctl/unload-$2"
+  local i=0
+  while [ -e "$1/ctl/unload-$2" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
+}
+
+# A Codex app session has no process of its own: its tool shells are direct
+# children of the shared app-server, which outlives them all. Real processes,
+# with a stand-in daemon so CI needs no installed Codex.
+test_codex_app_threads_share_a_daemon_without_sharing_its_lock() {
+  local dir sock daemon lock_cmd rc
+  dir="$TMP_ROOT/codex-app"
+  mkdir -p "$dir/ctl" "$dir/home/state" "$dir/other-home/state" "$dir/bin"
+  sock=$(mktemp -d /tmp/fmcf.XXXXXX)/s.sock
+  cp "$ROOT/tests/codex-app-server-fixture.py" "$dir/app-server"
+  (cd "$dir" && exec env -u CLAUDE_PID -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u FM_STATE_OVERRIDE \
+    bash -c 'exec -a "$1/bin/codex" "$2" app-server --listen "unix://$3" --fixture-dir "$1/ctl"' _ \
+    "$dir" "$(fixture_python)" "$sock") > "$dir/daemon.out" 2>&1 &
+  BG_FIXTURE_PIDS+=("$!")
+  wait_for_file "$dir/ctl/daemon.pid" "the stand-in Codex app-server"
+  daemon=$(tr -d '[:space:]' < "$dir/ctl/daemon.pid")
+  bash -c '. "$0"; fm_codex_server_process "$(ps -o comm= -p "$1")" "$(ps -o args= -p "$1")"' "$LIB" "$daemon" \
+    || fail "the stand-in daemon does not look like a Codex app-server: $(ps -o comm=,args= -p "$daemon")"
+  lock_cmd="FM_HOME='$dir/home' bash '$ROOT/bin/fm-lock.sh'"
+
+  codex_app_run "$dir" 1 thread-a "$dir/home" "$lock_cmd"
+  expect_code 0 "$(cat "$dir/ctl/run-1.rc")" "the first Codex app thread could not take a free lock: $(cat "$dir/ctl/run-1.out")"
+  [ "$(sed -n 1p "$dir/home/state/.lock")" = "$daemon" ] || fail "the lock does not record the daemon parenting the shell"
+  [ "$(cat "$dir/home/state/.lock-session")" = "$(printf 'codex-thread:thread-a\n%s' "$sock")" ] \
+    || fail "the sidecar does not record the thread and its daemon socket: $(cat "$dir/home/state/.lock-session")"
+
+  codex_app_run "$dir" 2 thread-b "$dir/home" "$lock_cmd"
+  expect_code 1 "$(cat "$dir/ctl/run-2.rc")" "a second thread of the same daemon took a live thread's lock"
+  [ "$(sed -n 1p "$dir/home/state/.lock-session")" = codex-thread:thread-a ] || fail "the refused thread rewrote the sidecar"
+  codex_app_run "$dir" 3 thread-a "$dir/home" "$lock_cmd"
+  expect_code 0 "$(cat "$dir/ctl/run-3.rc")" "a live thread lost its own lock: $(cat "$dir/ctl/run-3.out")"
+  codex_app_run "$dir" 4 thread-b "$dir/home" ". '$LIB'; export FM_HOME='$dir/home'
+fm_session_lock_owned_by_self '$dir/home/state' && exit 3
+fm_session_lock_foreign_owner_live '$dir/home/state' || exit 4"
+  expect_code 0 "$(cat "$dir/ctl/run-4.rc")" "another thread's ownership verdicts disagree with fm-lock.sh"
+
+  codex_app_unload "$dir" thread-a
+  kill -0 "$daemon" 2>/dev/null || fail "the stand-in daemon exited, making recovery vacuous"
+  FM_HOME="$dir/home" bash "$ROOT/bin/fm-lock.sh" status > "$dir/status.out"
+  grep -q 'lock: stale' "$dir/status.out" || fail "an unloaded thread's lock reads $(cat "$dir/status.out")"
+  codex_app_run "$dir" 5 thread-b "$dir/home" "$lock_cmd"
+  expect_code 0 "$(cat "$dir/ctl/run-5.rc")" "the next thread could not take an exited thread's lock: $(cat "$dir/ctl/run-5.out")"
+  [ "$(sed -n 1p "$dir/home/state/.lock-session")" = codex-thread:thread-b ] || fail "the successor did not record its thread"
+
+  # A daemon that cannot be asked is uncertainty, and uncertainty keeps the lock.
+  codex_app_unload "$dir" thread-b
+  printf 'codex-thread:thread-b\n%s\n' "$dir/no-such.sock" > "$dir/home/state/.lock-session"
+  FM_HOME="$dir/home" bash "$ROOT/bin/fm-lock.sh" status > "$dir/unknown.out"
+  grep -q 'lock: held' "$dir/unknown.out" || fail "an unanswerable daemon released the lock: $(cat "$dir/unknown.out")"
+  printf 'codex-thread:thread-b\n%s\n' "$sock" > "$dir/home/state/.lock-session"
+  FM_HOME="$dir/home" bash "$ROOT/bin/fm-lock.sh" status > "$dir/answered.out"
+  grep -q 'lock: stale' "$dir/answered.out" || fail "the answered daemon did not release an unloaded thread: $(cat "$dir/answered.out")"
+
+  # A lock an older firstmate recorded against the bare daemon stays held while
+  # a thread is loaded at this home, by that thread alone may be taken, and frees
+  # once only other homes' threads remain.
+  printf '%s\n' "$daemon" > "$dir/home/state/.lock"
+  rm -f "$dir/home/state/.lock-session" "$dir/home/state/.lock-identity"
+  codex_app_run "$dir" 6 thread-c "$dir/home" "true"
+  codex_app_run "$dir" 7 thread-other "$dir/other-home" "true"
+  FM_HOME="$dir/home" bash "$ROOT/bin/fm-lock.sh" status > "$dir/legacy-held.out"
+  grep -q 'lock: held' "$dir/legacy-held.out" || fail "a daemon lock lost its home's live thread: $(cat "$dir/legacy-held.out")"
+  codex_app_run "$dir" 8 thread-c "$dir/home" "$lock_cmd"
+  expect_code 0 "$(cat "$dir/ctl/run-8.rc")" "the home's only thread could not take a daemon-recorded lock: $(cat "$dir/ctl/run-8.out")"
+  printf '%s\n' "$daemon" > "$dir/home/state/.lock"
+  rm -f "$dir/home/state/.lock-session" "$dir/home/state/.lock-identity"
+  codex_app_unload "$dir" thread-c
+  FM_HOME="$dir/home" bash "$ROOT/bin/fm-lock.sh" status > "$dir/legacy-stale.out"
+  grep -q 'lock: stale' "$dir/legacy-stale.out" \
+    || fail "another home's live thread kept this home's daemon lock: $(cat "$dir/legacy-stale.out")"
+  env -u CLAUDE_PID -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID FM_HOME="$dir/home" \
+    "$NAMED_CLAUDE" -c 'bash "$1"; rc=$?; exit "$rc"' _ "$ROOT/bin/fm-lock.sh" > "$dir/claude.out" 2>&1
+  rc=$?
+  expect_code 0 "$rc" "a non-Codex session could not take the freed daemon lock: $(cat "$dir/claude.out")"
+
+  : > "$dir/ctl/stop"
+  rm -rf "${sock%/s.sock}"
+  pass "session-lock: Codex app threads share a daemon without sharing its lock; an exited thread frees it while the daemon lives"
+}
+
+test_codex_server_is_identified_by_its_subcommand
+test_codex_server_socket_follows_its_listen_flag
+test_codex_app_threads_share_a_daemon_without_sharing_its_lock
 test_version_named_session_is_identified_on_both_platforms
 test_harness_at_namespace_pid1_is_examined
 test_ordinary_paths_are_never_harness_processes
