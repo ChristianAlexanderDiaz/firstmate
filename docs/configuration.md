@@ -418,6 +418,22 @@ Open or merged PRs, a failed forge read, an issue that is not in a started state
 A successful spawn or relaunch restores In Progress, except that a relaunch preserves a ticket in a started state named exactly `In Review` (case-insensitive), because its PR is awaiting review.
 Backlog `block` and `unblock` commands mirror dependencies as Linear blocking relations when both tasks have eligible linked tickets.
 The heartbeat removes owned relations when a dependency clears through task completion.
+
+Each watcher heartbeat also runs a closed-ticket check that reads Linear and never writes it.
+It covers this home's local ships and scouts, linked by the backlog body's `Linear issue:` line or by a task id that is itself the ticket identifier in any letter case; it needs no `project` mapping, and `exclude_task` patterns stay excluded.
+A completed ticket (done), a canceled one (canceled, or duplicate when its state is named Duplicate), or one once assigned to the key's own user and now assigned elsewhere or to nobody (unassigned) completes the task for [automatic task cleanup](#automatic-task-cleanup-configauto-teardown); a ticket that reads open again withdraws that.
+A ship whose recorded PR is still open is kept, and one whose PR merged is left to its merge watch.
+A task kept for a lasting reason, such as unlanded work, an open PR, an open decision or captain call, a missing scout report, or automatic cleanup being off in this home, is raised to firstmate once as a notification; nothing is forced.
+The check visits at most 20 tasks per heartbeat, starts none after 60 seconds, and rotates through the rest; [`bin/fm-linear-lib.sh`](../bin/fm-linear-lib.sh) `closed-tickets` owns the mechanics.
+
+Tickets that live in another Linear workspace are read with that workspace's own key, named in the optional `config/linear-tickets`, which works with or without `config/linear`.
+Each line names one or more team keys and a trusted shell command that prints that workspace's key; a team named there never falls back to `config/linear`'s key, and a malformed line stops the check with one diagnostic.
+Like `config/linear`, the file is not inherited; configure each home whose workers carry such tickets.
+
+```text
+# Obviously fake example; replace locally with the intended teams and command.
+IS,ENG=security find-generic-password -s example-other-linear-api -w
+```
 Dependency sync leaves workflow status unchanged and preserves manually created relations.
 It never creates a ticket for a dependency.
 Sync never mutates a Triage issue, deletes an issue, or writes a cycle field.
@@ -608,12 +624,16 @@ Backend guides and other documents refer here instead of restating the resolutio
 ### Automatic task cleanup (config/auto-teardown)
 
 The optional presence flag `config/auto-teardown` enables ordinary completed-task cleanup for this home; it is absent and off by default.
+The flag is inherited into secondmate homes under the primary-authoritative contract owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md), so a primary that opts in opts its secondmates in too.
 Set `keep_open=1` in a task's `state/<id>.meta` to retain that worker, and remove that row to restore automatic cleanup.
 The retention row may appear before or after the PR metadata block.
 [`bin/fm-auto-teardown.sh`](../bin/fm-auto-teardown.sh) owns eligibility and invocation mechanics; normal teardown retains its safety gates and reports refusals without forcing cleanup.
 After handling a task, main's successful `fm-wake-drain.sh --ack-through ... --recovery-generation ...` attempts cleanup only for that acknowledgement's task status, turn-ended, or poll-check rows.
 Successful `fm-branch-outcome.sh mark-processed --through ...` attempts cleanup only for tasks named by the newly acknowledged captain outcomes.
 Presenting outcomes, reading branch outcomes, acknowledging unrelated wakes, and landing a local branch do not trigger a fleet cleanup scan.
+A completed task whose acknowledged cleanup did not finish, because its worker was still busy, a steer was unread, its branch had not landed yet or teardown refused, is retried on each watcher heartbeat while its status log stays unchanged; newer status waits for main's next acknowledgement.
+A ship or scout whose Linear ticket the [closed-ticket check](#linear-sync-configlinear) reads closed or reassigned is also complete, with no PR merged, once its worker is idle or exited and no decision or captain call is open; a scout still needs its report.
+Teardown's landed-work test still decides whether that local copy holds work, and its backlog item closes with a `no PR merged: Linear <ISSUE> <verdict>` note.
 Current completion, an idle harness, no pending steering, and the ordinary teardown gates are rechecked under the task's lifecycle locks.
 The setting applies across runtime backends and primary harnesses through these acknowledgement entrypoints.
 

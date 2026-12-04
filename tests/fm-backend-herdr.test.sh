@@ -3936,13 +3936,13 @@ test_projection_custom_parent_binding_keeps_exact_identity_and_shape() {
   dir="$TMP_ROOT/projection-custom-parent"; mkdir -p "$dir/responses"
   log="$dir/log"; resp="$dir/responses"
   fb=$(make_herdr_fakebin "$dir")
-  for mode in exact emoji stacked renamed missing-parent extra-tab; do
+  for mode in exact emoji stacked vocabulary renamed missing-parent extra-tab; do
     : > "$log"; rm -f "$resp/.count"
     jq -cn --arg mode "$mode" '
       {result:{workspaces:[
         {workspace_id:"w0",label:"custom launcher"},
         {workspace_id:"w1",label:(if $mode == "renamed" then "renamed" else "custom launcher" end)},
-        {workspace_id:"w2",label:((if $mode == "emoji" then "⏳ " elif $mode == "stacked" then "🔨 🔍 " else "" end) + "└ custom-bind · p:AbCdEfGhIjKlMnOpQrStUv")}
+        {workspace_id:"w2",label:((if $mode == "emoji" then "⏳ " elif $mode == "stacked" then "🔨 🔍 " elif $mode == "vocabulary" then "🪑 🔀 ✅ " else "" end) + "└ custom-bind · p:AbCdEfGhIjKlMnOpQrStUv")}
       ]}}
       | if $mode == "missing-parent" then .result.workspaces |= map(select(.workspace_id != "w1")) else . end
     ' > "$resp/1.out"
@@ -3957,7 +3957,7 @@ test_projection_custom_parent_binding_keeps_exact_identity_and_shape() {
           fmtest AbCdEfGhIjKlMnOpQrStUv w2 w2:t2 w2:p2 w1 "custom launcher" \
           "└ custom-bind · p:AbCdEfGhIjKlMnOpQrStUv" fm-custom-bind' "$ROOT" 2>&1)
     status=$?
-    want=1; case "$mode" in exact|emoji|stacked) want=0 ;; esac
+    want=1; case "$mode" in exact|emoji|stacked|vocabulary) want=0 ;; esac
     expect_code "$want" "$status" "custom parent binding $mode returned an unexpected verdict: $out"
     assert_not_contains "$(cat "$log")" $'\x1fcreate' "binding verification must remain read-only"
     assert_not_contains "$(cat "$log")" $'\x1fclose' "binding verification must not close an endpoint"
@@ -6798,9 +6798,9 @@ test_work_state_label_sync() {
     printf "%s" "$token"
   ' "$ROOT" "$dir/state" "$home") || fail "could not create emoji journal"
   base="└ emoji · p:$token"
-  for mode in initial unchanged replace stacked unknown foreign duplicate secondmate tmux remote failed flat shared \
+  for mode in initial unchanged replace stacked vocabulary unknown foreign duplicate secondmate tmux remote failed flat shared \
     relaunched relaunched-clear relaunched-projected relaunched-parent attempt; do
-    rm -f "$dir/responses/.count" "$dir/responses/3.exit"
+    rm -f "$dir/responses/.count" "$dir/responses/4.exit"
     : > "$dir/log"
     fm_write_meta "$dir/state/emoji.meta" "backend=herdr" "kind=ship" "herdr_session=fmtest" "herdr_workspace_id=w2" "herdr_tab_id=w2:t2" "herdr_pane_id=w2:p2"
     label=$base; want="🔨 $base"
@@ -6809,12 +6809,13 @@ test_work_state_label_sync() {
       unchanged) label="🔨 $base" ;;
       replace) label="⏳ $base" ;;
       stacked) label="🔍 💤 $base" ;;
+      vocabulary) label="🪑 🔀 ✅ $base" ;;
       unknown) label="🔨 $base"; want=$base ;;
       foreign) label="somebody else · p:$token" ;;
       secondmate) printf 'kind=secondmate\n' >> "$dir/state/emoji.meta" ;;
       tmux) printf 'backend=tmux\n' >> "$dir/state/emoji.meta" ;;
       remote) printf 'remote_host=other-host\n' >> "$dir/state/emoji.meta" ;;
-      failed) printf '1\n' > "$dir/responses/3.exit" ;;
+      failed) printf '1\n' > "$dir/responses/4.exit" ;;
       flat|shared)
         mv "$dir/state/emoji.herdr-presentation" "$dir/state/saved-journal"
         label=fm-emoji; want='🔨 fm-emoji'
@@ -6845,7 +6846,9 @@ test_work_state_label_sync() {
       {result:{workspaces:[{workspace_id:"w1",label:"firstmate"},{workspace_id:"w2",label:$label}]}}
       | if $mode == "duplicate" then .result.workspaces += [{workspace_id:"w3",label:$label}] else . end
     ' > "$dir/responses/1.out"
-    printf '%s\n' '{"result":{"pane":{"pane_id":"w2:p2","workspace_id":"w2","tab_id":"w2:t2"}}}' > "$dir/responses/2.out"
+    # The unlocked check reads the list once; a due rename rereads it under the lock.
+    cp "$dir/responses/1.out" "$dir/responses/2.out"
+    printf '%s\n' '{"result":{"pane":{"pane_id":"w2:p2","workspace_id":"w2","tab_id":"w2:t2"}}}' > "$dir/responses/3.out"
     rc=0
     out=$(PATH="$fb:$PATH" FM_HOME="$home" FM_HERDR_LOG="$dir/log" FM_HERDR_RESPONSES="$dir/responses" LABEL_TEST_DIR="$dir" \
       bash -c '. "$0/bin/fm-backend.sh"; fm_backend_source herdr
@@ -6856,11 +6859,15 @@ test_work_state_label_sync() {
       ' "$ROOT" "$dir" "$mode" 2>&1) || rc=$?
     mutations=$(tr '\037' ' ' < "$dir/log")
     case "$mode" in
-      initial|replace|stacked|unknown|failed|flat|relaunched|relaunched-clear|attempt)
+      initial|replace|stacked|vocabulary|unknown|failed|flat|relaunched|relaunched-clear|attempt)
         assert_contains "$mutations" "workspace rename w2 $want" "rename preserves the exact existing task name ($mode): $out"
         ;;
       *) assert_not_contains "$mutations" 'workspace rename' "unsafe or unchanged label must not rename ($mode): $out" ;;
     esac
+    # A label already current needs only the one unlocked read.
+    if [ "$mode" = unchanged ]; then
+      [ "$(grep -c 'workspace' "$dir/log")" = 1 ] || fail "a current label must not reread under the shared lock: $mutations"
+    fi
     if [ "$mode" = failed ]; then [ "$rc" -ne 0 ] || fail "failed rename must retry next sweep"
     else [ "$rc" -eq 0 ] || fail "label sync failed ($mode): $out"; fi
   done

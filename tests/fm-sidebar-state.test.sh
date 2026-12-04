@@ -358,6 +358,14 @@ expect Serving
 export LAB_BUDGET="$TMP_ROOT/budget.json" FM_RESOURCE_CONFIG="$TMP_ROOT/budget-config"
 printf '{"reason":"ready","queue":[{"task":"sample","controller":{"pid":%s},"waitedSeconds":720}]}' "$server" > "$LAB_BUDGET"
 expect 'Waiting for machine'
+# A queued spawn waits inside its own pane for a worker seat, behind one other
+# home's spawn; a compute job ahead of it is not a seat.
+printf '{"reason":"ready","queue":[{"task":"other","class":"worker","controller":{"pid":1},"waitedSeconds":900},{"task":"build","class":"test","controller":{"pid":1},"waitedSeconds":800},{"task":"sample","class":"worker","controller":{"pid":%s},"waitedSeconds":720}]}' \
+  "$server" > "$LAB_BUDGET"
+expect 'Waiting for seat'
+[[ $(bash "$script" sample) == *'2 of 2 in line, waited 12m 0s'* ]] || fail 'seat place in line absent'
+[ "$(bash "$script" sample --seat)" = '2 of 2 in line, waited 12m 0s' ] || fail 'the label seat query disagrees with the row'
+pass 'a queued spawn reads Waiting for seat with its place in line'
 kill "$server"
 wait "$server" 2>/dev/null || true
 unset FM_RESOURCE_CONFIG
@@ -372,6 +380,17 @@ bash "$script" sample --refresh
 [ "$(wc -l < "$LAB_LOG")" -eq "$before" ] || fail 'closed presentation received metadata'
 pass 'unsupported and closed presentation quietly omit metadata'
 write_meta
+# An open board's author waits on the captain unless it is working again.
+mkdir -p "$FM_HOME/state/procevent"
+printf 'adapter=lavish\nowner_task=sample\nargv:\n%s\npoll\n%s\n' \
+  "$ROOT/bin/fm-procevent-lavish.sh" "$TMP_ROOT/board.html" > "$FM_HOME/state/procevent/lavish-board.source"
+export LAB_LINE='state: paused · source: status-log · board ready' LAB_AGENT=alive LAB_BUSY=idle
+expect 'Needs you'
+export LAB_LINE='state: working · source: pane · busy' LAB_BUSY=working
+expect Working
+rm -r "$FM_HOME/state/procevent"
+unset LAB_BUSY
+pass 'an idle board author reads Needs you, and one at work reads Working'
 export LAB_SHARED=1
 before=$(wc -l < "$LAB_LOG")
 bash "$script" sample --refresh
@@ -412,7 +431,7 @@ fm_sidebar_classify 'state: parked · source: run-step · gate' dead ship yes no
 [ "$(fm_sidebar_wake_owner alive stalled)" = watcher ] || fail 'wedge recovery ownership duplicated'
 pass 'shared precedence and recovery ownership'
 herdr workspace list --session lab > "$TMP_ROOT/after.json"
-python3 - "$TMP_ROOT/before.json" "$TMP_ROOT/after.json" "$LAB_LOG" <<'PY'
+python3 - "$TMP_ROOT/before.json" "$TMP_ROOT/after.json" "$LAB_LOG" "$FM_SIDEBAR_PRIORITY" <<'PY'
 import json, sys
 for label, path in zip(('before', 'after'), sys.argv[1:3]):
     entries = json.load(open(path))['result']['workspaces']
@@ -420,7 +439,7 @@ for label, path in zip(('before', 'after'), sys.argv[1:3]):
     print(f'{label}: {missing}/{len(entries)} entries without an explicit status')
 labels = {arg.split('=', 1)[1] for line in open(sys.argv[3]) for arg in json.loads(line)
           if arg.startswith('fm_status=')}
-assert len(labels) == 9, labels
+assert labels == set(json.loads(sys.argv[4])), labels
 print('distinct labels:', len(labels))
 PY
 # A bounded sweep advances its cursor before a read, so an unreadable task does

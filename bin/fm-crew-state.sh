@@ -234,12 +234,31 @@ FM_CREW_STATE_RUNS_LIMIT=${FM_CREW_STATE_RUNS_LIMIT:-200}
 case "$FM_CREW_STATE_RUNS_LIMIT" in ''|*[!0-9]*) FM_CREW_STATE_RUNS_LIMIT=200 ;; esac
 SEP=' · '
 
+# A queued spawn waits inside its own pane for a host-budget worker seat. The
+# watcher's label sweep lists the queued task ids once in FM_SEAT_QUEUED_TASKS;
+# bin/fm-sidebar-facts.py, through fm-sidebar-state.sh --seat, proves the
+# request belongs to this pane, the same fact the sidebar shows.
+seat_waiting() {
+  [ "${TASK_BACKEND:-}" = herdr ] || return 1
+  if [ "${FM_SEAT_QUEUED_TASKS+set}" = set ]; then
+    case " $FM_SEAT_QUEUED_TASKS " in *" $ID "*) ;; *) return 1 ;; esac
+  fi
+  "$SCRIPT_DIR/fm-sidebar-state.sh" "$ID" --seat >/dev/null 2>&1
+}
+
 # Derive presentation from the same attributed run and reconciled declaration
 # as the canonical verdict. No pane glyphs or free-form wait prose are parsed.
+# The vocabulary (bin/backends/herdr.sh FM_BACKEND_HERDR_WORK_STATE_EMOJI) names
+# running (🔨 building, 🔍 review, ⏳ checks or automatic merge, 💤 an external
+# wait), 🪑 waiting for a seat, 🙋 waiting on the captain, 🔀 waiting on merge
+# and ✅ done.
 work_state_emoji() {  # <state> <source>
   local pr='' active=0
   case "${KIND:-}" in secondmate) return ;; esac
   [ -z "${REMOTE_HOST:-}" ] || return
+  if seat_waiting; then printf '🪑'; return; fi
+  # An open board's author waits on the captain's answers unless it is working.
+  if [ "$1" != working ] && fm_board_authored "$STATE" "$ID"; then printf '🙋'; return; fi
   [ "$1" != unknown ] || return
   if [ "${HAVE_RUN:-0}" = 1 ] && [ "$2" = run-step ]; then
     active=1
@@ -249,9 +268,9 @@ work_state_emoji() {  # <state> <source>
     fi
   fi
   [ -n "$pr" ] || { fm_pr_metadata_identity_parse "$META" && pr=$FM_PR_META_URL; }
-  # A merged task has no presentation state; never mint a merged check mark.
+  # Only positive merge evidence marks a ship done, never its own declaration.
   if [ -n "$pr" ] && fm_pr_poll_retirement_receipt_valid "$STATE" "$ID" \
-    && [ "$FM_PR_RETIRE_URL" = "$pr" ]; then return; fi
+    && [ "$FM_PR_RETIRE_URL" = "$pr" ]; then printf '✅'; return; fi
   if [ "$2" = status-log ]; then
     if status_is_captain_held "${LOG_LINE:-}"; then printf '🙋'; return; fi
     case "${LOG_VERB:-}" in needs-decision|blocked) printf '🙋'; return ;; esac
@@ -276,12 +295,15 @@ work_state_emoji() {  # <state> <source>
       else printf '🔨'; fi
       ;;
     done)
-      if [ "$2" = status-log ] && [ "${KIND:-}" = ship ] \
-        && [ "$(meta_value mode)" = local-only ] && [ "$(meta_value yolo)" != on ]; then
-        printf '🙋'
+      if [ "${KIND:-}" = scout ]; then
+        printf '✅'
+      elif [ "$2" = status-log ] && [ "${KIND:-}" = ship ] \
+        && [ "$(meta_value mode)" = local-only ]; then
+        if [ "$(meta_value yolo)" = on ]; then printf '⏳'
+        else printf '🔀'; fi
       elif [ -n "$pr" ] || log_reports_ci_ready; then
         if [ "$(meta_value yolo)" = on ]; then printf '⏳'
-        else printf '🙋'; fi
+        else printf '🔀'; fi
       fi
       ;;
   esac

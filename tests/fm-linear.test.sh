@@ -153,6 +153,15 @@ elif q.startswith('query Attachments'):
 elif q.startswith('mutation AttachPR'):
     attachments.append(v['input']['url'])
     data = {'attachmentCreate': {'success': True}}
+elif q.startswith('query Closure'):
+    # Read-only and possibly concurrent with the heartbeat's background check,
+    # so it answers without writing the fixture back.
+    issue = next((i for i in issues if i['identifier'] == v['id']), None)
+    print(json.dumps({'data': {'viewer': {'id': 'me'}, 'issue': None if issue is None else {
+        'identifier': issue['identifier'],
+        'state': {'type': issue['state']['type'], 'name': issue['state'].get('name', '')},
+        'assignee': {'id': 'me'}, 'history': {'nodes': [], 'pageInfo': {'hasNextPage': False}}}}}))
+    sys.exit(0)
 else:
     raise AssertionError(q)
 issuefile.write_text(json.dumps(issues))
@@ -1046,6 +1055,31 @@ wait "$holder" 2>/dev/null || true
 assert_equals '' "$out" 'heartbeat with nothing due ignores a held lifecycle lock'
 [ "$((SECONDS - before))" -lt 5 ] || fail 'heartbeat waited on a held lifecycle lock'
 pass 'heartbeat takes the lifecycle lock only when a task has work due'
+
+make_case closed-ticket-check
+seed_issue completed
+tasks update "$TASK" --body 'Linear issue: ABC-42' >/dev/null
+fm_write_meta "$HOME_DIR/state/$TASK.meta" 'kind=ship' 'backend=tmux' 'window=fm-work' 'harness=claude' \
+  'spawn_gen=example' "pr=$PR"
+printf 'state: open\n' > "$CASE/pr-state"
+out=$(sync_event closed-tickets 2>&1)
+assert_contains "$out" "ticket-closed: $TASK reported: kept: its PR $PR is still open" 'an open PR keeps a closed-ticket task'
+assert_equals '' "$(sed -n 's/^observed_at=//p' "$HOME_DIR/state/$TASK.ticket-closed")" \
+  'an open PR records no completion time'
+assert_equals 0 "$(mutations)" 'the closed-ticket check never writes Linear'
+out=$(sync_event closed-tickets 2>&1)
+assert_equals '' "$out" 'an unchanged open PR is reported once'
+printf 'exclude_task=wo*\n' >> "$HOME_DIR/config/linear"
+rm "$HOME_DIR/state/$TASK.ticket-closed"
+before=$(count 'query Closure')
+out=$(sync_event closed-tickets 2>&1)
+assert_equals '' "$out" 'excluded work is skipped quietly'
+assert_equals "$before" "$(count 'query Closure')" 'excluded work is not read'
+printf 'bad line\n' > "$HOME_DIR/config/linear-tickets"
+out=$(sync_event closed-tickets 2>&1)
+assert_equals 'ticket-closed: config/linear-tickets has a malformed line; nothing was checked' "$out" \
+  'a malformed workspace line stops the check'
+pass 'the closed-ticket check reads Linear only, keeps a task whose PR is open, and honors exclusions'
 
 make_case timeout
 touch "$CASE/slow"

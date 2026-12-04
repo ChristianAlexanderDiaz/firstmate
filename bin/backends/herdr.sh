@@ -780,15 +780,19 @@ fm_backend_herdr_projection_workspace_label() {  # <task-id> <projection-id>
   printf '└ %s · p:%s' "$(fm_backend_herdr_projection_concise_task_label "$1")" "$2"
 }
 
-# Only these presentation prefixes are removable; the remaining label is identity
-# evidence. Keep this vocabulary aligned with the state reader's emoji output.
+# The one work-state label vocabulary. bin/fm-crew-state.sh's work_state_emoji
+# chooses among these; only these prefixes are removable, so the remaining
+# label stays identity evidence for every reader below.
+FM_BACKEND_HERDR_WORK_STATE_EMOJI='🔨 🔍 ⏳ 💤 🪑 🙋 🔀 ✅'
+FM_BACKEND_HERDR_WORK_STATE_PREFIX_RE="^((${FM_BACKEND_HERDR_WORK_STATE_EMOJI// /|}) )+"
+
 fm_backend_herdr_work_state_label_base() {  # <label>
-  local label=$1
-  while :; do
-    case "$label" in
-      '🔨 '*|'🔍 '*|'⏳ '*|'🙋 '*|'💤 '*) label=${label#* } ;;
-      *) break ;;
-    esac
+  local label=$1 emoji stripped=1 IFS=' '
+  while [ "$stripped" = 1 ]; do
+    stripped=0
+    for emoji in $FM_BACKEND_HERDR_WORK_STATE_EMOJI; do
+      case "$label" in "$emoji "*) label=${label#"$emoji "}; stripped=1 ;; esac
+    done
   done
   printf '%s' "$label"
 }
@@ -803,7 +807,7 @@ fm_backend_herdr_work_state_label_base() {  # <label>
 # their own host.
 fm_backend_herdr_work_state_label_sync() {  # <meta> <state-dir> <id> <emoji>
   local meta=$1 state=$2 id=$3 emoji=$4 session lock rc=0
-  case "$emoji" in ''|🔨|🔍|⏳|🙋|💤) ;; *) return 1 ;; esac
+  case " $FM_BACKEND_HERDR_WORK_STATE_EMOJI " in *" $emoji "*) ;; *) [ -z "$emoji" ] || return 1 ;; esac
   [ "$(fm_meta_get "$meta" backend)" = herdr ] || return 0
   case "$(fm_meta_get "$meta" kind)" in ''|ship|scout) ;; *) return 0 ;; esac
   case "$id" in 2ndmate-*) return 0 ;; esac
@@ -812,6 +816,11 @@ fm_backend_herdr_work_state_label_sync() {  # <meta> <state-dir> <id> <emoji>
   [ -n "$session" ] || return 0
   # shellcheck source=bin/fm-wake-lib.sh
   . "$FM_BACKEND_HERDR_ROOT/bin/fm-wake-lib.sh"
+  # Most sweeps find the label already current. A read-only check first keeps
+  # them off the presentation lock every home shares; a rename rechecks under it.
+  fm_backend_herdr_work_state_label_sync_locked "$meta" "$state" "$id" "$emoji" "$session" check || rc=$?
+  [ "$rc" = 10 ] || return "$rc"
+  rc=0
   lock=$(fm_backend_herdr_presentation_session_lock_path "$session") || return 1
   fm_lock_try_acquire "$lock" || return 0
   fm_backend_herdr_work_state_label_sync_locked "$meta" "$state" "$id" "$emoji" "$session" || rc=$?
@@ -819,8 +828,9 @@ fm_backend_herdr_work_state_label_sync() {  # <meta> <state-dir> <id> <emoji>
   return "$rc"
 }
 
-fm_backend_herdr_work_state_label_sync_locked() {  # <meta> <state> <id> <emoji> <session>
-  local meta=$1 state=$2 id=$3 emoji=$4 session=$5 workspace pane tab home list label base desired info journal expected suffix=
+# With "check", nothing is renamed: 10 means a rename is due.
+fm_backend_herdr_work_state_label_sync_locked() {  # <meta> <state> <id> <emoji> <session> [check]
+  local meta=$1 state=$2 id=$3 emoji=$4 session=$5 mode=${6:-rename} workspace pane tab home list label base desired info journal expected suffix=
   workspace=$(fm_meta_get "$meta" herdr_workspace_id)
   pane=$(fm_meta_get "$meta" herdr_pane_id)
   tab=$(fm_meta_get "$meta" herdr_tab_id)
@@ -858,6 +868,7 @@ fm_backend_herdr_work_state_label_sync_locked() {  # <meta> <state> <id> <emoji>
   [ "$base" = "$expected" ] || return 0
   desired="${emoji:+$emoji }$base"
   [ "$desired" != "$label" ] || return 0
+  [ "$mode" != check ] || return 10
   # The review viewer may share the worker's tab; it does not own the workspace.
   info=$(fm_backend_herdr_cli "$session" pane get "$pane" 2>/dev/null) || return 1
   printf '%s' "$info" | jq -e --arg ws "$workspace" --arg p "$pane" --arg t "$tab" '
@@ -1792,7 +1803,7 @@ fm_backend_herdr_presentation_main_workspace() {  # <session>
 # Every move lifts one workspace to a smaller index, so insert_index means the
 # same thing before and after the moved workspace is removed.
 fm_backend_herdr_presentation_arrange_plan() {  # <owners-json> [<main-workspace-id>]
-  jq -c --argjson owners "$1" --arg main "${2:-}" '
+  jq -c --argjson owners "$1" --arg main "${2:-}" --arg wsp "$FM_BACKEND_HERDR_WORK_STATE_PREFIX_RE" '
     def is_main: $main != "" and .workspace_id == $main;
     def is_top_level:
       is_main
@@ -1801,7 +1812,7 @@ fm_backend_herdr_presentation_arrange_plan() {  # <owners-json> [<main-workspace
     def top_name: if is_main then "firstmate" else .label end;
     def legacy_owner:
       if (.label | type) == "string"
-      then ([.label | sub("^((🔨|🔍|⏳|🙋|💤) )+"; "") | capture("^(?<o>firstmate|2ndmate-[^/]+)/.+ · p:[A-Za-z0-9_-]{22}$")] | .[0].o)
+      then ([.label | sub($wsp; "") | capture("^(?<o>firstmate|2ndmate-[^/]+)/.+ · p:[A-Za-z0-9_-]{22}$")] | .[0].o)
       else null
       end;
     (.result.workspaces // null) as $s
@@ -3031,11 +3042,12 @@ fm_backend_herdr_projection_live_binding_matches() {  # <session> <token> <works
     --arg workspace "$workspace" \
     --arg parent_workspace "$parent_workspace" \
     --arg parent_label "$parent_label" \
-    --arg workspace_label "$workspace_label" '
+    --arg workspace_label "$workspace_label" \
+    --arg wsp "$FM_BACKEND_HERDR_WORK_STATE_PREFIX_RE" '
       (.result.workspaces // null) as $spaces
       | select(($spaces | type) == "array")
       | select(([$spaces[]? | select(.workspace_id == $workspace)] | length) == 1)
-      | select(([$spaces[]? | select(.workspace_id == $workspace and (.label | sub("^((🔨|🔍|⏳|🙋|💤) )+"; "")) == $workspace_label)] | length) == 1)
+      | select(([$spaces[]? | select(.workspace_id == $workspace and (.label | sub($wsp; "")) == $workspace_label)] | length) == 1)
       | select(([$spaces[]? | select((.label | type) == "string" and (.label | endswith(" · p:" + $token)))] | length) == 1)
       | select(([$spaces[]? | select((.label | type) == "string" and (.label | endswith(" · p:" + $token)) and .workspace_id == $workspace)] | length) == 1)
       | select(([$spaces[]? | select(.workspace_id == $parent_workspace and .label == $parent_label)] | length) == 1)
@@ -4430,7 +4442,7 @@ fm_backend_herdr_projection_order_best_effort() {  # <session> <created-workspac
     echo "warning: herdr presentation ordering could not list workspaces; leaving worker in Herdr's current order" >&2
     return 0
   }
-  analysis=$(printf '%s' "$list" | jq -c --arg created "$created" --arg parent "$parent" --arg parent_ws "$parent_ws" --arg group_key "$group_key" '
+  analysis=$(printf '%s' "$list" | jq -c --arg created "$created" --arg parent "$parent" --arg parent_ws "$parent_ws" --arg group_key "$group_key" --arg wsp "$FM_BACKEND_HERDR_WORK_STATE_PREFIX_RE" '
     def is_parent:
       if ($parent_ws | length) > 0
       then .workspace_id == $parent_ws
@@ -4441,12 +4453,12 @@ fm_backend_herdr_projection_order_best_effort() {  # <session> <created-workspac
       and ((.label == "firstmate") or (.label | test("^2ndmate-[^/]+$")));
     def is_new_child:
       (.label | type) == "string"
-      and (.label | sub("^((🔨|🔍|⏳|🙋|💤) )+"; "") | test("^└ .+ · p:[A-Za-z0-9_-]{22}$"));
+      and (.label | sub($wsp; "") | test("^└ .+ · p:[A-Za-z0-9_-]{22}$"));
     def is_legacy_child:
       (.label | type) == "string"
-      and (.label | sub("^((🔨|🔍|⏳|🙋|💤) )+"; "") | test("^(firstmate|2ndmate-[^/]+)/.+ · p:[A-Za-z0-9_-]{22}$"));
+      and (.label | sub($wsp; "") | test("^(firstmate|2ndmate-[^/]+)/.+ · p:[A-Za-z0-9_-]{22}$"));
     def is_legacy_child_for($owner):
-      is_legacy_child and (.label | sub("^((🔨|🔍|⏳|🙋|💤) )+"; "") | startswith($owner + "/"));
+      is_legacy_child and (.label | sub($wsp; "") | startswith($owner + "/"));
     def is_child_for($owner):
       is_new_child or is_legacy_child_for($owner);
     (.result.workspaces // null) as $spaces

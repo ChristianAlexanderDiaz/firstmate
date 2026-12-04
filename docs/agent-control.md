@@ -56,9 +56,11 @@ The clear is refused before anything is sent when the recorded backend cannot de
 [`fm_composer_blocking_dialog`](../bin/fm-composer-lib.sh) owns the recognised set, which today is only Claude's background-task exit picker; [its verification record](verification/runtime-backends.md#claude-background-task-exit-picker) lists the dialogs that are not covered.
 
 **Teardown and discard are not verbs and will not become verbs.**
-`exit` stops an agent and preserves everything else.
+`exit` stops an agent and preserves its work.
+On Herdr a stopped ship or scout's own pane then closes, while its branch, local copy, uncommitted changes, records and PR merge watch stay; its result line ends with `presentation=closed`, or `presentation=kept` when the close must wait for the next heartbeat.
+`resume` or `relaunch` reopens it in a new pane, and other backends keep the stopped endpoint.
 Removing a worktree or discarding work stays with [`bin/fm-teardown.sh`](../bin/fm-teardown.sh), which owns the landed-work test.
-The independent [waiting-worker presentation cleanup](herdr-backend.md#waiting-worker-presentation) can close an exited worker's Herdr workspace while retaining its unlanded work.
+The [waiting-worker presentation cleanup](herdr-backend.md#waiting-worker-presentation) owns that close, and on each heartbeat also stops finished idle workers through `exit --finished` and closes other workers that are not running.
 
 ### Saved conversations
 

@@ -12,6 +12,7 @@
 #        fm-control.sh <task-id> relaunch --usage-limit
 #        fm-control.sh <task-id> exit|relaunch --captain-wait
 #        fm-control.sh <task-id> exit --machine-pressure
+#        fm-control.sh <task-id> exit --finished
 # --machine-pressure is the sole board-author exit exception: fresh same-boot
 # RAM/thermal pressure and the longest-idle live author are required. It records
 # board_pressure_closed_at in task metadata after verified exit. On an answer,
@@ -20,6 +21,10 @@
 # --captain-wait is the watcher-owned conditional parking operation;
 # bin/fm-captain-wait-lib.sh owns eligibility, journal and answer binding.
 # It never changes a busy worker or supplies a decision on its behalf.
+#
+# --finished is the presentation sweep's stop for a finished worker. Under the
+# control lock it rechecks bin/fm-presentation-close.sh --finished-eligible
+# and refuses, rather than interrupts, a worker that turned busy.
 #
 # Why this exists, and how it differs from fm-send.sh. bin/fm-send.sh is the
 # DATA plane: conversational text for the agent to read, always routing-marked
@@ -47,8 +52,13 @@
 #              an idle agent (Devin's revert picker) sends its later presses
 #              only after the first press rendered a running turn, and
 #              otherwise reports `cancel=not-running` having sent one press.
-#   exit       Stop the agent, preserving its terminal endpoint, worktree, and
-#              every uncommitted change. Interrupts first when the task reads
+#   exit       Stop the agent, preserving its worktree, branch, records and
+#              every uncommitted change. On Herdr a ship or scout's own pane
+#              then closes through bin/fm-presentation-close.sh --stopped,
+#              which records the deliberate stop for the heartbeat to retry;
+#              other backends keep their endpoint. The trailing
+#              presentation=closed|kept field reports that close. Resume or
+#              relaunch reopens a closed pane. Interrupts first when the task reads
 #              busy, then submits the harness's exit command. Claude's exact
 #              background-task exit picker is confirmed once if this command
 #              opens it; an already-open picker still refuses. Postcondition:
@@ -123,9 +133,9 @@
 #              running.
 #
 # Teardown and discard are NOT verbs here and never will be. `exit` stops an
-# agent and preserves everything else; removing a worktree or discarding work
-# stays with bin/fm-teardown.sh, which owns the landed-work test. Independent
-# waiting-worker presentation cleanup is owned by bin/fm-presentation-close.sh.
+# agent and preserves its work; removing a worktree or discarding work
+# stays with bin/fm-teardown.sh, which owns the landed-work test. Closing a
+# stopped worker's pane is owned by bin/fm-presentation-close.sh.
 #
 # `resume` reopens the recorded Claude or Codex conversation, without submitting
 # the launch brief, changing its profile, or choosing a recent session. It
@@ -312,6 +322,7 @@ CLAUDE_ACCOUNT_SET=0
 USAGE_LIMIT=0
 CAPTAIN_WAIT=0
 MACHINE_PRESSURE=0
+FINISHED_EXIT=0
 BOARD_PRESSURE_LOCK=
 control_want_value=
 for control_arg in "$@"; do
@@ -338,6 +349,7 @@ for control_arg in "$@"; do
     --usage-limit) USAGE_LIMIT=1 ;;
     --captain-wait) CAPTAIN_WAIT=1 ;;
     --machine-pressure) MACHINE_PRESSURE=1 ;;
+    --finished) FINISHED_EXIT=1 ;;
     --harness) control_want_value=harness ;;
     --harness=*) NEW_HARNESS=${control_arg#--harness=}; HARNESS_SET=1 ;;
     --model) control_want_value=model ;;
@@ -379,6 +391,10 @@ if [ "$CAPTAIN_WAIT" = 1 ]; then
 fi
 if [ "$MACHINE_PRESSURE" = 1 ]; then
   [ "$VERB" = exit ] && [ "$CAPTAIN_WAIT" = 0 ] || die '--machine-pressure requires an explicit exit without captain-wait'
+fi
+if [ "$FINISHED_EXIT" = 1 ]; then
+  [ "$VERB" = exit ] && [ "$CAPTAIN_WAIT$MACHINE_PRESSURE" = 00 ] \
+    || die '--finished requires a plain exit without captain-wait or machine-pressure'
 fi
 if [ "$USAGE_LIMIT" = 1 ]; then
   [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] \
@@ -862,7 +878,7 @@ do_exit() {
   # A busy agent is interrupted first before the exit command is submitted.
   case "$(busy_verdict)" in
     busy*)
-      [ "$CAPTAIN_WAIT$MACHINE_PRESSURE" = 00 ] || die "worker became busy before parking"
+      [ "$CAPTAIN_WAIT$MACHINE_PRESSURE$FINISHED_EXIT" = 000 ] || die "worker became busy before parking"
       cancel=$(deliver_interrupt) || return $?
       state=$(agent_state)
       case "$state" in
@@ -1516,6 +1532,12 @@ case "$VERB" in
     echo "interrupt-delivered $ID harness=$HARNESS backend=$BACKEND verified=$proof"
     ;;
   exit)
+    if [ "$FINISHED_EXIT" = 1 ]; then
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        FM_DATA_OVERRIDE="$DATA" \
+        "$SCRIPT_DIR/fm-presentation-close.sh" --finished-eligible "$ID" \
+        || die "task $ID is no longer a finished, idle worker; nothing was stopped"
+    fi
     result=$(do_exit)
     if [ "$MACHINE_PRESSURE" = 1 ] && [ "$result" = stopped ]; then
       pressure_meta_lock=$(fm_meta_lock_path "$META")
@@ -1533,7 +1555,25 @@ case "$VERB" in
       fi
       fm_lock_release "$pressure_meta_lock"
     fi
-    echo "$result $ID harness=$HARNESS backend=$BACKEND endpoint=$T worktree=$WT"
+    presentation=
+    if [ "$BACKEND" = herdr ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
+      case "$result" in
+        stopped|already-stopped|endpoint-gone)
+          # A deliberate stop closes the worker's own pane while its local copy,
+          # branch, PR watch and records stay; resume or relaunch reopens it.
+          # The heartbeat retries a close this attempt could not finish.
+          presentation=' presentation=kept'
+          if FM_PRESENTATION_CONTROL_LOCK_PID=$$ FM_HOME="$FM_HOME" \
+            FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+            FM_DATA_OVERRIDE="$DATA" \
+            "$SCRIPT_DIR/fm-presentation-close.sh" --stopped "$ID" >/dev/null 2>&1 \
+            && [ "$(fm_meta_get "$META" presentation)" = closed ]; then
+            presentation=' presentation=closed'
+          fi
+          ;;
+      esac
+    fi
+    echo "$result $ID harness=$HARNESS backend=$BACKEND endpoint=$T worktree=$WT$presentation"
     ;;
   relaunch)
     if [ -f "$CONFIG/$FM_WORKER_ACCOUNT_FAILOVER_FILE" ]; then

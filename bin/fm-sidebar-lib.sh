@@ -2,17 +2,18 @@
 # Display vocabulary owner. Sources no state and performs no I/O.
 # fm_sidebar_classify <crew-line> <agent-state> <kind> <captain-call>
 #                     <landed> <machine-detail> <service-detail> <stall-detail>
-#                     [unused] [backend-busy-state]
+#                     [unused] [backend-busy-state] [seat-detail]
 # Sets FM_SIDEBAR_WORD and FM_SIDEBAR_DETAIL. Empty word means insufficient
 # evidence, never a claim that an unreadable endpoint is dead.
 # The watcher reporter and crew-state --sidebar use this same classifier.
 # Captain ownership wins over recovery; landed is positive merge evidence,
-# never the worker's done declaration. A parked ask-user is Needs me even when
-# its worker exited; current unattended gates are eligible for recovery.
+# never the worker's done declaration. A queued spawn's seat wait is its current
+# truth whatever an earlier incarnation declared. A parked ask-user is Needs me
+# even when its worker exited; current unattended gates are eligible for recovery.
 # Shared workspace urgency is separate from evidence precedence within a task.
-FM_SIDEBAR_PRIORITY='["Needs me","Stuck","Needs you","Waiting for machine","Checking","Working","Serving","Idle","Done"]'
+FM_SIDEBAR_PRIORITY='["Needs me","Stuck","Needs you","Waiting for machine","Waiting for seat","Checking","Working","Serving","Idle","Done"]'
 fm_sidebar_classify() {
-  local line=$1 agent=$2 kind=$3 captain=$4 landed=$5 machine=$6 service=$7 stall=$8
+  local line=$1 agent=$2 kind=$3 captain=$4 landed=$5 machine=$6 service=$7 stall=$8 seat=${11:-}
   local state source detail part human=0
   FM_SIDEBAR_WORD='' FM_SIDEBAR_DETAIL=''
   state=${line#state: }; state=${state%% *}
@@ -27,6 +28,8 @@ fm_sidebar_classify() {
     FM_SIDEBAR_WORD='Needs you'; FM_SIDEBAR_DETAIL=$detail
   elif [ "$landed" = yes ]; then
     FM_SIDEBAR_WORD=Done; FM_SIDEBAR_DETAIL=landed
+  elif [ -n "$seat" ]; then
+    FM_SIDEBAR_WORD='Waiting for seat'; FM_SIDEBAR_DETAIL=$seat
   elif [ "$state" = blocked ] || { [ "$state" = parked ] && { [ "$human" = 1 ] || [ "$source" = status-log ]; }; }; then
     FM_SIDEBAR_WORD='Needs me'; FM_SIDEBAR_DETAIL=$detail
   elif [ "$state" = parked ] && { [ "$agent" = dead ] || [ "$agent" = missing ]; }; then
