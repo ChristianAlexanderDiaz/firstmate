@@ -11,6 +11,7 @@
 #                                         (--note <text> | --note-file <path>)
 #        fm-control.sh <task-id> relaunch --usage-limit
 #        fm-control.sh <task-id> exit|relaunch --captain-wait
+#        fm-control.sh <task-id> exit|relaunch --worker-limits
 #        fm-control.sh <task-id> exit --machine-pressure
 #        fm-control.sh <task-id> exit --finished
 # --machine-pressure is the sole board-author exit exception: fresh same-boot
@@ -18,9 +19,13 @@
 # board_pressure_closed_at in task metadata after verified exit. On an answer,
 # use `resume` (the saved-session path), then ordinary fm-send delivery.
 #
-# --captain-wait is the watcher-owned conditional parking operation;
-# bin/fm-captain-wait-lib.sh owns eligibility, journal and answer binding.
-# It never changes a busy worker or supplies a decision on its behalf.
+# --captain-wait runs only the 30-minute idle captain-wait parking.
+# --worker-limits, the watcher's call, adds the wall-clock bounds: any other
+# declared wait parks after 24h and an overlong turn is interrupted and exited
+# (default 24h). bin/fm-captain-wait-lib.sh owns eligibility, journals and
+# answer binding for both. Neither supplies a decision on a worker's behalf,
+# parks a provably busy worker for a wait, or closes a board author, and every
+# worker-limit exit or refusal is reported once.
 #
 # --finished is the presentation sweep's stop for a finished worker. Under the
 # control lock it rechecks bin/fm-presentation-close.sh --finished-eligible
@@ -237,6 +242,8 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 . "$SCRIPT_DIR/fm-classify-lib.sh"
 # shellcheck source=bin/fm-captain-wait-lib.sh
 . "$SCRIPT_DIR/fm-captain-wait-lib.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$SCRIPT_DIR/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-agent-session-lib.sh
 . "$SCRIPT_DIR/fm-agent-session-lib.sh"
 RESUME_MODE=0
@@ -321,6 +328,10 @@ NEW_CLAUDE_ACCOUNT=
 CLAUDE_ACCOUNT_SET=0
 USAGE_LIMIT=0
 CAPTAIN_WAIT=0
+WORKER_LIMITS=0
+# Set only by the worker-limit policy for its own exits; never from the caller.
+WORKER_TURN_STOP=0
+EXIT_INTERRUPT_UNKNOWN=0
 MACHINE_PRESSURE=0
 FINISHED_EXIT=0
 BOARD_PRESSURE_LOCK=
@@ -348,6 +359,7 @@ for control_arg in "$@"; do
   case "$control_arg" in
     --usage-limit) USAGE_LIMIT=1 ;;
     --captain-wait) CAPTAIN_WAIT=1 ;;
+    --worker-limits) CAPTAIN_WAIT=1; WORKER_LIMITS=1 ;;
     --machine-pressure) MACHINE_PRESSURE=1 ;;
     --finished) FINISHED_EXIT=1 ;;
     --harness) control_want_value=harness ;;
@@ -811,12 +823,14 @@ board_exit_guard() {
 # do_exit: stop the running agent, preserving endpoint and worktree. Prints
 # `already-stopped`, `endpoint-gone`, or `stopped`.
 do_exit() {
-  local state cmd hazard verdict composer_state cancel absence interrupt_result=not-needed dialog
+  local state cmd hazard verdict composer_state cancel absence interrupt_result=not-needed dialog parking_json
+  local busy_state interrupted=0
   require_state_verified_backend exit
   state=$(agent_state)
   if [ "$CAPTAIN_WAIT" = 1 ] && { [ "$VERB" = relaunch ] || [ "$VERB" = resume ]; }; then
-    fm_captain_wait_matches "$STATE/$ID.captain-wait" "$META" "$ID" \
-      && [ "$state" = dead ] || die "parked worker identity or liveness changed before relaunch"
+    if ! { fm_captain_wait_matches "$STATE/$ID.captain-wait" "$META" "$ID" && fm_captain_wait_stopped; }; then
+      die "parked worker identity or liveness changed before relaunch"
+    fi
   fi
   case "$state" in
     reused)
@@ -872,27 +886,45 @@ do_exit() {
   # its explicit unavailable-session fallback). Only stopping a live author
   # needs the board lifetime guard.
   board_exit_guard || return $?
+  if [ "${WORKER_TURN_STOP:-0}" = 1 ]; then
+    fm_worker_limits_turn_guard || die 'turn identity changed before ceiling exit'
+  fi
   if [ "$CAPTAIN_WAIT" = 1 ] && [ "$VERB" = exit ]; then
     fm_captain_wait_exit_guard || die "captain wait or idle evidence changed before exit"
   fi
   # A busy agent is interrupted first before the exit command is submitted.
-  case "$(busy_verdict)" in
-    busy*)
-      [ "$CAPTAIN_WAIT$MACHINE_PRESSURE$FINISHED_EXIT" = 000 ] || die "worker became busy before parking"
-      cancel=$(deliver_interrupt) || return $?
-      state=$(agent_state)
-      case "$state" in
-        dead)
-          retire_busy_incarnation
-          printf 'stopped'
-          return 0
-          ;;
-        alive) interrupt_result="delivered verified=agent-alive cancel=$cancel" ;;
-        missing) die "task $ID's recorded endpoint disappeared after interrupt delivery, so exit cannot prove whether the agent stopped" ;;
-        *) die "task $ID's endpoint reads '$state' after interrupt delivery rather than a positively classified state; exit cannot prove whether the agent stopped" ;;
-      esac
-      ;;
+  # A worker-limit caller sets EXIT_INTERRUPT_UNKNOWN because unknown semantic
+  # state can hide an open turn; parking never interrupts a provably busy turn.
+  busy_state=$(busy_verdict)
+  case "$busy_state" in
+    busy*) interrupted=1 ;;
+    unknown*) [ "${EXIT_INTERRUPT_UNKNOWN:-0}" != 1 ] || interrupted=1 ;;
   esac
+  if [ "$interrupted" = 1 ]; then
+    case "$busy_state" in
+      busy*) [ "$CAPTAIN_WAIT$MACHINE_PRESSURE$FINISHED_EXIT" = 000 ] || die "worker became busy before parking" ;;
+    esac
+    cancel=$(deliver_interrupt) || return $?
+    state=$(agent_state)
+    case "$state" in
+      dead)
+        retire_busy_incarnation
+        printf 'stopped'
+        return 0
+        ;;
+      alive)
+        interrupt_result="delivered verified=agent-alive cancel=$cancel"
+        if [ "$CAPTAIN_WAIT" = 1 ]; then
+          # This interruption legitimately changes semantic evidence; retain
+          # the same generation and wait occurrence for the final guard.
+          parking_json=$(jq --arg busy "$(fm_captain_wait_evidence "$ID")" '.busy=$busy' "$STATE/$ID.captain-wait") || return 1
+          fm_captain_wait_save "$STATE/$ID.captain-wait" "$parking_json" || return 1
+        fi
+        ;;
+      missing) die "task $ID's recorded endpoint disappeared after interrupt delivery, so exit cannot prove whether the agent stopped" ;;
+      *) die "task $ID's endpoint reads '$state' after interrupt delivery rather than a positively classified state; exit cannot prove whether the agent stopped" ;;
+    esac
+  fi
   cmd=$(fm_control_exit_command "$HARNESS")
   hazard=$(fm_control_interrupt_hazard_signal "$HARNESS")
   if [ -n "$hazard" ] && rendered_matches "$hazard"; then
@@ -925,6 +957,13 @@ do_exit() {
   # swallows the first Enter.
   if [ "$CAPTAIN_WAIT" = 1 ] && [ "$VERB" = exit ]; then
     fm_captain_wait_exit_guard || die "captain wait or idle evidence changed before submission"
+  fi
+  if [ "${WORKER_TURN_STOP:-0}" = 1 ]; then
+    if [ "$interrupted" = 1 ]; then
+      fm_worker_limits_turn_owned || die 'turn ceiling stop changed before exit submission'
+    else
+      fm_worker_limits_turn_guard || die 'turn ended or changed before ceiling exit submission'
+    fi
   fi
   board_exit_guard || return $?
   verdict=$(fm_backend_send_text_submit "$BACKEND" "$T" "$cmd" "$EXIT_RETRIES" "$POLL" 1.2 "$LABEL") \
@@ -1507,7 +1546,11 @@ do_resume() {
 }
 
 if [ "$CAPTAIN_WAIT" = 1 ]; then
-  fm_captain_wait_control
+  if [ "$WORKER_LIMITS" = 1 ]; then
+    fm_worker_limits_control
+  else
+    fm_captain_wait_control
+  fi
   exit $?
 fi
 

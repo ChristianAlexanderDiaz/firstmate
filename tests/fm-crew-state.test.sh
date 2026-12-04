@@ -3122,6 +3122,43 @@ test_dead_window_ignores_stale_status_log() {
   pass "dead window ignores stale status log"
 }
 
+test_intentionally_stopped_worker_state() {
+  reset_fakes
+  local d out meta phase file expected line stop
+  d=$(new_case intentionally-stopped)
+  make_repo_on_branch "$d/wt" fm/limited
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/limited.meta" "window=lab:w1:p2" "backend=herdr" \
+    "worktree=$d/wt" "kind=scout" "spawn_gen=launch-one"
+  FM_FAKE_HERDR_HUSK=1
+  FM_FAKE_HERDR_PROCESS=shell
+  meta=$(cat "$d/state/limited.meta")
+  # A parked wait keeps its declared state, so an unanswered decision still
+  # reads as one; a turn-ceiling stop needs review.
+  for stop in 'parked|paused [key=vendor]: waiting for the vendor|paused' \
+    'parked|needs-decision [key=shape]: choose a shape|parked' \
+    'stopped|working: earlier activity|blocked'; do
+    IFS='|' read -r phase line expected <<< "$stop"
+    printf '%s\n' "$line" > "$d/state/limited.status"
+    file=captain-wait
+    [ "$phase" = parked ] || file=turn-limit
+    jq -n --arg meta "$meta" --arg phase "$phase" \
+      '{phase:$phase,meta:$meta,gen:"launch-one"}' > "$d/state/limited.$file"
+    out=$(run_crew_state "$d" limited)
+    assert_contains "$out" "state: $expected" 'intentional stop has its recorded reason'
+    if [ "$phase" = parked ]; then
+      assert_contains "$out" 'source: status-log · worker exited while waiting' 'parked wait lost its declared state'
+    fi
+    assert_not_contains "$out" 'backend target gone' 'intentional exit is not missing work'
+    printf 'spawn_gen=launch-two\n' >> "$d/state/limited.meta"
+    out=$(run_crew_state "$d" limited)
+    assert_not_contains "$out" "state: $expected" 'replacement does not inherit stopped state'
+    printf '%s\n' "$meta" > "$d/state/limited.meta"
+    rm "$d/state/limited.$file"
+  done
+  pass 'intentional wait and turn-ceiling exits remain visible without contaminating a replacement'
+}
+
 test_gone_window_in_live_session_ignores_stale_status_log() {
   reset_fakes
   local d; d=$(new_case gone-window-live-session)
@@ -5800,6 +5837,7 @@ test_no_run_idle_pane_paused
 test_no_run_idle_pane_custom_paused_verb
 test_no_run_idle_secondmate_resolved_event_not_state
 test_dead_window_ignores_stale_status_log
+test_intentionally_stopped_worker_state
 test_gone_window_in_live_session_ignores_stale_status_log
 test_no_run_tmux_unreadable_reads_unreachable_not_gone
 test_dead_window_still_reports_terminal_run_step

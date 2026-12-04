@@ -25,8 +25,12 @@
 # 15s poll), plus other work in the serial poll. Repeat recovery wakes use
 # FM_STALE_ESCALATE_SECS while recovery remains necessary. Only tmux and herdr provide
 # recovery-grade agent liveness; unknown/unverified backends keep existing behavior.
-# The same probe schedules conditional captain-wait exit/relaunch through
+# The same probe schedules conditional worker-limit exit/relaunch through
 # fm-control; bin/fm-captain-wait-lib.sh owns that policy and durable journal.
+# Parking lifecycle and idle workers are checked on every probe; busy, unknown
+# and unarmed workers at most every FM_WORKER_LIMIT_CHECK_SECS (default 600),
+# because only day-long bounds apply to them. A parked wait whose declared
+# clearing time passes after parking surfaces once.
 # Printed reason lines:
 #   signal: <file>...      status/turn-end signals, surfaced when a listed status
 #                          span has a captain-relevant event OR a no-verb signal lacks
@@ -388,6 +392,8 @@ TURNEND_CHURN_ABSORB_SECS=${FM_TURNEND_CHURN_ABSORB_SECS:-900}  # longest a task
 STALE_ESCALATE_SECS=${FM_STALE_ESCALATE_SECS:-240}  # idle secs before a provably-working stale escalates as a possible wedge
 WAIT_AGENT_CHECK_SECS=${FM_WAIT_AGENT_CHECK_SECS:-60}
 case "$WAIT_AGENT_CHECK_SECS" in ''|*[!0-9]*|0) WAIT_AGENT_CHECK_SECS=60 ;; esac
+WORKER_LIMIT_CHECK_SECS=${FM_WORKER_LIMIT_CHECK_SECS:-600}
+case "$WORKER_LIMIT_CHECK_SECS" in ''|*[!0-9]*|0) WORKER_LIMIT_CHECK_SECS=600 ;; esac
 # A busy pane is unconditional proof of liveness with no built-in duration bound,
 # so a hung foreground call can remain hidden even while its rendered busy
 # footer changes every poll. BUSY_TURN_MAX_SECS bounds how long any busy pane
@@ -552,13 +558,32 @@ window_key() {  # <window>
   fm_window_marker_key "$1"
 }
 
+# A parked worker cannot recheck the clearing time its wait declared, so surface
+# that time once, as the live pane path would, without resuming the worker.
+# Only a time after parking qualifies: the live path already rechecked earlier.
+parked_wait_due() {  # <window> <task> <journal> <marker>
+  local win=$1 task=$2 park=$3 marker=$4 line until parked identity reason
+  [ "$(jq -r '.decision.type' "$park")" = status ] || return 0
+  line=$(jq -r '.decision.identity' "$park")
+  until=$(status_paused_until "$line") || return 0
+  parked=$(jq -r '.parked_at // 0' "$park")
+  case "$parked" in ''|*[!0-9]*) parked=0 ;; esac
+  [ "$until" -gt "$parked" ] && [ "$(date +%s)" -ge "$until" ] || return 0
+  identity="parked-due $line"
+  [ "$(cat "$marker" 2>/dev/null || true)" != "$identity" ] || return 0
+  reason="stale: $win (parked wait due: task $task declared that its wait clears by now; confirm it cleared, then record the resolution to resume the parked worker)"
+  fm_wake_append stale "$win" "$reason" || exit 1
+  printf '%s' "$identity" > "$marker"
+  wake "$reason"
+}
+
 # Independent of display churn and pause absorption. Probe liveness before
 # spending a run read, and retain the recovery throttle across watcher restarts.
 # A new busy generation re-arms even if a successor dies before a live probe.
 # No status decision is manufactured: the stale wake requests recovery, not an
 # answer to gate findings. The usual supervisor recovery playbook owns action.
 exited_wait_check() {  # <window> <task> <kind>
-  local win=$1 task=$2 kind=$3 key probe marker gen identity agent line last detail run findings reason wt output gate park phase verb busy until
+  local win=$1 task=$2 kind=$3 key probe marker gen identity agent line last detail run findings reason wt output gate park phase verb until busy limits
   [ -n "$task" ] && [ "$kind" != secondmate ] || return 1
   key=$(window_key "$win")
   probe="$STATE/.wait-agent-probed-$key"
@@ -571,6 +596,8 @@ exited_wait_check() {  # <window> <task> <kind>
     if fm_captain_wait_matches "$park" "$STATE/$task.meta" "$task"; then
       case "$(jq -r .phase "$park")" in parked|stopping) return 0 ;; esac
     fi
+    if fm_captain_wait_matches "$STATE/$task.turn-limit" "$STATE/$task.meta" "$task" \
+      && [ "$(jq -r .phase "$STATE/$task.turn-limit")" = stopped ]; then return 0; fi
     return 1
   fi
   printf '%s' "$gen" > "$probe"
@@ -578,25 +605,47 @@ exited_wait_check() {  # <window> <task> <kind>
   phase=$(jq -r '.phase // empty' "$park" 2>/dev/null) || phase=
   # Share this liveness cadence and recovery marker; deliberate parking must
   # not be immediately undone by ordinary exited-worker recovery.
-  busy=
-  if [ "$gen" != unknown ] && [ -z "$phase" ]; then
-    busy=$(fm_busy_classify_meta "$STATE/$task.meta" "$task" "$STATE")
-  fi
-  if [ "${busy%% *}" = idle ] || [ -n "$phase" ]; then
+  if [ "$kind" = ship ] || [ "$kind" = scout ]; then
     verb='exit'
-    case "$phase" in stopping|parked|launching|failed) verb=relaunch ;; esac
-    if ! output=$("${FM_CONTROL_BIN:-$SCRIPT_DIR/fm-control.sh}" "$task" "$verb" --captain-wait 2>&1); then
-      triage_log "captain wait lifecycle refused for $task; retained records for recovery: $output"
+    limits=0
+    case "$phase" in stopping|parked|launching|failed) verb=relaunch; limits=1 ;; esac
+    # Parking lifecycle and idle workers keep this probe's cadence for captain
+    # parking. Busy, unknown and unarmed workers face only day-long bounds, so
+    # they are sampled every WORKER_LIMIT_CHECK_SECS instead.
+    if [ "$limits" = 0 ] && [ "$gen" != unknown ]; then
+      busy=$(fm_busy_classify_meta "$STATE/$task.meta" "$task" "$STATE")
+      [ "${busy%% *}" != idle ] || limits=1
+    fi
+    if [ "$limits" = 0 ] \
+      && [ "$(age_of "$STATE/.worker-limit-probed-$key")" -ge "$WORKER_LIMIT_CHECK_SECS" ]; then
+      limits=1
+    fi
+    if [ "$limits" = 1 ]; then
+      : > "$STATE/.worker-limit-probed-$key"
+      if ! output=$("${FM_CONTROL_BIN:-$SCRIPT_DIR/fm-control.sh}" "$task" "$verb" --worker-limits 2>&1); then
+        triage_log "worker limit lifecycle refused for $task; retained records for recovery: $output"
+      fi
+      # The control journal queues each exit and refusal once. Deliver that row
+      # even when deliberate parking absorbs staleness.
+      if fm_wake_queued_keys check | grep -qxF "worker-limit-$task"; then
+        wake "check: worker limit $task"
+      fi
     fi
     phase=$(jq -r '.phase // empty' "$park" 2>/dev/null) || phase=
     if fm_captain_wait_matches "$park" "$STATE/$task.meta" "$task"; then
       case "$phase" in
-        parked|stopping) return 0 ;;
+        parked)
+          parked_wait_due "$win" "$task" "$park" "$marker"
+          return 0
+          ;;
+        stopping) return 0 ;;
       esac
     else
       phase=
     fi
   fi
+  if fm_captain_wait_matches "$STATE/$task.turn-limit" "$STATE/$task.meta" "$task" \
+    && [ "$(jq -r .phase "$STATE/$task.turn-limit")" = stopped ]; then return 0; fi
   agent=$(fm_backend_agent_state "$(window_backend "$win")" "$win" 2>/dev/null) || agent=unreadable
   case "$agent" in
     dead|missing) ;;

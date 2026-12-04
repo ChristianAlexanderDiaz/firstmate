@@ -7450,7 +7450,7 @@ STUB
   sleep 4
   kill -0 "$pid" 2>/dev/null || fail "deliberate park woke supervisor: $(cat "$dir/watch.out")"
   [ ! -s "$dir/state/.wake-queue" ] || { reap "$pid"; fail 'deliberate park queued a recovery'; }
-  assert_grep 'parked relaunch --captain-wait' "$dir/control-calls" 'park did not check for answer through control plane'
+  assert_grep 'parked relaunch --worker-limits' "$dir/control-calls" 'park did not check for answer through control plane'
   jq '.phase="failed"' "$dir/state/parked.captain-wait" > "$dir/failed.json"
   mv "$dir/failed.json" "$dir/state/parked.captain-wait"
   wait_for_exit "$pid" 200 || { reap "$pid"; fail 'failed deliberate park did not request recovery'; }
@@ -7458,6 +7458,114 @@ STUB
   assert_grep 'captain-wait failed' "$dir/watch.out" 'parking failure lost its retained journal context'
   [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'parking failure duplicated recovery'
   pass 'deliberate captain parking suppresses exited-wait recovery; failures use its existing marker'
+}
+
+test_worker_limits_watch_dispatch() {
+  local dir pid
+  dir=$(exited_wait_fixture worker-limit-dispatch)
+  printf 'working: active turn\n' > "$dir/state/parked.status"
+  prime_status_seen "$dir/state" "$dir/state/parked.status"
+  # No busy generation: even unconverted adapters must receive the limit
+  # check. The stub is lifecycle-inert but publishes through the real queue.
+  cat > "$dir/fakebin/control" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_WAIT_LAB/control-calls"
+[ ! -f "$FM_WAIT_LAB/limit-fired" ] || exit 0
+. "$FM_LIMIT_TEST_ROOT/bin/fm-wake-lib.sh"
+fm_wake_append check worker-limit-parked 'check: worker limit parked: turn ceiling reached; worker exited'
+jq -n --arg meta "$(cat "$STATE/parked.meta")" \
+  '{phase:"stopped",meta:$meta,gen:"old-incarnation"}' > "$STATE/parked.turn-limit"
+touch "$FM_WAIT_LAB/limit-fired"
+STUB
+  chmod +x "$dir/fakebin/control"
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'worker ceiling notice was not delivered'; }
+  assert_grep 'parked exit --worker-limits' "$dir/control-calls" 'active unarmed worker did not receive limit check'
+  assert_grep 'check: worker limit parked' "$dir/watch.out" 'ceiling event did not wake supervisor'
+  [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'ceiling notice duplicated'
+  ack_stopped_cycle "$dir/state" || fail 'could not acknowledge ceiling'
+  printf 'bash\n' > "$dir/agent"
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail 'ceiling stop requested duplicate recovery'; }
+  reap "$pid"
+  [ ! -s "$dir/state/.wake-queue" ] || fail 'intentional turn stop requeued recovery'
+  pass 'watcher enforces limits for unarmed active workers and reports intentional stops once'
+}
+
+test_worker_limits_sampling_cadence() {
+  local dir pid gen meta i
+  dir=$(exited_wait_fixture worker-limit-cadence)
+  printf 'working: active turn\n' > "$dir/state/parked.status"
+  prime_status_seen "$dir/state" "$dir/state/parked.status"
+  # A stopped ceiling keeps this endpoint out of pane triage, isolating the
+  # decision of when the limit check runs.
+  jq -n --arg meta "$(cat "$dir/state/parked.meta")" \
+    '{phase:"stopped",meta:$meta,gen:"old-incarnation"}' > "$dir/state/parked.turn-limit"
+  cat > "$dir/fakebin/control" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_WAIT_LAB/control-calls"
+STUB
+  chmod +x "$dir/fakebin/control"
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  for i in 1 2 3 4; do
+    wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "unarmed sampling woke on cycle $i: $(cat "$dir/watch.out")"; }
+  done
+  reap "$pid"
+  [ "$(wc -l < "$dir/control-calls" | tr -d ' ')" = 1 ] || fail 'an unarmed worker was checked on every probe'
+  # An idle armed worker keeps the per-probe cadence captain parking needs.
+  sed -i.bak 's/^harness=grok$/harness=claude/' "$dir/state/parked.meta"
+  meta=$(cat "$dir/state/parked.meta")
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$dir/state" parked --state idle --source fm-spawn --event seed)
+  printf 'busy_gen=%s\n' "$gen" >> "$dir/state/parked.meta"
+  jq -n --arg meta "$meta" --arg gen "$gen" '{phase:"stopped",meta:$meta,gen:$gen}' > "$dir/state/parked.turn-limit"
+  : > "$dir/control-calls"
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  for i in 1 2 3 4; do
+    wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "idle sampling woke on cycle $i: $(cat "$dir/watch.out")"; }
+  done
+  reap "$pid"
+  [ "$(wc -l < "$dir/control-calls" | tr -d ' ')" -ge 2 ] || fail 'an idle worker lost the per-probe limit check'
+  pass 'watcher checks idle workers every probe and busy or unarmed workers on the slower limit cadence'
+}
+
+test_parked_wait_due_surfaces_once() {
+  local dir pid meta line
+  dir=$(exited_wait_fixture parked-wait-due)
+  meta=$(cat "$dir/state/parked.meta")
+  printf 'bash\n' > "$dir/agent"
+  line='paused [key=vendor]: waiting for the vendor until 2020-01-01T00:00Z'
+  printf '%s\n' "$line" > "$dir/state/parked.status"
+  prime_status_seen "$dir/state" "$dir/state/parked.status"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/fakebin/control"
+  chmod +x "$dir/fakebin/control"
+  # Parked after its clearing time passed: the live path already rechecked it.
+  jq -n --arg meta "$meta" --arg line "$line" \
+    '{phase:"parked",meta:$meta,gen:"old-incarnation",parked_at:1577836801,decision:{type:"status",identity:$line,key:"vendor",position:1}}' \
+    > "$dir/state/parked.captain-wait"
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "earlier clearing time woke the supervisor: $(cat "$dir/watch.out")"; }
+  reap "$pid"
+  [ ! -s "$dir/state/.wake-queue" ] || fail 'a clearing time from before parking was surfaced again'
+  # Parked before its clearing time: nothing else can recheck it, so say so once.
+  jq '.parked_at=1577836799' "$dir/state/parked.captain-wait" > "$dir/due.json"
+  mv "$dir/due.json" "$dir/state/parked.captain-wait"
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'parked clearing time was not surfaced'; }
+  assert_grep 'parked wait due' "$dir/watch.out" 'parked clearing time lacked its reason'
+  [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'parked clearing time was queued twice'
+  ack_stopped_cycle "$dir/state" || fail 'could not acknowledge the parked clearing time'
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "parked clearing time repeated: $(cat "$dir/watch.out")"; }
+  reap "$pid"
+  [ ! -s "$dir/state/.wake-queue" ] || fail 'parked clearing time surfaced twice'
+  pass 'a parked wait surfaces its declared clearing time once, only when it passes after parking'
 }
 
 test_deliberate_captain_park_escalates_unread_steer() {
@@ -7788,6 +7896,9 @@ test_done_pr_url_classifier
 test_done_missing_pr_bounce
 test_exited_steer_wakes_running_successor
 test_deliberate_captain_park_does_not_request_recovery
+test_worker_limits_watch_dispatch
+test_worker_limits_sampling_cadence
+test_parked_wait_due_surfaces_once
 test_deliberate_captain_park_escalates_unread_steer
 test_exited_wait_snapshot_identity
 test_exited_wait_recovery

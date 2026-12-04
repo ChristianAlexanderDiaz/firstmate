@@ -1516,6 +1516,32 @@ if [ "$HAVE_RUN" = 1 ]; then
 fi
 
 # --- fallback: no run attributed to this crew ------------------------------
+# Intentional stops retain their reason rather than masquerading as lost agents.
+# A parked wait keeps its declared state, so an unanswered decision still reads
+# as one. Active validation above remains authoritative; a successor must not
+# inherit an old parking journal, and an unreadable endpoint is still unknown.
+# shellcheck source=bin/fm-captain-wait-lib.sh
+. "$SCRIPT_DIR/fm-captain-wait-lib.sh"
+if [ "$KIND" != secondmate ] && [ -n "$BACKEND_TARGET" ]; then
+  for limit_journal in "$STATE/$ID.captain-wait" "$STATE/$ID.turn-limit"; do
+    fm_captain_wait_matches "$limit_journal" "$STATE/$ID.meta" "$ID" || continue
+    case "$(jq -r '.phase // empty' "$limit_journal")" in
+      parked|stopped) ;;
+      *) continue ;;
+    esac
+    [ "$(fm_backend_agent_state "$TASK_BACKEND" "$BACKEND_TARGET")" = dead ] || continue
+    if [ "$limit_journal" = "$STATE/$ID.captain-wait" ]; then
+      LOG_STATE=$(map_log_state "$LOG_LINE")
+      case "$LOG_STATE" in
+        paused|parked|blocked)
+          emit "$LOG_STATE" status-log "worker exited while waiting; resumes when this wait is resolved: $(status_line_note "$LOG_LINE")"
+          ;;
+      esac
+      emit paused none 'worker exited while waiting; resumes when the recorded wait is resolved'
+    fi
+    emit blocked none 'turn ceiling reached; worker exited with task and local copy preserved; review before resuming'
+  done
+fi
 # An intentionally retired presentation keeps its waiting declaration. It is
 # not a lost endpoint. Active attributed runs above still outrank this fallback.
 if [ "$TASK_BACKEND" = herdr ] && [ "$KIND" != secondmate ] \
