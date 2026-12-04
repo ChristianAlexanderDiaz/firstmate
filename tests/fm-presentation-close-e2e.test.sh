@@ -9,7 +9,8 @@ set -eu
 command -v jq >/dev/null || { echo 'skip: jq missing'; exit 0; }
 HERDR_LAB_HELPER=${HERDR_LAB_HELPER:-$ROOT/bin/fm-herdr-lab.sh}
 LAB_HOME_HELPER=${LAB_HOME_HELPER:-$ROOT/bin/fm-lab-home.sh}
-TMP_ROOT=$(mktemp -d)
+# Relaunch requires physical paths, including on macOS where /var is a symlink.
+TMP_ROOT=$(fm_test_tmproot fm-presentation-close)
 HOME_DIR="$TMP_ROOT/home"
 FAKEBIN="$TMP_ROOT/transport"
 AGENTBIN="$TMP_ROOT/agentbin"
@@ -164,6 +165,10 @@ herdr_workspace_id=$ws
 herdr_tab_id=$tab
 herdr_pane_id=$pane
 META
+  if [ "$id" = sample ]; then
+    printf 'pr=https://github.com/o/r/pull/1\npr_head=%s\n' \
+      "$(git -C "$wt" rev-parse HEAD)" >> "$HOME_DIR/state/$id.meta"
+  fi
   printf 'paused: waiting for review\n' > "$HOME_DIR/state/$id.status"
   cp "$HOME_DIR/state/$id.meta" "$PROOF/$id.meta.before"
 done
@@ -263,6 +268,11 @@ for id in sample extra; do
   sed '/^presentation=/d; /^presentation_closed_at=/d' "$HOME_DIR/state/$id.meta" > "$PROOF/$id.meta.after"
   cmp "$PROOF/$id.meta.before" "$PROOF/$id.meta.after" || fail 'task metadata changed beyond presentation'
 done
+. "$ROOT/bin/fm-pr-lib.sh"
+fm_pr_metadata_identity_parse "$HOME_DIR/state/sample.meta" \
+  || fail 'closing a presentation invalidated its open PR identity'
+[ "$FM_PR_META_URL" = https://github.com/o/r/pull/1 ] || fail 'closure changed the PR identity'
+pass 'closing a presentation preserves its open PR identity for merge watches'
 cp "$HOME_DIR/data/backlog.md" "$PROOF/backlog.before"
 cp "$HOME_DIR/state/sample.inbox/handled/1.msg" "$PROOF/inbox.before"
 git -C "$TMP_ROOT/sample" rev-parse HEAD > "$PROOF/head.before"
