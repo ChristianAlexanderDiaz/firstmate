@@ -12,6 +12,16 @@ set -u
 
 RUNNER="$ROOT/bin/fm-test-run.sh"
 
+# This suite may run under the host budget, which exports its admission to
+# everything below. Run every runner here as an unconfigured host would: the
+# fixture copies carry no host-budget integration, which a configured host
+# refuses, and the lease marker and CPU worker cap would change the per-script
+# bound and the concurrency they resolve. Marking the real runner as already
+# staged keeps it from queueing for a lease of its own behind the one that
+# admitted this suite. The lease cases below build that environment explicitly.
+export FM_RESOURCE_STAGE_ENTRY="$RUNNER"
+unset FM_RESOURCE_CONFIG FM_RESOURCE_LEASE FM_RESOURCE_CPU_WORKERS
+
 assert_present "$RUNNER" "bin/fm-test-run.sh is missing"
 [ -x "$RUNNER" ] || fail "bin/fm-test-run.sh must be executable"
 
@@ -1696,6 +1706,171 @@ SH
   pass "the automatic --changed bound gives the slow watcher suite at least 1500s"
 }
 
+# A fixture repo whose runner stages itself through the real host-budget hook
+# into a stand-in owner that admits it the way fm-resource-run's `run` does: it
+# records the class asked for and exports the lease marker to the admitted run.
+init_leased_fixture_repo() {  # <repo>
+  local repo=$1
+  mkdir -p "$repo/bin" "$repo/tests"
+  cp "$RUNNER" "$ROOT/bin/fm-resource-lib.sh" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cat >"$repo/bin/fm-resource-run" <<'SH'
+#!/usr/bin/env bash
+[ "${1:-}" = --config ] && shift 2
+[ "${1:-}" = run ] && [ "${2:-}" = --class ] || exit 64
+printf '%s\n' "$3" >>"$LEASE_LOG"
+shift 3
+[ "${1:-}" = -- ] && shift
+FM_RESOURCE_LEASE=fixture-lease exec "$@"
+SH
+  chmod +x "$repo/bin/fm-test-run.sh" "$repo/bin/fm-resource-run"
+}
+
+# A run admitted under the exclusive lease holds the host's only heavy slot, so
+# every selection mode there must bound each script by default, while a host
+# with no budget configured keeps its unbounded run. The stub records the bound
+# each script ran under.
+test_leased_runs_default_to_the_per_script_bound() {
+  local tmp repo selection
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-lease-bound.XXXXXX")
+  repo="$tmp/repo"
+  init_leased_fixture_repo "$repo"
+  cat >"$repo/bin/fm-timeout-lib.sh" <<'SH'
+fm_run_timed() {
+  printf '%s\n' "$1" >>"$BOUND_LOG"
+  shift
+  "$@"
+}
+SH
+  printf '#!/usr/bin/env bash\necho "ok - healthy leased fixture"\n' >"$repo/tests/fm-lease-fixture.test.sh"
+  git -C "$repo" init -q
+  git -C "$repo" add .
+  git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -qm baseline
+  printf '\n' >>"$repo/tests/fm-lease-fixture.test.sh"
+
+  for selection in --all tests/fm-lease-fixture.test.sh "--family unclassified" \
+    "--changed --base HEAD --jobs 1"; do
+    : >"$tmp/lease"
+    : >"$tmp/bound"
+    # shellcheck disable=SC2086 # each selection carries its own words
+    (cd "$repo" && LEASE_LOG="$tmp/lease" BOUND_LOG="$tmp/bound" \
+      FM_RESOURCE_CONFIG="$tmp/host-budget.json" bin/fm-test-run.sh $selection) \
+      >"$tmp/out" 2>&1 || fail "healthy leased run ($selection) failed: $(cat "$tmp/out")"
+    [ "$(cat "$tmp/lease")" = exclusive ] \
+      || fail "run ($selection) did not take the exclusive lease: $(cat "$tmp/lease")"
+    [ "$(cat "$tmp/bound")" = 1500 ] \
+      || fail "leased run ($selection) did not bound its script at 1500s: $(cat "$tmp/bound")"
+  done
+
+  : >"$tmp/bound"
+  (cd "$repo" && LEASE_LOG="$tmp/lease" BOUND_LOG="$tmp/bound" \
+    FM_RESOURCE_CONFIG="$tmp/host-budget.json" \
+    bin/fm-test-run.sh --per-script-timeout-secs 3600 tests/fm-lease-fixture.test.sh) \
+    >"$tmp/out" 2>&1 || fail "leased run with a longer explicit bound failed: $(cat "$tmp/out")"
+  [ "$(cat "$tmp/bound")" = 3600 ] \
+    || fail "an explicit longer bound did not win on a leased run: $(cat "$tmp/bound")"
+
+  : >"$tmp/lease"
+  : >"$tmp/bound"
+  mkdir -p "$tmp/home"
+  (cd "$repo" && env -u FM_HOME -u FM_STATE_OVERRIDE -u FM_ROOT_OVERRIDE HOME="$tmp/home" \
+    LEASE_LOG="$tmp/lease" BOUND_LOG="$tmp/bound" bin/fm-test-run.sh tests/fm-lease-fixture.test.sh) \
+    >"$tmp/out" 2>&1 || fail "healthy run off the lease failed: $(cat "$tmp/out")"
+  [ ! -s "$tmp/lease" ] || fail "a host with no budget configured took a lease: $(cat "$tmp/lease")"
+  [ ! -s "$tmp/bound" ] || fail "a run off the lease gained a per-script bound: $(cat "$tmp/bound")"
+  grep -Fq 'FM_TEST_SUMMARY total=1 failed=0' "$tmp/out" \
+    || fail "the run off the lease did not run its script: $(cat "$tmp/out")"
+
+  rm -rf "$tmp"
+  pass "every leased selection bounds each script at 1500s by default; an explicit bound wins and an unleased run stays unbounded"
+}
+
+# The wedge the leased default exists for: a script whose child blocks forever
+# opening a FIFO nobody reads, at 0% CPU and ignoring TERM. On a leased run it
+# must die with its whole process group at the bound and be reported by name,
+# a healthy script in the same run must pass untouched, and the run's own
+# process group - the one the host budget binds its lease to - must be left
+# empty, which is what releases the lease. A tiny explicit bound keeps it short.
+test_leased_run_kills_a_wedged_script_and_frees_its_lease() {
+  local tmp repo selection rc began ended child runner_pid waited
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-lease-wedge.XXXXXX")
+  repo="$tmp/repo"
+  init_leased_fixture_repo "$repo"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/fm-timeout-lib.sh"
+  cat >"$repo/tests/fm-wedge-fixture.test.sh" <<'SH'
+#!/usr/bin/env bash
+echo "ok - about to wedge on a FIFO"
+mkfifo "$WEDGE_DIR/fifo"
+# A writer with no reader blocks in open(2) until something kills it.
+sh -c 'trap "" TERM; echo $$ >"$1"; exec 3>"$2"' _ "$WEDGE_DIR/child.pid" "$WEDGE_DIR/fifo" &
+wait
+SH
+  printf '#!/usr/bin/env bash\necho "ok - healthy fixture beside the wedge"\n' \
+    >"$repo/tests/fm-pass-fixture.test.sh"
+
+  for selection in --all "tests/fm-wedge-fixture.test.sh tests/fm-pass-fixture.test.sh"; do
+    rm -rf "$tmp/wedge"
+    mkdir -p "$tmp/wedge"
+    : >"$tmp/lease"
+    began=$(date +%s)
+    rc=0
+    # Job control makes the runner lead its own process group, as the host
+    # budget's admitted run does; it is off again before the wait so the shell
+    # prints no job notice.
+    (
+      set -m
+      cd "$repo" || exit 1
+      # shellcheck disable=SC2086 # each selection carries its own words
+      WEDGE_DIR="$tmp/wedge" LEASE_LOG="$tmp/lease" FM_RESOURCE_CONFIG="$tmp/host-budget.json" \
+        bin/fm-test-run.sh --per-script-timeout-secs 2 $selection \
+        </dev/null >"$tmp/out" 2>"$tmp/err" &
+      printf '%s\n' "$!" >"$tmp/runner.pid"
+      set +m
+      wait "$!"
+    ) || rc=$?
+    ended=$(date +%s)
+
+    [ "$(cat "$tmp/lease")" = exclusive ] \
+      || fail "run ($selection) did not take the exclusive lease: $(cat "$tmp/lease")"
+    [ -s "$tmp/wedge/child.pid" ] || fail "the fixture never wedged ($selection): $(cat "$tmp/out" "$tmp/err")"
+    [ "$rc" -eq 1 ] || fail "a leased run with a wedged script must fail ($selection), got $rc"
+    [ "$((ended - began))" -lt 120 ] \
+      || fail "the bound did not cut the wedge short ($selection): took $((ended - began))s"
+    grep -Eq '^FM_TEST_END .+ tests/fm-wedge-fixture\.test\.sh exit=124 ' "$tmp/out" \
+      || fail "the wedged script was not recorded as a timeout ($selection): $(cat "$tmp/out")"
+    grep -Fq 'not ok - tests/fm-wedge-fixture.test.sh exceeded the per-script bound of 2s and was terminated' "$tmp/out" \
+      || fail "the timeout did not name the wedged script ($selection): $(cat "$tmp/out")"
+    grep -Eq '^FM_TEST_END .+ tests/fm-pass-fixture\.test\.sh exit=0 ' "$tmp/out" \
+      || fail "the healthy script did not pass beside the wedge ($selection): $(cat "$tmp/out")"
+    grep -Fq 'FM_TEST_SUMMARY total=2 failed=1' "$tmp/out" \
+      || fail "the leased run did not account for both scripts ($selection): $(cat "$tmp/out")"
+
+    child=$(cat "$tmp/wedge/child.pid")
+    waited=0
+    while kill -0 "$child" 2>/dev/null && [ "$waited" -lt 50 ]; do
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$child" 2>/dev/null; then
+      kill -KILL "$child" 2>/dev/null || true
+      fail "the FIFO-blocked child $child outlived the bound ($selection)"
+    fi
+    runner_pid=$(cat "$tmp/runner.pid")
+    waited=0
+    while kill -0 -- "-$runner_pid" 2>/dev/null && [ "$waited" -lt 50 ]; do
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if kill -0 -- "-$runner_pid" 2>/dev/null; then
+      kill -KILL -- "-$runner_pid" 2>/dev/null || true
+      fail "the run's process group $runner_pid kept a member, which would keep its lease held ($selection)"
+    fi
+  done
+
+  rm -rf "$tmp"
+  pass "a leased run kills a FIFO-wedged script with its group at the bound, names it, and frees its lease"
+}
+
 test_max_wall_ms_is_a_result_not_advice() {
   local tmp repo runner fast rc summary_duration budget_duration
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-budget.XXXXXX")
@@ -2012,6 +2187,8 @@ test_changed_shared_fixture_selects_its_readers
 test_concurrent_runs_are_ordered_longest_first
 test_per_script_timeout_bounds_a_hang
 test_changed_bound_gives_slow_watcher_suites_headroom
+test_leased_runs_default_to_the_per_script_bound
+test_leased_run_kills_a_wedged_script_and_frees_its_lease
 test_max_wall_ms_is_a_result_not_advice
 test_jobs_parallel_scheduler_and_failure_propagation
 test_herdr_ci_family_run_has_a_step_timeout
