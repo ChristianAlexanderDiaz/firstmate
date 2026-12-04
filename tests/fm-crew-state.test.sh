@@ -87,6 +87,8 @@ make_fakebin() {  # <dir> -> echoes fakebin path
   cat > "$fb/no-mistakes" <<'SH'
 #!/usr/bin/env bash
 set -u
+# FM_FAKE_NM_CALL_LOG: one line per invocation, so a case can count CLI reads.
+[ -z "${FM_FAKE_NM_CALL_LOG:-}" ] || printf '%s\n' "$*" >> "$FM_FAKE_NM_CALL_LOG"
 case "${1:-}" in
   axi)
     shift
@@ -365,6 +367,7 @@ reset_fakes() {
   FM_FAKE_DAEMON_TIMEOUT=0
   FM_FAKE_DAEMON_OUTPUT='  ● daemon running (pid 4242)'
   FM_FAKE_DAEMON_PROBE_LOG=
+  FM_FAKE_NM_CALL_LOG=
   FM_FAKE_PR_STATE=MERGED
   FM_FAKE_PR_MERGED=true
   FM_FAKE_PR_READ_FAIL=0
@@ -385,7 +388,7 @@ reset_fakes() {
   unset FM_FAKE_PR_47_STATE FM_FAKE_PR_47_MERGED FM_FAKE_PR_48_STATE FM_FAKE_PR_48_MERGED
   export FM_FAKE_AXI_STATUS FM_FAKE_AXI_STATUS_RUN FM_FAKE_RUNS_LIST FM_FAKE_BUSY FM_FAKE_BUSY_TEXT FM_FAKE_TMUX_MISSING FM_FAKE_TMUX_WINDOW_GONE FM_FAKE_TMUX_UNREADABLE
   export FM_FAKE_HERDR_BUSY FM_FAKE_HERDR_MISSING FM_FAKE_HERDR_READ_FAIL FM_FAKE_HERDR_HUSK FM_FAKE_HERDR_AGENT_STATUS FM_FAKE_HERDR_PROCESS FM_FAKE_HERDR_SHELL_PID FM_FAKE_CI_LOGS
-  export FM_FAKE_DAEMON_DOWN FM_FAKE_DAEMON_TIMEOUT FM_FAKE_DAEMON_PROBE_LOG FM_FAKE_AXI_HOME
+  export FM_FAKE_DAEMON_DOWN FM_FAKE_DAEMON_TIMEOUT FM_FAKE_DAEMON_PROBE_LOG FM_FAKE_AXI_HOME FM_FAKE_NM_CALL_LOG
   export FM_FAKE_DAEMON_OUTPUT
   export FM_FAKE_AXI_HOME_ERROR FM_FAKE_AXI_STATUS_RUN_ERROR FM_FAKE_AXI_STATUS_ERROR
   export FM_FAKE_PR_STATE FM_FAKE_PR_MERGED FM_FAKE_PR_READ_FAIL FM_FAKE_PR_READ_LOG FM_FAKE_PR_STATE_AXI
@@ -6124,5 +6127,195 @@ EOF
   pass 'accepted local-only completion needs merge approval without a PR'
 }
 test_work_state_emoji_local_completion
+
+# (n) TOOL-184 read cache. Every `axi` read costs about a CPU-second on a real
+# host, and each supervision surface re-reads every task, so a fleet's reads
+# kept the host too busy to admit test runs. Over one repository the CLI
+# identified, a supervision pass makes no `axi` read for a task whose branch
+# has no run, and none for a run whose recorded state is unchanged since the
+# last read; any recorded change, a new HEAD, or the age bound reads fresh,
+# and every verdict matches an uncached read.
+make_read_cache_fleet() {  # <case> <tasks>
+  local d=$TMP_ROOT/$1 n=$2 i head
+  reset_fakes
+  mkdir -p "$d/state" "$d/logs"
+  make_fakebin "$d" >/dev/null
+  for i in $(seq 2 "$n"); do
+    make_repo_on_branch "$d/wt$i" "fm/cache-$i"
+    fm_write_meta "$d/state/cache$i.meta" "window=fm:fm-cache$i" "worktree=$d/wt$i" "kind=ship" "harness=claude"
+  done
+  make_repo_on_branch "$d/wt1" fm/cache-1
+  fm_write_meta "$d/state/cache1.meta" "window=fm:fm-cache1" "worktree=$d/wt1" "kind=ship" "harness=claude"
+  head=$FM_FAKE_RUN_HEAD
+  printf 'review started\n' > "$d/logs/review.log"
+  NM_HOME="$d/nm"
+  mkdir -p "$NM_HOME"
+  python3 - "$NM_HOME/state.sqlite" "$d/clone" "$head" "$d/logs/review.log" <<'PY' || fail 'could not create the run-state fixture'
+import sqlite3
+import sys
+
+database, clone, head, log = sys.argv[1:]
+with sqlite3.connect(database) as db:
+    db.executescript("""
+        CREATE TABLE repos (id TEXT PRIMARY KEY, working_path TEXT NOT NULL UNIQUE);
+        CREATE TABLE runs (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, branch TEXT NOT NULL,
+                           status TEXT NOT NULL, head_sha TEXT NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE step_results (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_name TEXT NOT NULL,
+                                   status TEXT NOT NULL, log_path TEXT);
+        CREATE TABLE step_rounds (id TEXT PRIMARY KEY, step_result_id TEXT NOT NULL, round INTEGER NOT NULL);
+    """)
+    db.execute("INSERT INTO repos VALUES ('repo', ?)", (clone,))
+    db.execute("INSERT INTO runs VALUES ('01RUN', 'repo', 'fm/cache-1', 'running', ?, 1)", (head,))
+    db.execute("INSERT INTO step_results VALUES ('s1', '01RUN', 'review', 'awaiting_approval', ?)", (log,))
+PY
+  FM_FAKE_AXI_HOME="repo: $d/clone
+current_branch: fm/cache-1
+count: 1 of 1 total
+runs[1]{id,branch,status,head,pr}:
+  \"01RUN\",fm/cache-1,running,$head,\"\""
+  FM_FAKE_AXI_STATUS="current_branch: fm/cache-1
+runs_on_current_branch: 0
+count: 1 of 1 total
+runs[1]{id,branch,status,head,pr}:
+  \"01RUN\",fm/cache-1,running,$head,\"\""
+  FM_FAKE_AXI_STATUS_RUN=$(run_parked fm/cache-1)
+  FM_FAKE_RUNS_LIST="  running fm/cache-1 ${head:0:8} 2026-12-03 10:00"
+  FM_FAKE_NM_CALL_LOG="$d/calls.log"
+}
+
+# One supervision pass over every task: prints each verdict, one per line, and
+# leaves this pass's CLI reads in calls.log.
+read_cache_pass() {  # <case> <tasks>
+  local d=$TMP_ROOT/$1 i
+  : > "$d/calls.log"
+  for i in $(seq 1 "$2"); do
+    run_crew_state "$d" "cache$i"
+  done
+}
+
+axi_reads() {  # <case>
+  grep -c '^axi' "$TMP_ROOT/$1/calls.log"
+}
+
+# Rewrite every stored read of <task> as taken <seconds> ago.
+age_read_cache() {  # <case> <task> <seconds>
+  local entry rest
+  for entry in "$TMP_ROOT/$1/state/$2.nm-read-cache"/read-*; do
+    [ -f "$entry" ] || fail "setup: $2 has no stored read"
+    rest=$(tail -n +2 "$entry")
+    printf '%s\n%s\n' "$(( $(date +%s) - $3 ))" "$rest" > "$entry"
+  done
+}
+
+test_read_cache_pass_makes_no_redundant_axi_reads() {
+  local c=read-cache-fleet n=8 d first again
+  make_read_cache_fleet "$c" "$n"
+  d=$TMP_ROOT/$c
+  first=$(read_cache_pass "$c" "$n")
+  assert_contains "$first" 'state: parked' 'the run-bearing task reads its gate'
+  [ "$(axi_reads "$c")" -ge "$n" ] || fail 'the first pass reads every task through the CLI'
+  # The first pass learned the repository identity. Tasks with no run on their
+  # branch now make no CLI read at all; the one run is read once and stored.
+  again=$(read_cache_pass "$c" "$n")
+  [ "$again" = "$first" ] || fail "verdicts changed when no-run tasks skipped the CLI: $again"
+  [ "$(axi_reads "$c")" = 3 ] || fail "only the run-bearing task should read the CLI: $(tr '\n' ';' < "$d/calls.log")"
+  # An unchanged run is served from its stored read: a whole pass, no CLI read.
+  again=$(read_cache_pass "$c" "$n")
+  [ "$again" = "$first" ] || fail "verdicts changed when served from the cache: $again"
+  [ "$(axi_reads "$c")" = 0 ] || fail "an unchanged fleet pass must not read the CLI: $(tr '\n' ';' < "$d/calls.log")"
+  pass 'a supervision pass over many tasks makes no axi read when nothing changed'
+}
+
+test_read_cache_rereads_on_any_recorded_change() {
+  local c=read-cache-change n=3 d out calls
+  make_read_cache_fleet "$c" "$n"
+  d=$TMP_ROOT/$c
+  read_cache_pass "$c" "$n" >/dev/null
+  read_cache_pass "$c" "$n" >/dev/null
+  read_cache_pass "$c" "$n" >/dev/null
+  [ "$(axi_reads "$c")" = 0 ] || fail 'setup: the fleet is cached'
+
+  printf 'review round 2\n' >> "$d/logs/review.log"
+  read_cache_pass "$c" "$n" >/dev/null
+  calls=$(tr '\n' ';' < "$d/calls.log")
+  [ "$(axi_reads "$c")" = 3 ] || fail "a step log line must read the run fresh: $calls"
+  assert_contains "$calls" 'axi status --run 01RUN' 'the changed run is re-read by id'
+
+  python3 - "$NM_HOME/state.sqlite" <<'PY' || fail 'could not answer the gate in the fixture'
+import sqlite3
+import sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE step_results SET status = 'running' WHERE id = 's1'")
+PY
+  FM_FAKE_AXI_STATUS_RUN=$(run_running fm/cache-1)
+  out=$(run_crew_state "$d" cache1)
+  assert_contains "$out" 'state: working' 'an answered gate reads fresh, never the stored parked read'
+
+  python3 - "$NM_HOME/state.sqlite" "$(git -C "$d/wt2" rev-parse HEAD)" <<'PY' || fail 'could not add a run in the fixture'
+import sqlite3
+import sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO runs VALUES ('01NEW', 'repo', 'fm/cache-2', 'running', ?, 2)", (sys.argv[2],))
+PY
+  : > "$d/calls.log"
+  run_crew_state "$d" cache2 >/dev/null
+  [ "$(axi_reads "$c")" -ge 2 ] || fail 'a branch that gained a run must be read through the CLI again'
+
+  read_cache_pass "$c" "$n" >/dev/null
+  : > "$d/calls.log"
+  git -C "$d/wt1" commit -q --allow-empty -m 'local work after the run'
+  run_crew_state "$d" cache1 >/dev/null
+  [ "$(axi_reads "$c")" = 3 ] || fail 'a new worktree HEAD must read the CLI fresh'
+  pass 'a step log line, a gate answer, a new run, and a new HEAD all read fresh'
+}
+
+test_read_cache_age_bound_and_opt_out() {
+  local c=read-cache-age n=2 d i
+  make_read_cache_fleet "$c" "$n"
+  d=$TMP_ROOT/$c
+  read_cache_pass "$c" "$n" >/dev/null
+  read_cache_pass "$c" "$n" >/dev/null
+  read_cache_pass "$c" "$n" >/dev/null
+  [ "$(axi_reads "$c")" = 0 ] || fail 'setup: the fleet is cached'
+  age_read_cache "$c" cache1 301
+  read_cache_pass "$c" "$n" >/dev/null
+  [ "$(axi_reads "$c")" = 3 ] || fail 'an entry past the 300-second default must read fresh'
+  # A run with an active step goes quiet on time alone, so 30 seconds bound it.
+  FM_FAKE_AXI_STATUS_RUN="$(run_parked fm/cache-1)
+  active_steps[1]{step,status,last_activity}:
+    review,running,1s ago"
+  age_read_cache "$c" cache1 301
+  read_cache_pass "$c" "$n" >/dev/null
+  read_cache_pass "$c" "$n" >/dev/null
+  [ "$(axi_reads "$c")" = 0 ] || fail 'a fresh active-step read is reused'
+  age_read_cache "$c" cache1 31
+  read_cache_pass "$c" "$n" >/dev/null
+  assert_contains "$(tr '\n' ';' < "$d/calls.log")" 'axi status --run 01RUN' 'an active step re-reads after 30 seconds'
+  [ "$(grep -c '^axi$' "$d/calls.log")" = 0 ] || fail 'the overview shows no active step and keeps the long bound'
+  # 0 turns the cache off: every task reads the CLI on every pass again.
+  : > "$d/calls.log"
+  for i in 1 2; do FM_CREW_STATE_NM_CACHE_SECONDS=0 run_crew_state "$d" "cache$i" >/dev/null; done
+  [ "$(axi_reads "$c")" = 5 ] || fail "FM_CREW_STATE_NM_CACHE_SECONDS=0 restores uncached reads: $(tr '\n' ';' < "$d/calls.log")"
+  pass 'stored reads age out, faster with an active step, and 0 disables the cache'
+}
+
+test_read_cache_unprovable_probe_reads_uncached() {
+  local c=read-cache-unprovable n=2 d first out
+  make_read_cache_fleet "$c" "$n"
+  d=$TMP_ROOT/$c
+  first=$(read_cache_pass "$c" "$n")
+  printf 'invalid database\n' > "$NM_HOME/state.sqlite"
+  out=$(read_cache_pass "$c" "$n")
+  [ "$out" = "$first" ] || fail "an unreadable state database changes no verdict: $out"
+  [ "$(axi_reads "$c")" = 5 ] || fail 'an unreadable state database proves nothing, so every task reads the CLI'
+  read_cache_pass "$c" "$n" >/dev/null
+  [ "$(axi_reads "$c")" = 5 ] || fail 'nothing is served from a cache that was never keyed'
+  pass 'a state database that proves nothing leaves every read uncached'
+}
+
+test_read_cache_pass_makes_no_redundant_axi_reads
+test_read_cache_rereads_on_any_recorded_change
+test_read_cache_age_bound_and_opt_out
+test_read_cache_unprovable_probe_reads_uncached
 
 echo "all fm-crew-state tests passed"
