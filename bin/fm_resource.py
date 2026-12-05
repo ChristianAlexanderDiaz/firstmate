@@ -1680,7 +1680,7 @@ def serve(config, digest):
         while not stopping:
             if time.monotonic() >= next_tick:
                 budget.tick()
-                next_tick = time.monotonic() + 2
+                next_tick = time.monotonic() + float(os.environ.get("FM_RESOURCE_TEST_TICK_INTERVAL", "2"))
             if not select.select([server], [], [], 0.2)[0]:
                 continue
             connection, _ = server.accept()
@@ -1731,6 +1731,7 @@ def rpc(config, digest, *, wait=None, **request):
     idempotent, including a restart after persistence but before acknowledgement.
     """
     deadline = time.monotonic() + 120
+    retries = 0
     while True:
         try:
             return rpc_once(config, digest, wait=wait, **request)
@@ -1740,7 +1741,12 @@ def rpc(config, digest, *, wait=None, **request):
                 raise Refusal("budget owner unavailable for restart recovery; compute is held") from None
             if not wait():
                 raise InterruptedError("budget wait cancelled") from None
-            time.sleep(min(2, max(0, deadline - time.monotonic())))
+            retries += 1
+            retry_marker = os.environ.get("FM_RESOURCE_TEST_RETRY_MARKER")
+            if retry_marker and retries == 3:
+                Path(retry_marker).touch()
+            retry_interval = float(os.environ.get("FM_RESOURCE_TEST_RETRY_INTERVAL", "2"))
+            time.sleep(min(retry_interval, max(0, deadline - time.monotonic())))
 
 
 def rpc_once(config, digest, *, wait=None, **request):
@@ -1751,7 +1757,8 @@ def rpc_once(config, digest, *, wait=None, **request):
     if mode.st_uid != os.getuid() or not stat.S_ISSOCK(mode.st_mode):
         raise Refusal("budget service socket unsafe; compute is held")
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(5)
+        timeout = float(os.environ.get("FM_RESOURCE_TEST_WAIT_SOCKET_TIMEOUT", "5")) if wait is not None else 5
+        connection.settimeout(timeout)
         connection.connect(str(path))
         if peer_uid(connection) != os.getuid():
             raise Refusal("budget owner is not this user")
@@ -2308,7 +2315,7 @@ def run_job(args, config_name, config, digest):
                     released = True
                     break
                 raise
-            time.sleep(2)
+            time.sleep(float(os.environ.get("FM_RESOURCE_TEST_HEARTBEAT_INTERVAL", "2")))
         returncode = child.wait()
         return 128 - returncode if returncode < 0 else returncode
     except InterruptedError:

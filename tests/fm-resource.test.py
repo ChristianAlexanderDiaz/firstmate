@@ -190,8 +190,30 @@ class ResourceTests(unittest.TestCase):
         os.replace(tmp, path)
 
     def start(self):
+        env = os.environ.copy()
+        if self._testMethodName in ("test_fresh_post_sleep_sample_restarts_recovery",
+                "test_warning_admits_residents_but_not_compute_and_unknown_holds_residents",
+                "test_fair_thermal_recovers_after_memory_warning",
+                "test_thermal_hold_recovers_after_doubled_fair_dwell",
+                "test_os_thermal_warning_also_takes_the_doubled_dwell",
+                "test_package_scripts_cap_node_and_playwright_workers",
+                "test_ac_low_battery_blocks_and_cancels",
+                "test_wake_power_log_latches_cancels_and_survives_restart",
+                "test_wake_log_absent_old_unrelated_and_failure_do_not_latch",
+                "test_parent_exit_does_not_release_surviving_group",
+                "test_critical_cancels_only_owned_compute",
+                "test_crash_preserves_live_reservation_and_partial_writes",
+                "test_real_npm_package_selection_caps_only_selected_runner",
+                "test_package_directory_and_workspace_selection_through_adapters",
+                "test_nested_browser_setup_uses_one_outer_lease",
+                "test_browser_cleanup_waits_for_descendants_and_survives_restart",
+                "test_axi_bridge_inherits_the_stage_browser_lease_without_queueing",
+                "test_runner_options_and_package_script_environment",
+                "test_direct_npm_node_tests_cap_new_and_inherited_leases_with_ordinary_path",
+                "test_unrequested_runner_settings_are_preserved"):
+            env["FM_RESOURCE_TEST_TICK_INTERVAL"] = "0.05"
         self.server = subprocess.Popen([sys.executable, str(ROOT / "tests/fixtures/resource-owner.py"),
-            str(ROOT / "bin/fm_resource.py"), str(self.root)], stdout=self.log, stderr=self.log)
+            str(ROOT / "bin/fm_resource.py"), str(self.root)], stdout=self.log, stderr=self.log, env=env)
         wait_for(lambda: Path(self.config["socketPath"]).exists() or self.server.poll() is not None)
         if self.server.poll() is not None:
             self.log.seek(0)
@@ -260,10 +282,14 @@ class ResourceTests(unittest.TestCase):
         self.write("input.json", sample)
         wait_for(lambda: self.status()["reason"] == "battery below 30% admission reserve")
         (self.root / "delay-response").write_text("acquire")
-        jobs = [self.job(f"echo build-{n}", kind="build") for n in range(3)]
+        env = dict(os.environ, FM_RESOURCE_TEST_WAIT_SOCKET_TIMEOUT="0.2",
+                   FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
+        jobs = [self.job(f"echo build-{n}", kind="build", env=env) for n in range(3)]
         wait_for((self.root / "response-waiting").exists)
-        # Cross the production socket timeout interval without a queue deadline.
-        time.sleep(6)
+        # Each notice confirms the socket timeout elapsed without a queue deadline.
+        for job in jobs:
+            self.assertTrue(select.select([job.stderr], [], [], 8)[0], "missing delayed-reply notice")
+            self.assertIn("budget response delayed", job.stderr.readline())
         self.assertTrue(all(job.poll() is None for job in jobs),
                         "a power-held build exited on the socket deadline: " +
                         "; ".join(job.stderr.read() for job in jobs if job.poll() is not None))
@@ -284,11 +310,14 @@ class ResourceTests(unittest.TestCase):
     def test_slow_worker_heartbeat_does_not_cancel_resident_agent(self):
         marker = self.root / "agent-running"
         release = self.root / "agent-finish"
-        job = self.job(f"touch {marker}; while [ ! -e {release} ]; do sleep 0.1; done", kind="worker")
+        job = self.job(f"touch {marker}; while [ ! -e {release} ]; do sleep 0.1; done", kind="worker",
+            env=dict(os.environ, FM_RESOURCE_TEST_WAIT_SOCKET_TIMEOUT="0.2",
+                FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         wait_for(marker.exists)
         (self.root / "delay-response").write_text("heartbeat")
         wait_for((self.root / "response-waiting").exists)
-        time.sleep(6)
+        self.assertTrue(select.select([job.stderr], [], [], 8)[0], "missing delayed-reply notice")
+        self.assertIn("budget response delayed", job.stderr.readline())
         self.assertIsNone(job.poll(), "resident agent wrapper exited on a delayed heartbeat")
         (self.root / "release-response").touch()
         wait_for(lambda: len(self.status().get("leases", {})) == 1)
@@ -305,14 +334,18 @@ class ResourceTests(unittest.TestCase):
         (self.root / "delay-response").write_text("acquire")
         pid, master = pty.fork()
         if pid == 0:
+            os.environ["FM_RESOURCE_TEST_WAIT_SOCKET_TIMEOUT"] = "0.2"
             os.execv(sys.executable, [sys.executable, str(ROOT / "bin/fm_resource.py"),
                 "--config", str(self.root / "config.json"), "run", "--class", "test",
                 "--", "/usr/bin/touch", str(marker)])
         try:
             wait_for((self.root / "response-waiting").exists)
-            # Cross the real five-second socket deadline while the owner holds
-            # its acknowledgement. No command or terminal output is expected.
-            readable = select.select([master], [], [], 7)[0]
+            # The log notice confirms the socket deadline passed while the
+            # owner still holds its acknowledgement.
+            log = self.root / "state/host-budget.log"
+            wait_for(lambda: log.exists() and "held: budget response delayed; continuing to wait"
+                     in log.read_text())
+            readable = select.select([master], [], [], 0)[0]
             output = os.read(master, 65536) if readable else b""
             self.assertEqual(output, b"", "held client wrote to its terminal")
             self.assertFalse(marker.exists())
@@ -338,9 +371,12 @@ class ResourceTests(unittest.TestCase):
     def test_slow_bind_acknowledgement_starts_command_once(self):
         marker = self.root / "executions"
         (self.root / "delay-response").write_text("bind")
-        job = self.job(f"echo ran >> {marker}", wait=1)
+        job = self.job(f"echo ran >> {marker}", wait=1,
+            env=dict(os.environ, FM_RESOURCE_TEST_WAIT_SOCKET_TIMEOUT="0.2",
+                     FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         wait_for((self.root / "response-waiting").exists)
-        time.sleep(6)
+        self.assertTrue(select.select([job.stderr], [], [], 8)[0], "missing delayed-reply notice")
+        self.assertIn("budget response delayed", job.stderr.readline())
         self.assertIsNone(job.poll(), "bind acknowledgement timeout killed a reserved command")
         self.assertFalse(marker.exists(), "barrier ran before durable bind acknowledgement")
         (self.root / "release-response").touch()
@@ -367,7 +403,9 @@ class ResourceTests(unittest.TestCase):
                 code = ("import os, signal, time; from pathlib import Path; "
                     "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                     f"Path({str(started)!r}).write_text(str(os.getpid())); time.sleep(60)")
-                job = self.job("exec " + shlex.join([sys.executable, "-c", code]), kind="build")
+                job = self.job("exec " + shlex.join([sys.executable, "-c", code]), kind="build",
+                    env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05",
+                        FM_RESOURCE_TEST_WAIT_SOCKET_TIMEOUT="0.2"))
                 child_pid = int(wait_for(lambda: started.exists() and started.read_text()))
                 try:
                     (self.root / "delay-response").write_text(op)
@@ -380,7 +418,8 @@ class ResourceTests(unittest.TestCase):
                     self.assertIsNone(job.poll(), "interruption abandoned the running child")
                     (self.root / "release-response").touch()
                     wait_for(lambda: any("cancelAt" in lease for lease in self.status().get("leases", {}).values()))
-                    next_job = self.job(f"touch {next_started}", kind="build")
+                    next_job = self.job(f"touch {next_started}", kind="build",
+                        env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
                     wait_for(lambda: self.status().get("queue"))
                     self.assertIsNone(job.poll())
                     self.assertEqual(len(self.status()["leases"]), 1)
@@ -415,13 +454,14 @@ class ResourceTests(unittest.TestCase):
         wait_for(lambda: not self.status().get("leases") and not self.status().get("queue"))
 
     def test_interrupt_after_timeout_before_successful_reply_never_starts_command(self):
+        env = dict(os.environ, FM_RESOURCE_TEST_WAIT_SOCKET_TIMEOUT="0.2")
         for op in ("acquire", "status", "bind"):
             with self.subTest(op=op):
                 (self.root / "release-response").unlink(missing_ok=True)
                 (self.root / "response-waiting").unlink(missing_ok=True)
                 marker = self.root / f"must-not-run-{op}"
                 (self.root / "delay-response").write_text(op)
-                job = self.job(f"touch {marker}")
+                job = self.job(f"touch {marker}", env=env)
                 wait_for((self.root / "response-waiting").exists)
                 self.assertTrue(select.select([job.stderr], [], [], 8)[0], "missing delayed-reply notice")
                 self.assertIn("budget response delayed", job.stderr.readline())
@@ -436,9 +476,9 @@ class ResourceTests(unittest.TestCase):
     def test_successful_acquire_reply_after_queue_deadline_never_starts_command(self):
         marker = self.root / "must-not-run"
         (self.root / "delay-response").write_text("acquire")
-        job = self.job(f"touch {marker}", wait=1)
+        job = self.job(f"touch {marker}", wait=0.1)
         wait_for((self.root / "response-waiting").exists)
-        time.sleep(1.2)
+        time.sleep(0.2)
         self.assertIsNone(job.poll())
         (self.root / "release-response").touch()
         _, err = job.communicate(timeout=15)
@@ -614,7 +654,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         token, rows, directory = self.held_fixture()
         del rows[900001]
         self.write("process-table.json", rows)
-        time.sleep(2.2)
+        clock = self.root / "clock"
+        clock.write_text(str(int(clock.read_text()) + 3))
+        self.status()  # Wake the owner so its next loop runs the due tick.
         self.assertIn(token, self.status()["leases"])
         self.assertTrue(directory.exists())
         del rows[900002]
@@ -628,7 +670,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         token, rows, directory = self.held_fixture()
         rows[900001]["ppid"] = 1
         self.write("process-table.json", rows)
-        time.sleep(2.2)
+        clock = self.root / "clock"
+        clock.write_text(str(int(clock.read_text()) + 3))
+        self.status()  # Wake the owner so its next loop runs the due tick.
         self.assertIn(token, self.status()["leases"])
         self.assertTrue(directory.exists())
         del rows[900002]
@@ -706,7 +750,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         wait_for(lambda: self.status()["reason"] == "ready")
         self.assertFalse(self.status()["portable"])
         for kind in ("test", "worker"):
-            result = self.call("run", "--class", kind, "--", "true")
+            result = self.call("run", "--class", kind, "--", "true",
+                env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_closed_lid_on_portable_power_holds_compute_and_workers(self):
@@ -831,7 +876,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(state, "leased")
         clock.write_text(str(int(clock.read_text()) + 31))
         nested = f"{CLI} --config {self.root / 'config.json'} run --class exclusive -- /bin/echo UNSAFE"
-        job = self.job(f"{nested}; echo outer-rc=$?", kind="build")
+        job = self.job(f"{nested}; echo outer-rc=$?", kind="build",
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         out, err = job.communicate(timeout=15)
         self.assertEqual(job.returncode, 0, err)
         self.assertIn("outer-rc=75", out)
@@ -844,12 +890,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_client_survives_missing_and_refusing_socket_with_same_lease(self):
         marker = self.root / "finished"
-        job = self.job(f'while [ ! -e {marker} ]; do sleep 0.1; done; echo survived')
+        job = self.job(f'while [ ! -e {marker} ]; do sleep 0.1; done; echo survived',
+                       env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         lease = wait_for(lambda: next((l for l in self.status().get("leases", {}).values()
                                       if l.get("group")), None))
         for sig in (signal.SIGTERM, signal.SIGKILL):
             self.stop(sig)
-            time.sleep(2.2)  # Cross a heartbeat while owner is absent.
+            time.sleep(0.3)  # Cross a heartbeat while owner is absent.
             self.assertIsNone(job.poll())
             self.start()
             recovered = wait_for(lambda: self.status().get("leases", {}).get(lease["token"]))
@@ -862,7 +909,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         started = self.root / "started"
         finished = self.root / "finished"
         (self.root / "drop-response").write_text("bind")
-        job = self.job(f'echo started >> {started}; while [ ! -e {finished} ]; do sleep 0.1; done')
+        job = self.job(f'echo started >> {started}; while [ ! -e {finished} ]; do sleep 0.1; done',
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         wait_for(lambda: self.server.poll() is not None)
         self.assertFalse(started.exists())
         before = json.loads((self.root / "state/ledger.json").read_text())["leases"]
@@ -884,9 +932,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         holder = self.job(f'while [ ! -e {marker} ]; do sleep 0.1; done')
         held = wait_for(lambda: next((l for l in self.status().get("leases", {}).values()
                                      if l.get("group")), None))
-        plain = self.job(f'echo plain >> {order}')
+        env = dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
+        plain = self.job(f'echo plain >> {order}', env=env)
         wait_for(lambda: len(self.status().get("queue", [])) == 1)
-        check = self.job(f'echo priority >> {order}', priority=True)
+        check = self.job(f'echo priority >> {order}', priority=True, env=env)
         queue = wait_for(lambda: len(self.status().get("queue", [])) == 2 and self.status()["queue"])
         self.assertEqual([q["priority"] for q in queue], [False, True])
         self.assertEqual(self.status()["leases"][held["token"]], held)
@@ -904,11 +953,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_install_exec_preserves_socket_lock_and_live_lease_then_activates(self):
         marker = self.root / "finish"
-        job = self.job(f'while [ ! -e {marker} ]; do sleep 0.1; done')
+        env = dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
+        job = self.job(f'while [ ! -e {marker} ]; do sleep 0.1; done', env=env)
         lease = wait_for(lambda: next((l for l in self.status().get("leases", {}).values()
                                       if l.get("group")), None))
         queued_marker = self.root / "second-started"
-        second = self.job(f'touch {queued_marker}; while [ ! -e {marker} ]; do sleep 0.1; done')
+        second = self.job(f'touch {queued_marker}; while [ ! -e {marker} ]; do sleep 0.1; done', env=env)
         wait_for(lambda: len(self.status().get("queue", [])) == 1)
         sample = copy.deepcopy(SAMPLE)
         sample["power"].update(source="ac", adapterWatts=94, isCharging=True)
@@ -960,7 +1010,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             str(self.root / "config.json"), "--destination", str(self.root / "installed"), "--wait"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.children.append(installer)
-        time.sleep(2.2)
+        self.assertTrue(select.select([installer.stderr], [], [], 12)[0], "installer did not report waiting")
+        self.assertIn("fm-resource-install:", installer.stderr.readline())
         self.assertIsNone(installer.poll())
         self.assertFalse((self.root / "installed/fm_resource.py").exists())
         self.request("release", token=token)
@@ -985,7 +1036,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertTrue(all(job.poll() is None for job in jobs))
 
     def test_long_queued_request_emits_one_wake_naming_the_holder(self):
-        self.job("sleep 30", kind="exclusive")
+        self.job("sleep 30", kind="exclusive",
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         lease = wait_for(lambda: next((l for l in self.status().get("leases", {}).values() if l.get("group")), None))
         token, state = self.acquire("test", task="waiting-task")
         self.assertEqual(state, "queued")
@@ -1021,7 +1073,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_resident_lease_is_not_self_held_under_ordinary_contention(self):
         self.assertEqual(self.acquire("worker", memory=6144, task="resident-task")[1], "leased")
-        self.job("sleep 30", kind="exclusive")
+        self.job("sleep 30", kind="exclusive",
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         lease = wait_for(lambda: next((l for l in self.status().get("leases", {}).values()
             if l["class"] == "exclusive" and l.get("group")), None))
         token, state = self.acquire("test", task="waiting-task")
@@ -1036,7 +1089,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_atomic_races_are_serial_across_homes(self):
         lock = self.root / "exclusive"
         code = f"mkdir {lock} || exit 99; sleep 0.15; rmdir {lock}"
-        jobs = [self.job(code, env=dict(os.environ, FM_HOME=str(self.root / f"home-{n}"))) for n in range(6)]
+        jobs = [self.job(code, env=dict(os.environ, FM_HOME=str(self.root / f"home-{n}"),
+                                       FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")) for n in range(6)]
         for job in jobs:
             out, err = job.communicate(timeout=15)
             self.assertEqual(job.returncode, 0, out + err)
@@ -1044,7 +1098,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_nested_inheritance_and_atomic_upgrade(self):
         code = f"{CLI} --config {self.root / 'config.json'} run --class build -- /bin/sh -c 'echo nested'"
-        job = self.job(code)
+        job = self.job(code, env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         out, err = job.communicate(timeout=15)
         self.assertEqual(job.returncode, 0, err)
         self.assertIn("nested", out)
@@ -1058,30 +1112,42 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 sample = dict(copy.deepcopy(SAMPLE), **field)
                 self.write("input.json", sample)
                 time.sleep(0.12)
-                result = self.call("run", "--class", "test", "--wait-seconds", "0.1", "--", "/bin/echo", "UNSAFE")
+                result = self.call("run", "--class", "test", "--wait-seconds", "0.01", "--", "/bin/echo", "UNSAFE")
                 self.assertEqual(result.returncode, 75, result.stderr)
                 self.assertNotIn("UNSAFE", result.stdout)
 
     def test_queue_cancellation_and_weight_limits(self):
-        first = self.job("sleep 1")
+        finish = self.root / "finish-first"
+        first = self.job(f"while [ ! -e {finish} ]; do sleep 0.05; done",
+                         env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         wait_for(lambda: self.status().get("leases"))
         second = self.job("echo UNSAFE", wait=0.2)
         out, err = second.communicate(timeout=5)
         self.assertEqual(second.returncode, 75, err)
         self.assertIn("held: queue deadline reached; retry later", err)
         self.assertNotIn("UNSAFE", out)
+        finish.touch()
         first.communicate(timeout=10)
         self.assertFalse(self.status()["queue"])
         result = self.call("run", "--memory-mib", "9999999", "--", "true")
         self.assertEqual(result.returncode, 75)
 
     def test_parent_exit_does_not_release_surviving_group(self):
-        job = self.job("sleep 3 & exit 0")
-        wait_for(lambda: self.status().get("leases"))
-        time.sleep(0.3)
-        self.assertTrue(self.status()["leases"])
-        result = self.call("run", "--wait-seconds", "0.2", "--", "true")
-        self.assertEqual(result.returncode, 75)
+        parent = self.root / "parent-pid"
+        started = self.root / "child-started"
+        release = self.root / "child-release"
+        job = self.job(f'echo $$ > {parent}; (touch {started}; '
+            f'while [ ! -e {release} ]; do sleep 0.1; done) & exit 0',
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
+        try:
+            wait_for(started.exists)
+            wait_for(lambda: int(parent.read_text()) not in resource.process_table())
+            wait_for(lambda: self.status().get("leases"))
+            self.assertTrue(self.status()["leases"])
+            result = self.call("run", "--wait-seconds", "0.2", "--", "true")
+            self.assertEqual(result.returncode, 75)
+        finally:
+            release.touch()
         job.communicate(timeout=10)
         self.assertFalse(self.status()["leases"])
 
@@ -1143,7 +1209,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_critical_cancels_only_owned_compute(self):
         victim = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
         self.children.append(victim)
-        job = self.job("trap '' TERM; sleep 30")
+        job = self.job("trap '' TERM; sleep 30",
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         wait_for(lambda: any(l.get("group") for l in self.status().get("leases", {}).values()))
         sample = copy.deepcopy(SAMPLE)
         sample["thermalState"] = "critical"
@@ -1156,7 +1223,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIsNone(victim.poll())
 
     def test_stdin_and_environment_caps_are_preserved(self):
-        result = self.call("run", "--class", "test", "--", "/bin/sh", "-c", 'read x; printf "%s/%s/%s" "$x" "$GRAPHIFY_MAX_WORKERS" "$FM_RESOURCE_BROWSER_WORKERS"', input="hello\n")
+        result = self.call("run", "--class", "test", "--", "/bin/sh", "-c", 'read x; printf "%s/%s/%s" "$x" "$GRAPHIFY_MAX_WORKERS" "$FM_RESOURCE_BROWSER_WORKERS"', input="hello\n",
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "hello/1/1")
 
@@ -1196,7 +1264,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_configured_run_honors_gaming_lock_and_queue_deadline(self):
         (self.root / "state/.gaming").touch()
-        env = dict(os.environ, FM_HOME=str(self.root))
+        env = dict(os.environ, FM_HOME=str(self.root), FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         env.pop("FM_STATE_OVERRIDE", None)
         with (self.root / "state/.heavy-job.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1210,7 +1278,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("nested-started", result.stdout)
 
     def test_queued_run_rechecks_gaming_before_starting(self):
-        env = dict(os.environ, FM_HOME=str(self.root))
+        env = dict(os.environ, FM_HOME=str(self.root), FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         env.pop("FM_STATE_OVERRIDE", None)
         token, state = self.acquire("test")
         self.assertEqual(state, "leased")
@@ -1883,7 +1951,8 @@ for variant in ("filtered", "full"):
         # pmset has second precision; ensure the event is after the last sample.
         self.server.send_signal(signal.SIGSTOP)
         try:
-            time.sleep(1.1)
+            stopped_second = int(time.time())
+            wait_for(lambda: int(time.time()) > stopped_second)
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S %z")
             self.write("pmset.json", {"output": stamp + " Sleep Entering Sleep state due to 'Thermal Emergency Sleep' Using Batt (Charge:68%)"})
             sample = copy.deepcopy(SAMPLE)
@@ -1921,7 +1990,7 @@ for variant in ("filtered", "full"):
                 self.assertIsNone(json.loads((self.root / "state/ledger.json").read_text())["emergency"])
 
     def test_ac_low_battery_blocks_and_cancels(self):
-        job = self.job("sleep 30")
+        job = self.job("sleep 30", env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         wait_for(lambda: any(l.get("group") for l in self.status().get("leases", {}).values()))
         sample = copy.deepcopy(SAMPLE)
         sample["power"].update(source="ac", adapterWatts=65, isCharging=True, batteryPercent=29)
@@ -1939,14 +2008,16 @@ for variant in ("filtered", "full"):
         script = self.root / "browser.sh"
         script.write_text('cat "$FM_RESOURCE_BROWSER_MANIFEST"; test -d "$FM_RESOURCE_BROWSER_PROFILE"; test -n "$FM_RESOURCE_SERVER_PORT"')
         result = self.call("run", "--class", "exclusive", "--", CLI,
-            "--config", str(self.root / "config.json"), "run", "--class", "browser", "--", "/bin/sh", str(script))
+            "--config", str(self.root / "config.json"), "run", "--class", "browser", "--", "/bin/sh", str(script),
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads(result.stdout)
         self.assertFalse(Path(manifest["profile"]).parent.exists())
         self.assertFalse(self.status()["leases"])
 
     def test_browser_cleanup_waits_for_descendants_and_survives_restart(self):
-        job = self.job('cat "$FM_RESOURCE_BROWSER_MANIFEST"; sleep 30 & sleep 3; exit 0', kind="browser")
+        job = self.job('cat "$FM_RESOURCE_BROWSER_MANIFEST"; sleep 30 & sleep 3; exit 0', kind="browser",
+            env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
         manifest = json.loads(job.stdout.readline())
         self.assertTrue(Path(manifest["profile"]).is_dir())
         wait_for(lambda: any(len(l.get("members", [])) > 1 for l in self.status().get("leases", {}).values()))
@@ -1972,7 +2043,8 @@ for variant in ("filtered", "full"):
                 tool = fake / name
                 tool.write_text("#!" + sys.executable + "\nimport json, os, sys\nprint(json.dumps([sys.argv[1:], {k:v for k,v in os.environ.items() if k.startswith('VITEST_')}]))\n")
                 tool.chmod(0o700)
-                result = self.call("run", "--class", "exclusive", "--", str(tool), *argv)
+                result = self.call("run", "--class", "exclusive", "--", str(tool), *argv,
+                    env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 actual, env = json.loads(result.stdout)
                 self.assertEqual(actual, argv + expected)
@@ -2000,7 +2072,8 @@ command = json.load(open("package.json"))["scripts"][script]
 sys.exit(subprocess.call(command + " " + shlex.join(args), shell=True))
 ''')
             tool.chmod(0o700)
-        env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ["PATH"])
+        env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ["PATH"],
+            FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         adapters = self.root / "script-adapters"
         result = self.call("prepare", "--directory", str(adapters), "--worktree", str(ROOT),
             "--task", "scripts", "--account-label", "default", "--", "true", env=env)
@@ -2059,6 +2132,7 @@ sys.exit(subprocess.call(command + " " + shlex.join(args), shell=True))
                 self.assertFalse(self.status()["leases"])
 
     def test_package_forwarded_runner_terminators_are_refused(self):
+        env = dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         self.write("package.json", {"scripts": {"test": "playwright test"}})
         for name in ("npm", "pnpm", "yarn"):
             tool = self.root / name
@@ -2068,18 +2142,19 @@ sys.exit(subprocess.call(command + " " + shlex.join(args), shell=True))
             for invocation in (["run", "test"], ["test"]):
                 with self.subTest(name=name, invocation=invocation):
                     result = self.call("run", "--class", "exclusive", "--", str(tool), *invocation,
-                        *terminators, "--custom=value", cwd=self.root)
+                        *terminators, "--custom=value", cwd=self.root, env=env)
                     self.assertEqual(result.returncode, 75, result.stderr)
                     self.assertFalse(result.stdout)
                     self.assertIn("simple runner command", result.stderr)
                     self.assertFalse(self.status()["leases"])
             if name == "npm":
-                result = self.call("run", "--class", "exclusive", "--", str(tool), "run", "test", "--", "--custom=value", cwd=self.root)
+                result = self.call("run", "--class", "exclusive", "--", str(tool), "run", "test", "--", "--custom=value", cwd=self.root, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), ["run", "test", "--", "--custom=value", "--workers=1"])
 
     @unittest.skipUnless(shutil.which("npm") and shutil.which("node"), "npm and node required")
     def test_real_npm_package_selection_caps_only_selected_runner(self):
+        env = dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         ui = self.root / "ui"
         ui.mkdir()
         for directory in (self.root, ui):
@@ -2102,7 +2177,7 @@ sys.exit(subprocess.call(command + " " + shlex.join(args), shell=True))
                     ["run", "--loglevel", "error", "test", "--workspace", "ui"],
                     ["-C", "ui", "run", "test"]):
                 with self.subTest(root_runner=root_runner, argv=argv):
-                    result = self.call("run", "--class", "exclusive", "--", shutil.which("npm"), *argv, cwd=self.root)
+                    result = self.call("run", "--class", "exclusive", "--", shutil.which("npm"), *argv, cwd=self.root, env=env)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
                         ["test", "--workers=1"] if selected_runner == "playwright test" else [])
@@ -2135,7 +2210,8 @@ sys.exit(subprocess.call(command + " " + shlex.join(args), shell=True))
             tool = local / name
             tool.write_text("#!" + sys.executable + "\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
             tool.chmod(0o700)
-        env = dict(os.environ, PATH=os.pathsep.join((str(local), str(fake), os.environ["PATH"])))
+        env = dict(os.environ, PATH=os.pathsep.join((str(local), str(fake), os.environ["PATH"])),
+            FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         adapters = self.root / "selection-adapters"
         result = self.call("prepare", "--directory", str(adapters), "--worktree", str(ROOT),
             "--task", "selection", "--account-label", "default", "--", "true", env=env)
@@ -2162,7 +2238,8 @@ sys.exit(subprocess.call(command + " " + shlex.join(args), shell=True))
         node = fake / "node"
         node.write_text("#!" + sys.executable + "\nimport json, os, sys\nprint(json.dumps([sys.argv[1:], os.getpid()]))\n")
         node.chmod(0o700)
-        env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ["PATH"])
+        env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ["PATH"],
+            FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         adapters = self.root / "node-adapters"
         result = self.call("prepare", "--directory", str(adapters), "--worktree", str(ROOT),
             "--task", "node-limits", "--account-label", "default", "--", "true", env=env)
@@ -2213,11 +2290,11 @@ for argv in json.loads(sys.argv[2]):
                 (["-e", "console.log('hello')", "--test"], ["-e", "console.log('hello')", "--test"]),
                 (["-r", "setup.js", "--test", "file.js"], ["-r", "setup.js", "--test", f"--test-concurrency={cap}", "file.js"])]
             result = self.call("run", "--class", "exclusive", "--", sys.executable, str(driver),
-                adapter, json.dumps([argv for argv, _ in cases]))
+                adapter, json.dumps([argv for argv, _ in cases]), env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], [expected for _, expected in cases])
             for argv, expected in cases[:2]:
-                result = self.call("run", "--class", "test", "--", str(node), *argv)
+                result = self.call("run", "--class", "test", "--", str(node), *argv, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)[0], expected)
 
@@ -2265,7 +2342,8 @@ setTimeout(() => fs.rmdirSync('active-test'), 300);
         result = self.call("prepare", "--directory", str(adapters), "--worktree", str(ROOT),
             "--task", "real-npm", "--account-label", "default", "--", "true")
         self.assertEqual(result.returncode, 0, result.stderr)
-        env = dict(os.environ, PATH=str(adapters / "bin") + os.pathsep + os.environ["PATH"])
+        env = dict(os.environ, PATH=str(adapters / "bin") + os.pathsep + os.environ["PATH"],
+            FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05")
         for argv in (["run", "test"], ["test"]):
             with self.subTest(argv=argv):
                 result = self.call("run", "--class", "exclusive", "--", shutil.which("npm"), *argv,
@@ -2287,7 +2365,8 @@ setTimeout(() => fs.rmdirSync('active-test'), 300);
                     if inherited:
                         command = ["/bin/sh", "-c", 'exec "$@"', "nested", CLI, "--config", str(self.root / "config.json"),
                             "run", "--class", "test", "--", *command]
-                    result = self.call("run", "--class", "test", "--", *command, cwd=self.root)
+                    result = self.call("run", "--class", "test", "--", *command, cwd=self.root,
+                        env=dict(os.environ, FM_RESOURCE_TEST_HEARTBEAT_INTERVAL="0.05"))
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertFalse((self.root / "active-test").exists())
 
@@ -2453,10 +2532,15 @@ setTimeout(() => fs.rmdirSync('active-test'), 300);
         self.stop()
         for name, argv in (("npm", ["version", "patch"]), ("pnpm", ["run", "test"]),
                 ("yarn", ["version"]), ("yarn", ["build"])):
+            marker = self.root / "retry-marker"
+            marker.unlink(missing_ok=True)
             child = subprocess.Popen([str(directory / "bin" / name), *argv],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=dict(os.environ, FM_RESOURCE_TEST_RETRY_INTERVAL="0.05",
+                    FM_RESOURCE_TEST_RETRY_MARKER=str(marker)))
             self.children.append(child)
-            time.sleep(2.2)
+            # The third retry proves the interrupt handler is installed and the owner is absent.
+            wait_for(marker.exists)
             self.assertIsNone(child.poll(), "mutating work must wait for owner recovery")
             child.terminate()
             output, errors = child.communicate(timeout=6)
@@ -2471,6 +2555,7 @@ setTimeout(() => fs.rmdirSync('active-test'), 300);
             for configured in (False, True):
                 with self.subTest(inherited=inherited, configured=configured):
                     env = os.environ.copy()
+                    env["FM_RESOURCE_TEST_HEARTBEAT_INTERVAL"] = "0.05"
                     for key in keys:
                         env.pop(key, None)
                     if configured:
@@ -2501,6 +2586,7 @@ print("EXITED", flush=True)
                 script = shlex.join(command) + "; " + shlex.join([sys.executable, "-c", after])
                 pid, master = pty.fork()
                 if pid == 0:
+                    os.environ["FM_RESOURCE_TEST_HEARTBEAT_INTERVAL"] = "0.05"
                     os.execv("/bin/sh", ["/bin/sh", "-c", script])
                 output = bytearray()
                 def read_until(marker):
