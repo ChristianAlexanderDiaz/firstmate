@@ -1998,6 +1998,58 @@ test_projection_journal_v2_binds_and_advances_exact_endpoint() {
   pass "herdr presentation journal: version 2 binds exact home/endpoint/parent identities and advances atomically"
 }
 
+test_projection_journal_rebind_reuses_only_a_gone_token() {
+  local dir state home out token
+  dir="$TMP_ROOT/projection-journal-rebind"; state="$dir/state"; home="$dir/home"
+  mkdir -p "$state" "$home"
+  # A relaunch with no journal publishes one before any create.
+  out=$(ROOT="$ROOT" bash -c '
+    . "$ROOT/bin/backends/herdr.sh"
+    fm_backend_herdr_cli() { printf "{\"result\":{\"workspaces\":[]}}\n"; }
+    fm_backend_herdr_projection_journal_rebind_token "$1" fresh lab
+  ' _ "$state") || fail "a relaunch without a journal must publish one"
+  [ "$out" = "$(sed -n 's/^projection_id=//p' "$state/fresh.herdr-presentation")" ] \
+    || fail "the published journal must carry the printed token"
+  # An old binding whose token no space carries keeps that token and rebinds.
+  out=$(ROOT="$ROOT" HOME_DIR="$home" bash -c '
+    . "$ROOT/bin/backends/herdr.sh"
+    token=$(fm_backend_herdr_projection_journal_create "$1" moved) || exit 1
+    journal="$1/moved.herdr-presentation"
+    label=$(fm_backend_herdr_projection_workspace_label moved "$token")
+    fm_backend_herdr_projection_journal_bind "$journal" moved "$HOME_DIR" lab w2 w2:t2 w2:p2 w1 firstmate "$label" fm-moved || exit 1
+    fm_backend_herdr_cli() { printf "{\"result\":{\"workspaces\":[{\"workspace_id\":\"w1\",\"label\":\"firstmate\"}]}}\n"; }
+    again=$(fm_backend_herdr_projection_journal_rebind_token "$1" moved lab) || exit 1
+    [ "$again" = "$token" ] || exit 2
+    fm_backend_herdr_projection_journal_rebind "$journal" moved "$token" "$HOME_DIR" lab w5 w5:t1 w5:p1 w1 firstmate "$label" fm-moved || exit 3
+    fm_backend_herdr_projection_journal_rebind "$journal" moved other-token-xxxxxxxxxxx "$HOME_DIR" lab w6 w6:t1 w6:p1 w1 firstmate "$label" fm-moved && exit 4
+    fm_backend_herdr_projection_journal_snapshot "$journal" moved || exit 5
+    printf "%s|%s|%s|%s\n" "$FM_BACKEND_HERDR_JOURNAL_VERSION" "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_ID" \
+      "$FM_BACKEND_HERDR_JOURNAL_PANE_ID" "$FM_BACKEND_HERDR_JOURNAL_PROJECTION_ID"
+  ' _ "$state") || fail "a gone token must be reused and rebound exactly (status $?)"
+  token=$(sed -n 's/^projection_id=//p' "$state/moved.herdr-presentation")
+  [ "$out" = "2|w5|w5:p1|$token" ] || fail "the rebound journal must bind the new space under the same token: $out"
+  # A space still carrying the token, or an unreadable journal, changes nothing.
+  cp "$state/moved.herdr-presentation" "$dir/moved.before"
+  out=$(ROOT="$ROOT" TOKEN="$token" bash -c '
+    . "$ROOT/bin/backends/herdr.sh"
+    fm_backend_herdr_cli() { printf "{\"result\":{\"workspaces\":[{\"workspace_id\":\"w5\",\"label\":\"🔨 └ moved · p:%s\"}]}}\n" "$TOKEN"; }
+    fm_backend_herdr_projection_journal_rebind_token "$1" moved lab
+    printf "rc=%s" "$?"
+  ' _ "$state" 2>/dev/null)
+  [ "$out" = "rc=2" ] || fail "a token a space still carries must keep the relaunch flat: $out"
+  cmp -s "$dir/moved.before" "$state/moved.herdr-presentation" || fail "a refused rebind changed the journal"
+  printf 'version=9\n' > "$state/broken.herdr-presentation"
+  out=$(ROOT="$ROOT" bash -c '
+    . "$ROOT/bin/backends/herdr.sh"
+    fm_backend_herdr_cli() { printf "{\"result\":{\"workspaces\":[]}}\n"; }
+    fm_backend_herdr_projection_journal_rebind_token "$1" broken lab
+    printf "rc=%s" "$?"
+  ' _ "$state" 2>/dev/null)
+  [ "$out" = "rc=2" ] || fail "an unreadable journal must keep the relaunch flat: $out"
+  [ "$(cat "$state/broken.herdr-presentation")" = version=9 ] || fail "an unreadable journal was rewritten"
+  pass "herdr presentation journal: a relaunch reuses only a token no space carries and rebinds it exactly"
+}
+
 test_projection_create_uses_exact_response_ids_and_leaves_one_task_pane() {
   local dir state log resp fb out token journal
   dir="$TMP_ROOT/projection-create"; state="$dir/state"; mkdir -p "$dir/responses" "$state"
@@ -6618,6 +6670,7 @@ test_release_floor_verdict_survives_losing_either_signal
 test_presentation_preference_reports_three_distinct_states
 test_projection_journal_is_atomic_and_uses_128_bit_token
 test_projection_journal_v2_binds_and_advances_exact_endpoint
+test_projection_journal_rebind_reuses_only_a_gone_token
 test_projection_create_uses_exact_response_ids_and_leaves_one_task_pane
 test_projection_create_never_closes_a_concurrent_same_label_tab
 test_projection_focus_snapshot_requires_exact_workspace_and_tab

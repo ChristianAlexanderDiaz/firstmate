@@ -2,7 +2,8 @@
 # Close only the presentation of home-local Herdr workers that are not running.
 # Usage: fm-presentation-close.sh [<task-id> | --heartbeat | --sweep
 #                                  | --stopped <task-id>
-#                                  | --finished-eligible <task-id> | --help]
+#                                  | --finished-eligible <task-id>
+#                                  | --repair [--dry-run] | --help]
 #
 # A worker is not running when its agent exit is proven, only shells remain in
 # its pane, and one of these holds:
@@ -38,6 +39,15 @@
 # A heartbeat skips its turn while another sweep holds state/.presentation-sweep.lock.
 # Every finished sweep touches state/.presentation-sweep.last.
 # Resume or relaunch reopens a closed worker in a new workspace.
+# --repair is a one-time pass over the named session (HERDR_SESSION, else
+# default) for plain fm-<task> spaces left by relaunches that predate projected
+# relaunch. This home's recorded worker space closes under the rules above and
+# is otherwise re-adopted: renamed to its projected label and bound in its
+# journal, with the agent untouched. A space no record names, or one the task
+# does not record, closes only on the exact agent-free single-shell proof. A
+# second mate home leaves unrecorded spaces to the primary, and a primary skips
+# a space a local second mate records. --dry-run prints one line per space and
+# changes nothing. No copy, branch or uncommitted work is ever touched.
 # Locks are control -> spawn -> meta -> named-session presentation. The first
 # three are try-only. The presentation lock every home shares is waited for:
 # five seconds in the heartbeat, 30 seconds for a direct, stopped or sweep run.
@@ -410,6 +420,161 @@ sweep() {
     "$SCRIPT_DIR/fm-herdr-session-cleanup.sh" --sweep 2>&1 || true
 }
 
+# --- One-time repair of plain fm-<task> spaces -------------------------------
+
+# Why another home, not this one, decides about <id>'s space: a second mate
+# home leaves every space it does not record to the primary's repair, and a
+# primary leaves a local second mate's recorded tasks to that home.
+repair_other_owner() {  # <id>
+  local id=$1 registry line
+  if [ -f "$FM_HOME/$FM_BACKEND_HERDR_SECONDMATE_MARKER" ]; then
+    printf 'left for the primary home'
+    return 0
+  fi
+  registry="$DATA/secondmates.md"
+  [ -f "$registry" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    secondmate_registry_parse_line "$line" || continue
+    [ "$SECONDMATE_REGISTRY_REMOTE" -eq 0 ] || continue
+    if [ -e "$SECONDMATE_REGISTRY_HOME/state/$id.meta" ]; then
+      printf 'recorded by %s' "$SECONDMATE_REGISTRY_HOME"
+      return 0
+    fi
+  done < "$registry"
+  return 1
+}
+
+# Close one space the task's record does not name, only when it is exactly one
+# fm-<id> tab and pane holding no agent and only idle shells, rechecked
+# immediately before the focus-preserving exact-pane close.
+repair_close_unrecorded() (  # <session> <workspace> <id>
+  session=$1 workspace=$2 id=$3
+  locks=()
+  trap 'for ((n=${#locks[@]}-1; n>=0; n--)); do fm_lock_release "${locks[n]}" || true; done' EXIT
+  fm_lock_try_acquire "$STATE/.spawn-$id.lock" || { echo 'kept: the task is being launched'; exit 0; }
+  locks+=("$STATE/.spawn-$id.lock")
+  lock=$(fm_backend_herdr_presentation_session_lock_path "$session") || { echo 'kept: no session lock'; exit 0; }
+  fm_lock_acquire_wait_max "$lock" 30 || { echo 'kept: presentation lock busy'; exit 0; }
+  locks+=("$lock")
+  shape() {
+    fm_backend_herdr_cli "$session" api snapshot 2>/dev/null | jq -er --arg ws "$workspace" --arg task "fm-$id" '
+      .result.snapshot as $s
+      | [$s.tabs[]? | select(.workspace_id == $ws)] as $t
+      | [$s.panes[]? | select(.workspace_id == $ws)] as $p
+      | select(($t | length) == 1 and ($p | length) == 1 and $t[0].label == $task
+          and $p[0].tab_id == $t[0].tab_id)
+      | $p[0].pane_id
+    ' 2>/dev/null
+  }
+  pane=$(shape) || { echo 'kept: not exactly one fm tab and pane'; exit 0; }
+  meta="$STATE/$id.meta"
+  if [ -f "$meta" ] && [ "$(fm_meta_get "$meta" herdr_workspace_id)" = "$workspace" ]; then
+    echo 'kept: the task now records this space'; exit 0
+  fi
+  agent=$(fm_backend_herdr_pane_agent_state "$session" "$pane")
+  case "$agent" in no-agent|stale-agent) ;; *) echo "kept: agent $agent"; exit 0 ;; esac
+  fm_backend_herdr_pane_shell_tree "$session" "$pane" || { echo 'kept: a process other than a shell runs'; exit 0; }
+  if [ "$(shape)" != "$pane" ] || ! fm_backend_herdr_pane_shell_tree "$session" "$pane"; then
+    echo 'kept: changed before close'; exit 0
+  fi
+  fm_backend_herdr_projection_close_pane_focus_preserving "$session" "$pane" "$agent" >/dev/null 2>&1 || true
+  if [ "$(fm_backend_herdr_workspace_presence_state "$session" "$workspace")" = dead ]; then
+    echo 'closed'
+  else
+    echo 'kept: close unconfirmed'
+  fi
+)
+
+# Re-adopt a task's recorded flat space under the lifecycle locks close_one
+# takes, so a launch or close cannot race the rename.
+repair_adopt() (  # <session> <id>
+  session=$1 id=$2 meta="$STATE/$2.meta"
+  locks=()
+  trap 'for ((n=${#locks[@]}-1; n>=0; n--)); do fm_lock_release "${locks[n]}" || true; done' EXIT
+  for lock in "$STATE/.control-$id.lock" "$STATE/.spawn-$id.lock" "$(fm_meta_lock_path "$meta")"; do
+    fm_lock_try_acquire "$lock" || { echo 'kept: lifecycle lock busy'; exit 0; }
+    locks+=("$lock")
+  done
+  fm_backend_validate_task_endpoint "$meta" "$id" >/dev/null 2>&1 || { echo 'kept: invalid endpoint ownership'; exit 0; }
+  [ "$(fm_meta_get "$meta" herdr_session)" = "$session" ] || { echo 'kept: another session'; exit 0; }
+  lock=$(fm_backend_herdr_presentation_session_lock_path "$session") || { echo 'kept: no session lock'; exit 0; }
+  fm_lock_acquire_wait_max "$lock" 30 || { echo 'kept: presentation lock busy'; exit 0; }
+  locks+=("$lock")
+  rc=0
+  fm_backend_herdr_projection_adopt_flat "$session" "$STATE" "$id" "$FM_HOME" \
+    "$(fm_meta_get "$meta" herdr_workspace_id)" "$(fm_meta_get "$meta" herdr_tab_id)" \
+    "$(fm_meta_get "$meta" herdr_pane_id)" "$(fm_backend_herdr_workspace_label)" || rc=$?
+  case "$rc" in
+    0) echo 're-adopted' ;;
+    2) echo 'kept: shape, parent or journal not proven' ;;
+    *) echo 'kept: rename or binding not proven' ;;
+  esac
+)
+
+# Visit every space in the named session whose label, without its work-state
+# emoji, is fm-<id>. This home's recorded worker space is closed when the
+# ordinary close rules allow it and otherwise re-adopted; a space the task does
+# not record, or one no local home records, is closed only on the exact
+# agent-free shell proof. --dry-run prints the same plan and changes nothing.
+repair() {  # run|dry-run
+  local mode=$1 session snapshot rows ws base id meta result agent pane projected=0
+  session=$(fm_backend_herdr_session)
+  snapshot=$(fm_backend_herdr_cli "$session" api snapshot) \
+    || { echo "error: could not read herdr session '$session'" >&2; return 1; }
+  rows=$(printf '%s' "$snapshot" | jq -r --arg wsp "$FM_BACKEND_HERDR_WORK_STATE_PREFIX_RE" '
+    .result.snapshot.workspaces[]? | select((.label | type) == "string")
+    | (.label | sub($wsp; "")) as $base
+    | select($base | test("^fm-[A-Za-z0-9._-]+$"))
+    | [.workspace_id, $base] | @tsv
+  ') || { echo "error: could not parse herdr session '$session'" >&2; return 1; }
+  fm_backend_herdr_presentation_enabled "$CONFIG" "$STATE" 2>/dev/null && projected=1
+  while IFS=$'\t' read -r ws base; do
+    [ -n "$ws" ] || continue
+    id=${base#fm-}
+    meta="$STATE/$id.meta"
+    if [ -f "$meta" ] && [ ! -L "$meta" ] \
+      && [ "$(fm_meta_get "$meta" backend)" = herdr ] \
+      && [ "$(fm_meta_get "$meta" herdr_session)" = "$session" ] \
+      && [ "$(fm_meta_get "$meta" herdr_workspace_id)" = "$ws" ]; then
+      pane=$(fm_meta_get "$meta" herdr_pane_id)
+      agent=$(fm_backend_herdr_pane_agent_state "$session" "$pane")
+      if [ "$mode" = dry-run ]; then
+        case "$agent:$projected" in
+          no-agent:1|stale-agent:1) result='agent exited; would close where the close rules allow, otherwise re-adopt' ;;
+          no-agent:0|stale-agent:0) result='agent exited; would close where the close rules allow' ;;
+          *:1) result="agent $agent; would re-adopt" ;;
+          *) result="agent $agent; kept, presentation spaces are off here" ;;
+        esac
+      else
+        result=
+        case "$agent" in
+          no-agent|stale-agent)
+            close_one "$id" || true
+            [ "$(fm_meta_get "$meta" presentation)" != closed ] || result=closed
+            ;;
+        esac
+        if [ -z "$result" ]; then
+          if [ "$projected" = 1 ]; then result=$(repair_adopt "$session" "$id")
+          else result='kept: presentation spaces are off here'; fi
+        fi
+      fi
+      printf '%s %s (recorded worker %s): %s\n' "$ws" "$base" "$id" "$result"
+    elif [ -f "$meta" ] && [ ! -L "$meta" ]; then
+      if [ "$mode" = dry-run ]; then result='would close if only an idle shell remains'
+      else result=$(repair_close_unrecorded "$session" "$ws" "$id"); fi
+      printf '%s %s (not the space task %s records): %s\n' "$ws" "$base" "$id" "$result"
+    elif result=$(repair_other_owner "$id"); then
+      printf '%s %s: skipped, %s\n' "$ws" "$base" "$result"
+    else
+      if [ "$mode" = dry-run ]; then result='would close if only an idle shell remains'
+      else result=$(repair_close_unrecorded "$session" "$ws" "$id"); fi
+      printf '%s %s (no local task record): %s\n' "$ws" "$base" "$result"
+    fi
+  done <<EOF
+$rows
+EOF
+}
+
 [ "$#" -gt 0 ] || set -- --heartbeat
 case "$1" in
   --help|-h) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
@@ -423,6 +588,13 @@ case "$1" in
   --stopped)
     [ "$#" -eq 2 ] || exit 2
     close_one "$2" stopped
+    ;;
+  --repair)
+    case "${2:-}" in
+      '') [ "$#" -eq 1 ] || exit 2; repair run ;;
+      --dry-run) [ "$#" -eq 2 ] || exit 2; repair dry-run ;;
+      *) exit 2 ;;
+    esac
     ;;
   --heartbeat|--sweep)
     [ "$#" -eq 1 ] || exit 2

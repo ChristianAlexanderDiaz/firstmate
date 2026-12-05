@@ -250,12 +250,16 @@ An unconverged opt-out keeps the default projection in that home until convergen
 Presentation is a best-effort visual projection, never task ownership or lifecycle authority.
 A presentation journal is the per-task record in this home's `state/` that binds a task to its projected workspace.
 
-Only a fresh task with neither metadata nor an existing presentation journal is eligible for projected creation.
+Only a fresh task with neither metadata nor an existing presentation journal is eligible for projected creation, apart from the relaunch case below.
 Creation proceeds in this order:
 
 1. Firstmate atomically publishes a three-field version 1 journal containing a random 128-bit base64url token, before asking Herdr to create anything.
 2. After the new workspace converges to one exact task endpoint bound to one exact parent workspace id, the journal advances to a version 2 binding.
    That binding records the physical home, named session, endpoint, parent, and immutable expected labels.
+
+A relaunch whose recorded endpoint is gone or reused takes the same steps.
+Without a journal it publishes one first; with one it keeps that journal's token, and so the space's visible label, once the named session shows no space still carrying it, then rebinds the journal to the new space.
+A token some space still carries, an unreadable journal, or any degradation of the projected create keeps that relaunch on the flat layout and leaves the old journal and space untouched.
 
 Another parent with the same presentation label does not prevent publication or participate in restart reclaim.
 For a verified Herdr launcher, the parent label is the observed label of its exact workspace, even when it differs from the home's `firstmate` or `2ndmate-<id>` label.
@@ -336,7 +340,7 @@ The rest of the name, including the `└ ` marker and `· p:<id>` suffix, stays 
 The adapter targets the recorded workspace ID and tolerates the prefix in its recovery and ordering checks.
 Shared home spaces, secondmate spaces, and non-Herdr runtimes are untouched.
 The rename requires a worker presentation binding that matches the recorded workspace, or an exact flat worker label and endpoint, so ambiguous or foreign spaces are skipped and retried on a later sweep.
-A worker relaunched into a flat workspace keeps the binding of its earlier projected workspace; that binding names another workspace, so only the exact flat label and endpoint decide.
+A worker relaunched onto the flat fallback keeps the binding of its earlier projected workspace; that binding names another workspace, so only the exact flat label and endpoint decide.
 
 With the [suggested sidebar rows](#sidebar-rows), the emoji is the only status icon on a worker's space row when its work state is known.
 
@@ -518,7 +522,7 @@ Any of these preserves the candidate and lets session startup continue with at m
   Session start removes only the exact home-local, uniquely journal-correlated, childless idle-shell shape above.
 - Spaces have no cross-home cleanup path, and a secondmate child can clean up only from its exact home.
 - Every stale-looking space outside that narrow startup proof still requires manual cleanup in Herdr's UI after human inspection.
-- Regaining a projection binding after degradation requires stopping the flat task, manually checking the stale projection, and clearing its journal before a genuinely fresh launch.
+- A flat worker regains its projection binding at its next relaunch onto a gone endpoint, once no space still carries its journal's token; `fm-presentation-close.sh --repair` re-adopts a live flat worker in place.
 - The visible token is only a restart-stable correlator and never substitutes for the exact binding.
 
 ### Presentation tests
@@ -763,6 +767,8 @@ The task's decision or PR remains visible in fleet reporting, while its intentio
 Use `fm-control.sh resume` to reopen a stopped worker's saved conversation, or the normal `fm-control.sh relaunch` with a progress note, to continue in a new workspace from the same local copy.
 If Herdr has recycled its old address for another task, relaunch creates a fresh workspace and leaves the new owner untouched; an ambiguous live binding refuses control input.
 `fm-presentation-close.sh --sweep` runs the same pass on demand, waiting for a running heartbeat pass instead of skipping, and finishes by retiring the home's orphaned projections; a PC home's own watcher runs the identical pass on its heartbeat.
+A relaunched worker whose earlier tab was gone opens a projected tab bound like a fresh spawn's ([Presentation journal](#presentation-journal)), so the same pass closes it later.
+`fm-presentation-close.sh --repair [--dry-run]` is the one-time pass for plain `fm-<id>` spaces that relaunches opened before that: it closes them when the rules above allow or when no record names them and only an idle shell remains, re-adopts a live worker's space under its projected label, and prints one line per space; its header owns the exact rules.
 Other runtime backends keep their existing behavior.
 
 [`bin/fm-presentation-close.sh`](../bin/fm-presentation-close.sh) owns eligibility, lifecycle locking, bounded heartbeat traversal, interruption recovery, diagnostics, and the metadata contract for recovery callers.

@@ -1948,7 +1948,25 @@ ok - a recycled endpoint creates a fresh workspace and preserves its current liv
 
 These tests cover exited-worker closure, live-process and foreign-pane refusal, preserved waiting decisions, interrupted publication, and relaunch with missing or recycled endpoint IDs.
 [`bin/fm-presentation-close.sh`](../../bin/fm-presentation-close.sh) owns the recovery metadata contract.
-Real-server sidebar removal, restoration, and focus behavior remain unverified for this change until `tests/fm-presentation-close-e2e.test.sh` passes in the guarded named Herdr lab with the default-session tripwire intact.
+On 2026-12-05, the real-server proof passed on macOS arm64 against Herdr 0.9.3, protocol 22, in a guarded named lab session with the default-session tripwire intact; no model agent was exercised.
+The command was:
+
+```sh
+FM_PRESENTATION_LAB_SESSION=$(bin/fm-herdr-lab.sh name tool-210) bash tests/fm-presentation-close-e2e.test.sh
+```
+
+Its relaunch and repair results included:
+
+```text
+ok - stopping a resumed worker closes the tab its resume opened
+ok - a relaunched worker gets a projected tab bound in its journal, and stopping it closes that tab
+ok - a second relaunch keeps the same label and its stop closes the tab again
+ok - the repair dry run lists its plan and changes nothing
+ok - the repair re-adopts live workers and closes only agent-free spaces
+ok - a re-adopted worker loses its tab when it stops
+```
+
+That run covers real-server sidebar removal and restoration for stopped, resumed, and relaunched workers and the one-time `--repair` pass.
 
 ### Per-home and presentation topology
 

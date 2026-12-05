@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Named-lab presentation retirement, preservation, refusal and relaunch.
+# Named-lab presentation retirement, preservation, refusal, relaunch and repair.
 # FM_PRESENTATION_STUB=1 uses a recording CLI and private tmux, never Herdr.
 # FM_PRESENTATION_BASELINE_ROOT optionally measures a baseline watcher first.
 # FM_PRESENTATION_PROOF_DIR retains raw output and preservation snapshots.
+# FM_PRESENTATION_LAB_SESSION names the lab session, from fm-herdr-lab.sh name.
 set -eu
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [ "${FM_PRESENTATION_STUB:-0}" = 1 ] || command -v herdr >/dev/null || { echo 'skip: herdr missing'; exit 0; }
@@ -25,7 +26,7 @@ mkdir -p "$AGENT_HOME"
 if [ "${FM_PRESENTATION_STUB:-0}" = 1 ]; then
   HERDR_LAB_SESSION=fixture-presentation
 else
-  HERDR_LAB_SESSION=$("$HERDR_LAB_HELPER" name presentation-close)
+  HERDR_LAB_SESSION=${FM_PRESENTATION_LAB_SESSION:-$("$HERDR_LAB_HELPER" name presentation-close)}
 fi
 export HERDR_LAB_HELPER HERDR_ORIGINAL_PATH HERDR_LAB_SESSION HERDR_ORIGINAL_HOME
 unset TMUX TMUX_PANE HERDR_PANE_ID HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_SOCKET_PATH \
@@ -514,5 +515,121 @@ lab workspace get "$(field parked herdr_workspace_id)" >/dev/null || fail 'resum
 "$ROOT/bin/fm-presentation-close.sh" parked
 lab workspace get "$(field parked herdr_workspace_id)" >/dev/null || fail 'the resumed live worker lost its tab'
 pass 'resume reopens a stopped worker in a new tab on its unlanded branch'
+# Stopping the resumed worker closes the tab the resume opened.
+stop_worker() {  # <id>: end the fixture agent, then stop through the control plane
+  local id=$1 ws out
+  ws=$(field "$id" herdr_workspace_id)
+  lab pane send-keys "$(field "$id" herdr_pane_id)" ctrl+c >/dev/null
+  sleep 0.5
+  out=$("$ROOT/bin/fm-control.sh" "$id" exit 2>&1) || { printf '%s\n' "$out"; fail "stopping $id failed"; }
+  case "$out" in *' presentation=closed'*) ;; *)
+    cat "$HOME_DIR/state/$id.presentation-close.log" 2>/dev/null || true
+    fail "stopping $id kept its tab: $out" ;;
+  esac
+  if lab workspace get "$ws" >/dev/null 2>&1; then fail "the stopped $id tab survived"; fi
+}
+stop_worker parked
+[ "$(cat "$TMP_ROOT/parked/draft.txt")" = uncommitted ] || fail 'closing the resumed tab lost uncommitted work'
+pass 'stopping a resumed worker closes the tab its resume opened'
+
+# Projected relaunch and the one-time repair rename spaces, which only the real
+# server implements; the recording CLI covers the flat cases above.
+if [ "${FM_PRESENTATION_STUB:-0}" != 1 ]; then
+  printf 'on\n' > "$HOME_DIR/config/herdr-presentation-spaces"
+  lab workspace create --cwd "$TMP_ROOT" --label firstmate --no-focus > "$PROOF/parent.json"
+  parent_ws=$(jq -er '.result.workspace.workspace_id' "$PROOF/parent.json")
+  label_of() { lab workspace get "$1" | jq -er '.result.workspace.label' | sed -E 's/^([^ ]+ )*(└ |fm-)/\2/'; }
+  journal_field() { sed -n "s/^$2=//p" "$HOME_DIR/state/$1.herdr-presentation"; }
+  # A relaunched worker whose tab is gone gets the projected space a fresh spawn
+  # gets, and its journal binds the new space, so its stop closes that tab.
+  assert_projected() {  # <id>
+    local id=$1 ws
+    ws=$(field "$id" herdr_workspace_id)
+    [ "$(journal_field "$id" version)" = 2 ] || fail "$id journal is not an exact binding"
+    [ "$(journal_field "$id" workspace_id)" = "$ws" ] || fail "$id journal names another space"
+    [ "$(journal_field "$id" tab_id)" = "$(field "$id" herdr_tab_id)" ] || fail "$id journal names another tab"
+    [ "$(journal_field "$id" pane_id)" = "$(field "$id" herdr_pane_id)" ] || fail "$id journal names another pane"
+    [ "$(journal_field "$id" parent_workspace_id)" = "$parent_ws" ] || fail "$id journal names another parent"
+    [ "$(label_of "$ws")" = "└ $id · p:$(journal_field "$id" projection_id)" ] \
+      || fail "$id space is not labeled like a fresh spawn: $(label_of "$ws")"
+    lab tab list --workspace "$ws" | jq -e --arg t "fm-$id" '[.result.tabs[].label] == [$t]' >/dev/null \
+      || fail "$id tab is not labeled fm-$id"
+  }
+  new_task "$HOME_DIR" moved
+  printf 'paused: waiting for review\n' > "$HOME_DIR/state/moved.status"
+  "$ROOT/bin/fm-presentation-close.sh" moved
+  [ "$(field moved presentation)" = closed ] || fail 'the waiting worker kept its tab'
+  launch_control moved relaunch --note 'Continue in a projected tab.' > "$PROOF/moved-relaunch.log" 2>&1 \
+    || { cat "$PROOF/moved-relaunch.log"; fail 'relaunching the closed worker failed'; }
+  assert_projected moved
+  first_token=$(journal_field moved projection_id)
+  stop_worker moved
+  pass 'a relaunched worker gets a projected tab bound in its journal, and stopping it closes that tab'
+  launch_control moved relaunch --note 'Continue once more.' > "$PROOF/moved-relaunch-2.log" 2>&1 \
+    || { cat "$PROOF/moved-relaunch-2.log"; fail 'relaunching the worker again failed'; }
+  assert_projected moved
+  [ "$(journal_field moved projection_id)" = "$first_token" ] || fail 'a second relaunch changed the space label'
+  stop_worker moved
+  [ "$(git -C "$TMP_ROOT/moved" symbolic-ref HEAD)" = refs/heads/fm/moved ] || fail 'relaunches changed the branch'
+  pass 'a second relaunch keeps the same label and its stop closes the tab again'
+
+  # One-time repair of plain fm-<id> spaces. A live recorded worker is
+  # re-adopted; a waiting one whose agent exited closes; a space the task does
+  # not record, or no task records, closes only when it holds just a shell.
+  new_task "$HOME_DIR" adopt
+  lab pane run "$(field adopt herdr_pane_id)" 'exec -a codex /bin/sleep 900' >/dev/null
+  lab pane report-agent "$(field adopt herdr_pane_id)" --source fixture --agent codex --state working >/dev/null
+  lab pane process-info --pane "$(field adopt herdr_pane_id)" > "$PROOF/adopt.process.before"
+  new_task "$HOME_DIR" waiting
+  printf 'paused: waiting for review\n' > "$HOME_DIR/state/waiting.status"
+  orphan_space() {  # <label> [command]
+    local created ws seed pane
+    created=$(lab workspace create --cwd "$TMP_ROOT" --label "$1" --no-focus)
+    ws=$(printf '%s' "$created" | jq -er '.result.workspace.workspace_id')
+    seed=$(printf '%s' "$created" | jq -er '.result.root_pane.pane_id')
+    created=$(lab tab create --workspace "$ws" --cwd "$TMP_ROOT" --label "$1" --no-focus)
+    pane=$(printf '%s' "$created" | jq -er '.result.root_pane.pane_id')
+    lab pane close "$seed" >/dev/null
+    [ -z "${2:-}" ] || lab pane run "$pane" "$2" >/dev/null
+    printf '%s' "$ws"
+  }
+  stray_ws=$(orphan_space fm-moved)
+  ghost_ws=$(orphan_space fm-ghost)
+  busy_ws=$(orphan_space fm-busy 'exec /bin/sleep 900')
+  sleep 1
+  for id in adopt waiting; do cp "$HOME_DIR/state/$id.meta" "$PROOF/$id.meta.repair-before"; done
+  lab workspace list > "$PROOF/repair.before.json"
+  "$ROOT/bin/fm-presentation-close.sh" --repair --dry-run > "$PROOF/repair-dry-run.txt"
+  cat "$PROOF/repair-dry-run.txt"
+  lab workspace list > "$PROOF/repair.after-dry-run.json"
+  jq -S '[.result.workspaces[] | {workspace_id, label}]' "$PROOF/repair.before.json" > "$PROOF/a.json"
+  jq -S '[.result.workspaces[] | {workspace_id, label}]' "$PROOF/repair.after-dry-run.json" > "$PROOF/b.json"
+  cmp "$PROOF/a.json" "$PROOF/b.json" || fail 'the dry run changed a space'
+  [ ! -e "$HOME_DIR/state/adopt.herdr-presentation" ] || fail 'the dry run wrote a journal'
+  grep -F "fm-adopt (recorded worker adopt): agent live; would re-adopt" "$PROOF/repair-dry-run.txt" >/dev/null \
+    || fail 'the dry run did not plan to re-adopt the live worker'
+  grep -F "fm-ghost (no local task record): would close" "$PROOF/repair-dry-run.txt" >/dev/null \
+    || fail 'the dry run did not plan the unrecorded space'
+  pass 'the repair dry run lists its plan and changes nothing'
+  "$ROOT/bin/fm-presentation-close.sh" --repair > "$PROOF/repair.txt"
+  cat "$PROOF/repair.txt"
+  assert_projected adopt
+  lab pane process-info --pane "$(field adopt herdr_pane_id)" > "$PROOF/adopt.process.after"
+  cmp "$PROOF/adopt.process.before" "$PROOF/adopt.process.after" || fail 'the repair touched the live worker'
+  cmp "$PROOF/adopt.meta.repair-before" "$HOME_DIR/state/adopt.meta" || fail 'the repair changed the live task record'
+  [ "$(field waiting presentation)" = closed ] || fail 'the repair kept the waiting worker tab'
+  for ws in "$stray_ws" "$ghost_ws"; do
+    if lab workspace get "$ws" >/dev/null 2>&1; then fail "the repair kept shell-only space $ws"; fi
+  done
+  lab workspace get "$busy_ws" >/dev/null || fail 'the repair closed a space with a running process'
+  lab workspace get "$(field crashed herdr_workspace_id)" >/dev/null || fail 'the repair closed a worker that stopped mid-work'
+  [ "$(git -C "$TMP_ROOT/waiting" symbolic-ref HEAD)" = refs/heads/fm/waiting ] || fail 'the repair changed a branch'
+  "$ROOT/bin/fm-presentation-close.sh" --repair > "$PROOF/repair-again.txt"
+  grep -F 'fm-adopt' "$PROOF/repair-again.txt" && fail 'a second repair revisited the re-adopted worker'
+  pass 'the repair re-adopts live workers and closes only agent-free spaces'
+  # The re-adopted worker's tab closes like any projected worker once it stops.
+  stop_worker adopt
+  pass 'a re-adopted worker loses its tab when it stops'
+fi
 lab tab focus "$anchor_tab" >/dev/null
 lab status --json > "$PROOF/herdr-version.json"

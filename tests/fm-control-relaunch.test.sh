@@ -2773,9 +2773,22 @@ mv "$D/order.next" "$D/herdr-order.json"
 cat "$D/herdr-order.json"
 SH
     chmod +x "$dir/fake/mover"
+    if [ "$mode" = recreate ]; then
+      # The worker's journal token is still carried by a space, so the
+      # replacement stays flat and that space and journal are left alone.
+      printf 'version=1\ntask_id=%s\nprojection_id=AbCdEfGhIjKlMnOpQrStUv\n' "$id" \
+        > "$dir/home/state/$id.herdr-presentation"
+      cp "$dir/home/state/$id.herdr-presentation" "$dir/journal.before"
+    fi
     status=0
     out=$(FM_BACKEND_HERDR_WORKSPACE_MOVER="$dir/fake/mover" run_spawn "$dir" "$id" --relaunch --harness claude) || status=$?
     expect_code 0 "$status" "$mode relaunch with sidebar drift failed: $out"
+    if [ "$mode" = recreate ]; then
+      cmp -s "$dir/journal.before" "$dir/home/state/$id.herdr-presentation" \
+        || fail "a flat recreation changed a journal whose token a space still carries"
+      assert_contains "$(cat "$dir/fake/herdr-log")" "workspace create --cwd" "recreation did not open a workspace"
+      assert_not_contains "$(cat "$dir/fake/herdr-log")" "└ $id" "recreation projected under a token a space still carries"
+    fi
     [ "$(jq -r '[.result.workspaces[].workspace_id] | join(" ")' "$dir/fake/herdr-order.json")" = 'ws1 mate worker life notes' ] \
       || fail "$mode relaunch left the sidebar drift in place: $out"
     assert_present "$dir/fake/moves" "$mode relaunch did not sort"
