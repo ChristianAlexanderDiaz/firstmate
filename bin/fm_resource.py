@@ -52,6 +52,10 @@ class Refusal(Exception):
     pass
 
 
+class AdmissionWaitDisconnected(Exception):
+    """Recheck admission with the same nonce after losing a notification socket."""
+
+
 def boot_id():
     global BOOT
     if BOOT is None:
@@ -1421,6 +1425,17 @@ class Budget:
             self.saving_request = False
             self.save()  # Exactly one durable commit before any reply.
 
+    def waiting_result(self, token, controller):
+        lease = self.data["leases"].get(token)
+        queued = next((q for q in self.data["queue"] if q["token"] == token), None)
+        existing = lease or queued
+        if existing is None:
+            return {"ok": False, "error": "queued request is no longer active"}
+        if existing["controller"] != controller:
+            return {"ok": False, "error": "nonce belongs to another controller"}
+        return {"ok": True, "state": "leased" if lease else "queued", "reason": self.reason,
+                "cpuWorkers": lease.get("cpuWorkers", self.cpu_workers()) if lease else self.cpu_workers()}
+
     def handle_request(self, request):
         if not isinstance(request, dict):
             raise Refusal("request must be a JSON object")
@@ -1537,6 +1552,11 @@ class Budget:
         token = request.get("token")
         if not isinstance(token, str) or len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
             raise Refusal("invalid request nonce")
+        if op == "wait":
+            controller = request["controller"]
+            if not matches(controller, self.table):
+                raise Refusal("controller boot/start identity does not match")
+            return self.waiting_result(token, controller)
         if op == "acquire":
             controller = request["controller"]
             if not matches(controller, self.table):
@@ -1570,6 +1590,7 @@ class Budget:
             self.admit()
             self.save()
             return {"ok": True, "state": "leased" if token in self.data["leases"] else "queued", "reason": self.reason,
+                    "waitProtocol": 1,
                     "cpuWorkers": self.data["leases"].get(token, {}).get("cpuWorkers", self.cpu_workers())}
         lease = self.data["leases"].get(token)
         if op == "cancel-queued":
@@ -1675,17 +1696,46 @@ def serve(config, digest):
         stopping = True
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    waiting = {}
+
+    def reply(connection, result):
+        try:
+            connection.sendall(json.dumps(result).encode() + b"\n")
+        except OSError:
+            pass
+        finally:
+            connection.close()
+
+    def notify_waiters():
+        # Admission and reconciliation already ran under the owner's ordinary
+        # tick/request path. Waiting clients need no repeated policy reads,
+        # acquisition mutations or ledger writes while nothing has changed.
+        for connection, (token, controller) in list(waiting.items()):
+            result = budget.waiting_result(token, controller)
+            if result.get("state") != "queued":
+                del waiting[connection]
+                reply(connection, result)
+
     next_tick = 0
     try:
         while not stopping:
             if time.monotonic() >= next_tick:
                 budget.tick()
+                notify_waiters()
                 next_tick = time.monotonic() + 2
-            if not select.select([server], [], [], 0.2)[0]:
+            readable = select.select([server, *waiting], [], [], 0.2)[0]
+            for connection in readable:
+                if connection is not server:
+                    # A waiter only reads its one reply. EOF or extra input
+                    # closes this subscription, not the durable reservation.
+                    waiting.pop(connection, None)
+                    connection.close()
+            if server not in readable:
                 continue
             connection, _ = server.accept()
-            with connection:
+            try:
                 connection.settimeout(1)
+                request = None
                 try:
                     if peer_uid(connection) != os.getuid():
                         raise Refusal("socket peer is not this user")
@@ -1697,13 +1747,18 @@ def serve(config, digest):
                         raw += chunk
                     if len(raw) > 65536:
                         raise Refusal("request too large")
-                    result = budget.handle(json.loads(raw))
+                    request = json.loads(raw)
+                    result = budget.handle(request)
                 except (Refusal, ValueError, KeyError, TypeError, OSError) as error:
                     result = {"ok": False, "error": str(error)}
-                try:
-                    connection.sendall(json.dumps(result).encode() + b"\n")
-                except OSError:
-                    pass
+                if isinstance(request, dict) and request.get("op") == "wait" and result.get("state") == "queued":
+                    waiting[connection] = (request["token"], request["controller"])
+                else:
+                    reply(connection, result)
+            except BaseException:
+                connection.close()
+                raise
+            notify_waiters()
             if budget.upgrade:
                 upgrade = budget.upgrade
                 target = upgrade["destination"] / "fm_resource.py"
@@ -1714,12 +1769,18 @@ def serve(config, digest):
                 # ledger lock across exec. No second owner or admission gap.
                 os.set_inheritable(budget.lock.fileno(), True)
                 server.set_inheritable(True)
+                # Accepted subscriptions are not inherited. Their clients
+                # reconnect with the same nonce against the preserved ledger.
+                for connection in waiting:
+                    connection.close()
                 env = dict(os.environ, FM_RESOURCE_OWNER_LOCK_FD=str(budget.lock.fileno()),
                            FM_RESOURCE_OWNER_SOCKET_FD=str(server.fileno()))
                 os.execve(sys.executable, [sys.executable, str(target), "--config", upgrade["configPath"], "serve"], env)
     finally:
         # Stopping admission never frees a live reservation or restarts work.
         budget.save()
+        for connection in waiting:
+            connection.close()
         server.close()
         path.unlink(missing_ok=True)
 
@@ -1736,6 +1797,13 @@ def rpc(config, digest, *, wait=None, **request):
             return rpc_once(config, digest, wait=wait, **request)
         except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError,
                 BrokenPipeError, EOFError):
+            if request.get("op") == "wait" and wait is not None:
+                if not wait():
+                    raise InterruptedError("budget wait cancelled") from None
+                # An idle subscription may have lasted hours. Reacquisition
+                # starts the normal bounded outage recovery window now,
+                # without charging healthy queue time against that window.
+                raise AdmissionWaitDisconnected from None
             if wait is None or time.monotonic() >= deadline:
                 raise Refusal("budget owner unavailable for restart recovery; compute is held") from None
             if not wait():
@@ -1756,6 +1824,10 @@ def rpc_once(config, digest, *, wait=None, **request):
         if peer_uid(connection) != os.getuid():
             raise Refusal("budget owner is not this user")
         connection.sendall(json.dumps(dict(request, configDigest=digest, restartProtocol=1)).encode() + b"\n")
+        if request.get("op") == "wait":
+            # Preserve the former acquisition loop's cancellation cadence.
+            # This is a blocking socket wait, with no traffic to the owner.
+            connection.settimeout(2)
         raw = b""
         reported = False
         while not raw.endswith(b"\n"):
@@ -1766,7 +1838,7 @@ def rpc_once(config, digest, *, wait=None, **request):
                     raise
                 if not wait():
                     raise InterruptedError("budget wait cancelled") from None
-                if not reported:
+                if not reported and request.get("op") != "wait":
                     notice = "fm-resource-run: held: budget response delayed; continuing to wait"
                     if not sys.stderr.isatty():
                         print(notice, file=sys.stderr, flush=True)
@@ -2253,6 +2325,12 @@ def run_job(args, config_name, config, digest):
                 return 130 if interrupted else 75
             result = request(op="acquire", token=token, controller=owner, parent=parent,
                 priority=args.priority, **{"class": kind, "memoryMiB": memory, "task": args.task})
+            if result["state"] == "queued" and result.get("waitProtocol") == 1:
+                try:
+                    result = request(op="wait", token=token, controller=owner)
+                except AdmissionWaitDisconnected:
+                    time.sleep(2)
+                    continue
             if interrupted or deadline and time.monotonic() >= deadline:
                 raise InterruptedError("budget wait cancelled")
             if result["state"] == "leased":
@@ -2482,7 +2560,7 @@ def parser():
         q = sub.add_parser(action)
         q.add_argument("--evidence", required=True, help="inspection/cause note; never credentials")
     q = sub.add_parser("run", help="lease a bounded process group; descendants retain reservation after parent exit",
-        description="Queue holds and delayed replies wait indefinitely by default. A delayed reply writes a held notice to non-terminal stderr, or to the private host-budget.log when stderr is a terminal; logging failure does not interrupt the wait. Missing/refusing/disconnected owner sockets retry the same idempotent request for up to 120s; unsafe sockets and explicit policy refusals stop compute. SIGINT/SIGTERM cancels the wait; --wait-seconds bounds queue admission only. Queued clients poll every 2s. Start each heavy or Nix job as its own top-level run with its class (Nix and unknown local validation use --class exclusive) and let it wait in the queue. Do not start heavy work nested inside another compute lease: a nested run only upgrades the lease it inherits, and an upgrade that cannot be admitted at once (class held by admission policy, exclusive beside other heavy leases, or not enough headroom) is refused rather than queued.")
+        description="Queue holds and delayed replies wait indefinitely by default. A delayed reply writes a held notice to non-terminal stderr, or to the private host-budget.log when stderr is a terminal; logging failure does not interrupt the wait. Missing/refusing/disconnected owner sockets retry the same idempotent request for up to 120s; unsafe sockets and explicit policy refusals stop compute. SIGINT/SIGTERM cancels the wait; --wait-seconds bounds queue admission only. Queued clients wait on an owner notification socket; owners predating this protocol retain the 2s acquisition retry. The owner keeps its ordinary 2s safety reconciliation, and queued disconnects do not release reservations. Start each heavy or Nix job as its own top-level run with its class (Nix and unknown local validation use --class exclusive) and let it wait in the queue. Do not start heavy work nested inside another compute lease: a nested run only upgrades the lease it inherits, and an upgrade that cannot be admitted at once (class held by admission policy, exclusive beside other heavy leases, or not enough headroom) is refused rather than queued.")
     q.add_argument("--class", dest="resource_class", choices=CLASSES, default="exclusive",
         help="fallback reservation MiB: test=1024, build=3072, browser=2048, graph=512, exclusive=4096, worker=512")
     q.add_argument("--memory-mib", type=int, help="explicit planning reservation, at least this task's measured minimum (the class default without history); otherwise the owner uses that minimum")
