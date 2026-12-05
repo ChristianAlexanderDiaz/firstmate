@@ -275,6 +275,10 @@ Every presented row is claimed to exactly one actor under the durable queue lock
 - A main drain validates that owner evidence under the queue lock and reclaims the grant when its process is gone or its identity no longer matches.
 - A main drain claims every currently unclaimed row and excludes an active branch grant from both presentation and acknowledgement.
 
+Wake sequences are allocated under the queue lock and persisted by atomic replacement before append.
+Allocation recovers a missing, damaged, or stale counter from the highest queued or claimed sequence, preventing reuse of an outstanding row's identity.
+`tests/fm-wake-queue.test.sh` covers counter recovery and failed replacement.
+
 ### Lock deadlines during presentation
 
 An ordinary presentation drain bounds both its initial queue-lock acquire and its later status-presentation-lock acquire at the deadline owned by the script header.
@@ -343,7 +347,8 @@ Main is woken for it on that check's own triggering close.
 Under the away-posture record the exclusion lifts and a check row is offered to and claimed by the branch like every other actionable row.
 
 `fm-wake-drain.sh` never reclassifies a row itself.
-It filters the queue to the current actor's opaque claim before same-key deduplication, then presents and acknowledges only that actor-local view.
+It filters the queue to the current actor's opaque claim before deduplication, then presents and acknowledges only that actor-local view.
+Check rows with the same key are deduplicated only when their payloads match, preserving distinct results for presentation.
 A missing or empty branch snapshot is refused loudly rather than read as "nothing eligible", because reaching the drain without the non-empty handoff promised by the extension is a wiring bug.
 A branch acknowledgement retires the check-row receipts - inactive-outcome, inactive-reconcile notice, and secondmate stall - of exactly the granted sequences it consumes, so a branch-consumed check is never re-queued by its producer.
 Attended, a grant names no check row and each scan finds nothing.
