@@ -250,7 +250,7 @@ SH
     while IFS=$'"'"'\t'"'"' read -r f end ident; do
       [ -n "$f" ] || continue
       fm_wake_status_seen_commit "$STATE" "$f" "$end" "$ident" || exit 11
-      mark_surfaced "$f" "$end" "$ident" || exit 11
+      commit_surfaced "$f" "$end" "$ident" || exit 11
     done <<< "$FM_SIGNAL_SURFACE_ENDPOINTS"
     stale_record=$(status_span_first_actionable_record "$STATE/nm.status" 0)
     stale_end=${stale_record%%$'"'"'\t'"'"'*}

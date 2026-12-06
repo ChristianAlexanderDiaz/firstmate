@@ -2775,6 +2775,22 @@ EOF
   return "$result"
 }
 
+# Commit the heartbeat-surfaced position for a span whose caller already
+# classified it and sent its missing PR-link reminders: the signal path and the
+# heartbeat scan each remind over exactly the span they surface and drop a file
+# whose reminder failed, so re-reading the log here would only repeat that work.
+commit_surfaced() {  # <status-file> <captured-end-offset> <captured-identity>
+  local f=$1 task
+  case "$f" in *.status) ;; *) return 0 ;; esac
+  [ -n "$2" ] && [ -n "$3" ] || return 0
+  task=$(basename "$f"); task=${task%.status}
+  status_presentation_marker_commit "$(_hb_surfaced_path "$task")" "$f" "$2" "$3"
+}
+
+# Mark a status log surfaced by a path that has not reminded its span (stale and
+# push transitions): send the PR-link reminders for the not-yet-surfaced span
+# first, and leave the position unmarked when a reminder fails so the heartbeat
+# backstop retries it.
 mark_surfaced() {  # <status-file> <captured-end-offset> <captured-identity>
   local f=$1 task record rest ident done_lines rc
   case "$f" in *.status) ;; *) return 0 ;; esac
@@ -2786,7 +2802,7 @@ mark_surfaced() {  # <status-file> <captured-end-offset> <captured-identity>
   rest=${record#*$'\t'}; ident=${rest%%$'\t'*}
   [ "$ident" = "$3" ] || return 0
   bounce_done_without_pr "$task" "$done_lines" "$ident" || return 0
-  status_presentation_marker_commit "$(_hb_surfaced_path "$task")" "$f" "$2" "$3"
+  commit_surfaced "$f" "$2" "$3"
 }
 
 # 0 when any signaled status file carries a captain-relevant event in the bytes
@@ -2856,7 +2872,7 @@ mark_all_captain_relevant_surfaced() {
     if [ "$endpoint" = ERROR ]; then
       mark_surface_reported "$f" "$ident" || rc=1
     else
-      mark_surfaced "$f" "$endpoint" "$ident" || rc=1
+      commit_surfaced "$f" "$endpoint" "$ident" || rc=1
     fi
   done <<EOF
 $FM_HEARTBEAT_SURFACE_ENDPOINTS
@@ -3748,7 +3764,7 @@ EOF
       while IFS=$(printf '\t') read -r f surface_end surface_ident; do
         [ -n "$f" ] || continue
         fm_wake_status_seen_commit "$STATE" "$f" "$surface_end" "$surface_ident" || true
-        mark_surfaced "$f" "$surface_end" "$surface_ident"
+        commit_surfaced "$f" "$surface_end" "$surface_ident"
       done <<EOF
 $FM_SIGNAL_SURFACE_ENDPOINTS
 EOF
