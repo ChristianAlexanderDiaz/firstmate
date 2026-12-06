@@ -1015,6 +1015,27 @@ EOF
   printf '%s\n' "$current"
 }
 
+# The board address of each open board-review decision: a filter over
+# open-decision rows (`key<TAB>verb<TAB>note`, after <leading> extra columns
+# such as scan_open_decisions_incremental's task column) that prints, for every
+# open `needs-decision [key=board-review]` row, its leading columns and the
+# first http(s) word of its note. The one parser for that address, used by the
+# sidebar link and bin/fm-board-open.sh.
+status_board_review_url() {  # [<leading-columns>] < rows
+  awk -F '\t' -v lead="${1:-0}" '
+    $(lead + 1) == "board-review" && $(lead + 2) == "needs-decision" {
+      for (i = lead + 3; i <= NF; i++) {
+        n = split($i, words, /[[:space:]]+/)
+        for (j = 1; j <= n; j++) if (words[j] ~ /^https?:\/\//) {
+          prefix = ""
+          for (k = 1; k <= lead; k++) prefix = prefix $k "\t"
+          print prefix words[j]
+          next
+        }
+      }
+    }'
+}
+
 # The subset of status_open_decisions the task raised about its own work: a
 # reserved-namespace key is raised by a supervisor library about the task (a
 # pending-reply escalation), a `remote-reply-continuity-` key is the parent's

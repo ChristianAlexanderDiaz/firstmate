@@ -116,13 +116,7 @@ sidebar_collect() {  # <task>
     link=$(fm_nm_strip_quotes "$(fm_nm_field "$run_out" pr)")
     [ -n "$link" ] || link=$(fm_meta_get "$meta" pr)
     if [ -z "$link" ]; then
-      link=$(status_open_decisions "$STATE/$id.status" "$kind" | awk -F '\t' '
-        $1 == "board-review" && $2 == "needs-decision" {
-          for (i = 3; i <= NF; i++) {
-            n = split($i, words, /[[:space:]]+/)
-            for (j = 1; j <= n; j++) if (words[j] ~ /^https?:\/\//) { print words[j]; exit }
-          }
-        }')
+      link=$(status_open_decisions "$STATE/$id.status" "$kind" | status_board_review_url | head -n 1)
     fi
     link=$(printf '%s' "$link" | tr '\n\r\t' '   ')
     if [ -n "$link" ]; then

@@ -4,11 +4,16 @@
 # Usage:
 #   fm-plan-board.sh build <payload.json> <board.html>
 #   fm-plan-board.sh lint <board.html>
+#   fm-plan-board.sh title <page.html>
 #
 # build validates the payload, fills the shipped template, and lints before
 # atomically replacing the destination, then stamps the live block so an open
 # page keeps its state line across a rebuild (bin/fm-board-live.sh owns that
 # block). It neither opens Lavish nor arms answers.
+# title prints a page's title and exits 0 when it reads "TICKET-ID: what it
+# is", or exits 3 when it does not; it checks only the title, so it applies to
+# any page, including a board made by hand (bin/fm-board-open.sh refuses to
+# open a board that fails it).
 # Run lint immediately before showing an existing board. Delivery and feedback
 # remain with the existing crew-hosted Lavish review workflow.
 # The layout, the look and the script come from the template, and the payload
@@ -232,6 +237,7 @@ sys.path.insert(0, str(Path(sys.argv[1]).parents[4] / 'bin'))
 from fm_board_rounds import embedded, json_text, policy, validate_policy
 
 TICKET = r'[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}'
+TITLED = TICKET + r': \S.*'
 FRAME_RULE = '.bd-frame { height: 216px;'
 WIDE, TALL = 640, 216
 VIEWBOX = '0 0 %d %d' % (WIDE, TALL)
@@ -735,7 +741,7 @@ def lint(board):
     require(parser.annotate == 'off', 'Lavish notes must start off: set data-lavish-annotate="off" on <html>, '
             'or a click on an answer opens a note that covers the send')
     require(parser.first == ('section', 'tldr') and parser.tldr == 1, 'the title section must be the first block')
-    titled = re.fullmatch(TICKET + r': \S.*', parser.title.strip())
+    titled = re.fullmatch(TITLED, parser.title.strip())
     require(titled, 'page title must read TICKET: title')
     require(' '.join(''.join(parser.heading).split()) == ' '.join(parser.title.split()),
             'the heading must repeat the page title')
@@ -1043,11 +1049,40 @@ def render(data, root, template):
     return re.sub(r'__FM_PLAN_(TITLE|BOARD|KIND)__', lambda match: replacements[match.group(1)], template)
 
 
+class PageTitle(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.inside = False
+        self.done = False
+        self.text = ''
+
+    def handle_starttag(self, tag, attrs):
+        self.inside = tag == 'title' and not self.done
+
+    def handle_endtag(self, tag):
+        if tag == 'title' and self.inside:
+            self.inside, self.done = False, True
+
+    def handle_data(self, value):
+        if self.inside:
+            self.text += value
+
+
 try:
     template, *args = sys.argv[1:]
-    require(args and ((args[0] == 'build' and len(args) == 3) or (args[0] == 'lint' and len(args) == 2)),
-            'usage: fm-plan-board.sh build <payload.json> <board.html> | lint <board.html>')
-    if args[0] == 'lint':
+    require(args and ((args[0] == 'build' and len(args) == 3) or (args[0] in ('lint', 'title') and len(args) == 2)),
+            'usage: fm-plan-board.sh build <payload.json> <board.html> | lint <board.html> | title <page.html>')
+    if args[0] == 'title':
+        page = PageTitle()
+        page.feed(Path(args[1]).read_text(encoding='utf-8'))
+        page.close()
+        title = ' '.join(page.text.split())
+        print(title)
+        if not re.fullmatch(TITLED, title):
+            print('fm-plan-board: page title must read TICKET-ID: what it is, for example '
+                  '"TOOL-118: boards open in Dia on their own"', file=sys.stderr)
+            sys.exit(3)
+    elif args[0] == 'lint':
         print(f'lint: passed ({lint(Path(args[1]).read_text(encoding="utf-8"))} visible words)')
     else:
         data = json.loads(Path(args[1]).read_text(encoding='utf-8'))

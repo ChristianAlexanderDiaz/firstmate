@@ -1347,6 +1347,18 @@ When the file is absent, worker launches do not add a board address and retain t
 Malformed or unreadable values refuse the launch before the worker starts.
 The address selects the existing shared server; it does not authorize starting or stopping the server, and the Lavish startup crash remains a vendor-tool concern.
 
+## Board opener (config/board-opener)
+
+The optional local, gitignored `config/board-opener` contains one absolute path, without whitespace, to an executable command that puts a review board in front of the captain, for example in a browser space he watches.
+When a worker raises a `needs-decision [key=board-review]` decision with its board address, the watcher hands that board to the command once, within one poll, and again only after that decision closes and a later round raises it anew.
+The command receives the board address as its one argument, with the owning task in `FM_BOARD_TASK` and the page title in `FM_BOARD_TITLE`, and it must not steal focus from what the captain is doing.
+Exit 0 means opened or queued, 75 means try again in a minute, and any other exit is retried a few times with backoff and then logged.
+A board whose page title does not read `TICKET-ID: what it is` is never opened: firstmate is told which worker to ask for a retitle, and the board opens on its own once the title is fixed.
+Closing a board's tab when its review session ends belongs to the command's owner; firstmate only opens.
+The file is inherited into secondmate homes through the primary-authoritative configuration contract; because it names a path rather than carrying a script, a copy on a machine where that path is not an executable opens nothing.
+Absent, malformed, or non-executable values mean no board is opened automatically.
+[`bin/fm-board-open.sh`](../bin/fm-board-open.sh) owns the scan, title gate, retry schedule, and records.
+
 ## Home brief include (config/brief-include.md)
 
 The optional local, gitignored `config/brief-include.md` adds standing worker instructions to every ship and scout brief.

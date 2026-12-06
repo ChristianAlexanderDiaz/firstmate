@@ -43,6 +43,7 @@ config/herdr-presentation-spaces  optional "off" opt-out from, or "on" opt-in to
 config/herdr-project-groups  optional opt-in for Herdr project groups: display-only group and status tags plus a sorted agents view, and optional placement of a new projected task inside its group; absent or "off" changes nothing, "on" groups by project, rule lines map task-id prefixes and repositories to ordered groups; LOCAL, gitignored; inherited by secondmate homes; see docs/herdr-backend.md "Project groups"
 config/trace-context  optional presence flag enabling default-off native W3C trace-context propagation to spawned agents; LOCAL, gitignored; inherited by secondmate homes; see docs/configuration.md "Trace context propagation" and docs/trace-context.md
 config/lavish-axi-host  optional one-line per-machine Lavish server address; LOCAL, gitignored, inherited by secondmate homes, and exported into every worker launch; see docs/configuration.md "Lavish server address" for opening versus polling
+config/board-opener  optional one-line absolute path to a command that opens a raised review board for the captain; LOCAL, gitignored, inherited by secondmate homes; see docs/configuration.md "Board opener"
 config/brief-include.md  optional standing worker instructions appended verbatim as the last section of every ship and scout scaffold; LOCAL, gitignored, and not inherited; keep its text out of `## Firstmate spec`; see docs/configuration.md "Home brief include"
 config/fleet-ledger  optional presence flag opting this home in to the default-off fleet activity ledger state/fleet-ledger.jsonl that outside tools can follow; LOCAL, gitignored, and not inherited; see docs/fleet-ledger.md
 config/firstmate-role  optional LOCAL, gitignored firstmate-repository publication role; see docs/configuration.md "Firstmate role" for operator opt-in and secondmate inheritance
@@ -133,6 +134,7 @@ state/               runtime records and signals; gitignored
   .secondmate-relaunch-<id> .secondmate-relaunch-bound-<id>   durable relaunch history and parked-bound state; never touch (bin/fm-secondmate-liveness-lib.sh owns the ledger contract)
   .watch-triage.log  watcher's absorbed-wake debug log (size-capped); never relied on, safe to delete
   .presentation-sweep.lock .presentation-sweep.last .presentation-close-cursor .auto-teardown-cursor .ticket-closed-cursor .presentation-close.log .auto-teardown.log .ticket-closed.log  heartbeat housekeeping lock, last finished sweep, rotation cursors, and logs; never touch
+  board-open/ .board-open.err  review-board opener ledger, finished-attempt results, scan stamp, retry time and log, plus scan errors; bin/fm-board-open.sh owns them; safe to delete (every open board is offered to the opener again)
   .last-watcher-beat watcher liveness beacon, touched every poll (including while absorbing benign wakes); guard scripts read it
   .subsuper-* .supervise-daemon.*   sub-supervisor internals; never touch
 .no-mistakes/        local validation state and evidence; gitignored

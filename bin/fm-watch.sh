@@ -139,6 +139,10 @@
 #   check: inactive-outcome bounded poll-loop reconciliation found a suspicious
 #                          inactive terminal outcome that still lacks its durable
 #                          upstream receipt
+#   check: board title refused: <task> <url> <title>[; ...] - ask the worker ...
+#                          bin/fm-board-open.sh did not open a raised review
+#                          board because its page title does not read
+#                          TICKET-ID: what it is; reported once per refused title
 #   check: secondmate wake-loop stalled: mate=<id> row=<seq> idle=<seconds>s
 #                          an actionable row in an endpoint-recorded local
 #                          secondmate home's durable wake queue did not advance
@@ -3412,6 +3416,19 @@ while :; do
     fi
   else
     triage_log "inactive-outcome reconciliation unavailable"
+  fi
+
+  # Open each newly raised review board through the optional config/board-opener
+  # (bin/fm-board-open.sh owns the contract). Silent and nearly free unless a
+  # status log changed or a retry is due; it prints only a refused board title.
+  board_out=
+  if board_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$SCRIPT_DIR/fm-board-open.sh" scan 2>>"$STATE/.board-open.err"); then
+    if [ -n "$board_out" ]; then
+      wake "check: board title refused: $(printf '%s' "$board_out" | sed 's/^board-title-refused //' | tr '\n' ';' | sed 's/;$//') - ask the worker to retitle its board TICKET-ID: what it is"
+    fi
+  else
+    triage_log "board opener scan unavailable"
   fi
 
   # Slow per-task checks (firstmate writes these, e.g. a merged-PR poll).
