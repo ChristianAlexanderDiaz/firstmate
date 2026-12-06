@@ -65,7 +65,8 @@
 #   at the first completed turn (before a board can be reviewed).
 #   --relaunch launches a replacement agent for an EXISTING task into that
 #   task's own recorded worktree, reusing its recorded endpoint when that
-#   endpoint still exists. Legacy pool copies migrate to a durable allocation
+#   endpoint still exists, subject to the Herdr readiness check below. Legacy
+#   pool copies migrate to a durable allocation
 #   through relaunch_ensure_durable_worktree below. It is
 #   the launch half of the control plane (bin/fm-control.sh relaunch), which
 #   owns the checkpoint, the progress note, stopping the previous agent, and the
@@ -92,6 +93,14 @@
 #   legacy worktree migration is handled separately below. Only a crewmate or scout rebinds: a
 #   secondmate whose endpoint is gone is respawned by its own owner
 #   (`--secondmate`, driven by the session-start liveness sweep).
+#   For a Herdr ship/scout, adoption first requires a private shell execution
+#   receipt. A slow shell gets up to 100 polls at 0.1s (test override:
+#   FM_RELAUNCH_SHELL_READY_POLLS); inert probes repeat every ten polls.
+#   After a timeout, ownership and agent absence are rechecked before creating
+#   one fresh endpoint in the recorded session. The fresh shell must pass the
+#   same check; a second timeout refuses without sending any launch command.
+#   The old terminal is preserved for inspection, and its delayed probes are
+#   harmless because no worker launch was ever sent there.
 #   Every fresh ship/scout launch and replacement explicitly enters the recorded
 #   worktree immediately before trust setup and brief delivery, and a pre-launch
 #   cwd check refuses any endpoint that still reports another copy; a Herdr shell
@@ -4574,6 +4583,44 @@ relaunch_ensure_durable_worktree() {
   SPAWN_RELAUNCH_OLD_BRANCH=
 }
 
+# An agent-free pane is not necessarily an input-reading shell. In particular,
+# the host-budget lease wrapper keeps an exited agent's terminal foreground until
+# its owner acknowledges the lease ended, so a slow owner leaves a pane that Herdr
+# reads as agent-free while typed text is only echoed and later discarded.
+# Prove execution before sending any launch text, rather than treating an
+# unchanged cwd or a successful transport response as shell readiness.
+# The probe is inert: if it runs after its deadline it can only try to write
+# its now-removed private receipt, never launch a second worker.
+relaunch_herdr_shell_ready() { # <target> [check-recorded-owner=0|1]
+  local target=$1 check_owner=${2:-0} probe receipt i state ready=1 polls=${FM_RELAUNCH_SHELL_READY_POLLS:-100}
+  case "$polls" in ''|*[!0-9]*|0) return 2 ;; esac
+  probe=$(mktemp -d "$DATA/$ID/shell-ready.XXXXXX") || return 2
+  receipt="$probe/ready"
+  for ((i = 0; i < polls; i++)); do
+    # A shell may discard input during initialization. Repeating this inert
+    # command gives it time to become ready without repeating a worker launch.
+    if [ "$((i % 10))" -eq 0 ]; then
+      if [ "$check_owner" = 1 ]; then
+        state=$(fm_control_task_agent_state herdr "$target" "$RELAUNCH_META" "$ID")
+      else
+        state=$(fm_backend_herdr_agent_state "$target")
+      fi
+      if [ "$state" != dead ]; then
+        ready=3
+        break
+      fi
+      fm_backend_herdr_send_text_line "$target" ": > $(shell_quote "$receipt") || true" || true
+    fi
+    if [ -f "$receipt" ]; then
+      ready=0
+      break
+    fi
+    sleep 0.1
+  done
+  rm -rf -- "$probe"
+  return "$ready"
+}
+
 W="fm-$ID"
 if [ "$RELAUNCH" -eq 1 ]; then
   # A secondmate's home already resolved WT above through the same validation a
@@ -4589,6 +4636,25 @@ if [ "$RELAUNCH" -eq 1 ]; then
       reused) RELAUNCH_REBIND=1 ;;
       *) echo "error: task $ID's endpoint ownership or stopped agent changed during relaunch; preserving it" >&2; exit 1 ;;
     esac
+    if [ "$RELAUNCH_REBIND" -eq 0 ]; then
+      shell_ready_status=0
+      relaunch_herdr_shell_ready "$RELAUNCH_TARGET" 1 || shell_ready_status=$?
+      case "$shell_ready_status" in
+        0) ;;
+        1)
+          # Re-prove ownership and absence after waiting. Never turn an
+          # unreadable or newly live endpoint into permission for a duplicate.
+          [ "$(fm_control_task_agent_state "$BACKEND" "$RELAUNCH_TARGET" "$RELAUNCH_META" "$ID")" = dead ] || {
+            echo "error: task $ID's endpoint changed while waiting for its shell; preserving it" >&2
+            exit 1
+          }
+          echo "warning: task $ID's terminal did not execute the shell probe; launching in a fresh terminal in its recorded session" >&2
+          RELAUNCH_REBIND=1
+          ;;
+        3) echo "error: task $ID's endpoint changed while waiting for its shell; preserving it" >&2; exit 1 ;;
+        *) echo "error: could not prepare task $ID's shell execution probe; preserving its terminal" >&2; exit 1 ;;
+      esac
+    fi
   fi
   if [ "$RELAUNCH_REBIND" -eq 0 ]; then
     # Adopt the recorded endpoint instead of creating one. This is what keeps a
@@ -4599,14 +4665,14 @@ if [ "$RELAUNCH" -eq 1 ]; then
     WT_TARGET=$T
     SES=${T%%:*}
   else
-    # The recorded endpoint is gone or belongs to a different task, so there is
-    # nothing to adopt: create ONE fresh endpoint for the same task, opened in
+    # The recorded endpoint is gone, belongs to a different task, or cannot
+    # execute shell input: create ONE fresh endpoint for the same task, opened in
     # the recorded worktree. The record published below writes window= (and herdr's
     # ids) from these values, which is the whole rebind - the task id, brief,
     # worktree, armed poll and status log are untouched.
     #
-    # Only Herdr can prove absence or a recycled address through session-scoped
-    # reads (bin/fm-control-lib.sh owns those verdicts). tmux and every
+    # Only Herdr supports this rebind through session-scoped reads
+    # (bin/fm-control-lib.sh owns the identity verdicts). tmux and every
     # secondmate were already refused, so there is no dispatch left to make.
     #
     # This deliberately uses the FLAT container shape rather than Herdr's
@@ -4667,6 +4733,12 @@ EOF
     T="$HERDR_SES:$HERDR_PANE_ID"
     SES=$HERDR_SES
     WT_TARGET=$T
+    # A fresh shell can still be initializing. Wait for its own execution
+    # receipt before delivering the task, and never create a chain of retries.
+    relaunch_herdr_shell_ready "$T" || {
+      echo "error: task $ID's fresh terminal did not execute the shell probe; refusing to send the launch" >&2
+      exit 1
+    }
   fi
 else
   case "$BACKEND" in

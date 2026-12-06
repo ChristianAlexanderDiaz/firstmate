@@ -73,7 +73,8 @@
 #   relaunch   Transactionally replace the running agent with a new one, in the
 #              recorded worktree, upgrading a legacy pool copy to a durable
 #              allocation when needed - and the same endpoint whenever it
-#              still belongs to this task - on the same or a newly chosen
+#              still belongs to this task, subject to Herdr's readiness check
+#              below - on the same or a newly chosen
 #              harness/model/effort - so switching harness is one ordinary use
 #              of this verb. When the recorded endpoint is instead proven gone
 #              or recycled for a different task, the launch owner
@@ -84,6 +85,8 @@
 #              answer. Reclaim is HERDR-ONLY for the reason `exit` gives above:
 #              a tmux `missing` cannot be proven absent from a task record, so
 #              it refuses.
+#              Herdr also replaces an unresponsive ship/scout terminal before
+#              launch; fm-spawn.sh owns its shell-receipt check and bounded retry.
 #              An explicit `default` model or effort clears that
 #              axis for the replacement. With no explicit axis, a secondmate
 #              re-resolves its durable config/secondmate-harness pin (harness
