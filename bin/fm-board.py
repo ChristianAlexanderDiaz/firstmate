@@ -7,6 +7,7 @@ Usage: fm-board.py record STATE SOURCE
        fm-board.py refresh-round STATE SOURCE ARTIFACT TASK
        fm-board.py snapshot STATE [--liveness]
        fm-board.py guard STATE TASK
+       fm-board.py authored STATE TASK
        fm-board.py pressure-guard STATE TASK
        fm-board.py pressure-lock STATE
 
@@ -16,7 +17,9 @@ the fleet find an author across homes even between listener rounds; legacy
 claims and the current home's registry supply pre-upgrade boards. Saved Lavish
 sessions supply open/closed status. No session, worker or listener is changed.
 guard refuses exit/cleanup until the author's registration is retired, including
-a terminal round awaiting acknowledgement. Malformed records refuse protection
+a terminal round awaiting acknowledgement. authored answers the same ownership
+question for display: exit 0 with the artifact, or 3 when the task authors no
+registered board. Malformed records refuse protection
 checks instead of letting an author close. pressure-guard accepts only fresh
 same-boot OS memory warning/critical or serious/critical thermal pressure, and
 the oldest current-generation semantic idle timestamp among live board authors.
@@ -246,6 +249,16 @@ def main():
         return 0
     if command == "pressure-guard":
         return pressure_guard(state, *args)
+    if command == "authored":
+        # 0 and the artifact when the task authors a registered board, 3 when
+        # it authors none; an unreadable registry raises like guard does.
+        task, = args
+        for path in source_paths(state):
+            value = registration(path)
+            if value and value["task"] == task:
+                print(value["artifact"])
+                return 0
+        return 3
     if command == "guard":
         task, = args
         for path in source_paths(state):

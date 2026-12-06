@@ -395,9 +395,11 @@ test_host_wait_returns_already_announced_rows() {
   mkdir -p "$fakebin"
   ln -s /bin/bash "$fakebin/codex"
   status=0
-  # The fake Codex process expands these variables, not this shell.
+  # The fake Codex process expands these variables, not this shell. The
+  # repository's portable bound replaces GNU timeout, absent on stock macOS.
   # shellcheck disable=SC2016
-  FM_HOME="$home" timeout 20 "$fakebin/codex" -c '
+  FM_HOME="$home" bash -c '. "$1"; shift; fm_run_timed 20 "$@"' _ "$ROOT/bin/fm-timeout-lib.sh" \
+    "$fakebin/codex" -c '
     printf "%s\n" "$$" > "$FM_HOME/state/.lock"
     "$0" --wait
   ' "$CHECKPOINT" >"$home/out" 2>"$home/err" || status=$?

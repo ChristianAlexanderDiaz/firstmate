@@ -153,6 +153,15 @@ elif q.startswith('query Attachments'):
 elif q.startswith('mutation AttachPR'):
     attachments.append(v['input']['url'])
     data = {'attachmentCreate': {'success': True}}
+elif q.startswith('query Closure'):
+    # Read-only and possibly concurrent with the heartbeat's background check,
+    # so it answers without writing the fixture back.
+    issue = next((i for i in issues if i['identifier'] == v['id']), None)
+    print(json.dumps({'data': {'viewer': {'id': 'me'}, 'issue': None if issue is None else {
+        'identifier': issue['identifier'],
+        'state': {'type': issue['state']['type'], 'name': issue['state'].get('name', '')},
+        'assignee': {'id': 'me'}, 'history': {'nodes': [], 'pageInfo': {'hasNextPage': False}}}}}))
+    sys.exit(0)
 else:
     raise AssertionError(q)
 issuefile.write_text(json.dumps(issues))
@@ -607,10 +616,11 @@ tasks update "$TASK" --body 'ABC-42' >/dev/null
 fm_test_track_watcher_state "$HOME_DIR/state"
 fm_write_meta "$HOME_DIR/state/$TASK.meta" "window=fm-$TASK" \
   "worktree=$CASE/wt" 'kind=ship' "pr=$PR"
+# The watcher's merge poll reads the PR through the shared GitHub cache.
 cat > "$FAKEBIN/gh" <<'SH'
 #!/usr/bin/env bash
-[ "$*" = 'pr view https://github.com/example/sample/pull/7 --json state -q .state' ] || exit 1
-printf 'MERGED\n'
+[ "$*" = 'pr view https://github.com/example/sample/pull/7 --json state,isDraft,headRefOid,url' ] || exit 1
+printf '{"url":"https://github.com/example/sample/pull/7","state":"MERGED","isDraft":false,"headRefOid":"0123456789abcdef0123456789abcdef01234567"}\n'
 SH
 chmod +x "$FAKEBIN/gh"
 run bash -c '
@@ -622,7 +632,8 @@ run bash -c '
 run env FM_CHECK_INTERVAL=0 FM_POLL=0.1 FM_HEARTBEAT=999999 FM_SIGNAL_GRACE=0 \
   bash -c '. "$1/bin/fm-timeout-lib.sh"; fm_run_timed 30 bash "$1/bin/fm-watch.sh"' _ "$ROOT" \
   > "$CASE/watch.out" 2> "$CASE/watch.err"
-assert_equals "$DONE" "$(jq -r '.[0].state.id' "$CASE/issues.json")" 'watcher syncs while holding its control lock'
+assert_equals "$DONE" "$(jq -r '.[0].state.id' "$CASE/issues.json")" \
+  "watcher syncs while holding its control lock; watcher said: $(tail -n 20 "$CASE/watch.out" "$CASE/watch.err" 2>&1)"
 assert_not_contains "$(cat "$CASE/watch.err")" 'timed out' 'watcher does not deadlock with Linear sync'
 pass 'real watcher syncs an externally merged PR under its existing control lock'
 
@@ -1046,6 +1057,31 @@ wait "$holder" 2>/dev/null || true
 assert_equals '' "$out" 'heartbeat with nothing due ignores a held lifecycle lock'
 [ "$((SECONDS - before))" -lt 5 ] || fail 'heartbeat waited on a held lifecycle lock'
 pass 'heartbeat takes the lifecycle lock only when a task has work due'
+
+make_case closed-ticket-check
+seed_issue completed
+tasks update "$TASK" --body 'Linear issue: ABC-42' >/dev/null
+fm_write_meta "$HOME_DIR/state/$TASK.meta" 'kind=ship' 'backend=tmux' 'window=fm-work' 'harness=claude' \
+  'spawn_gen=example' "pr=$PR"
+printf 'state: open\n' > "$CASE/pr-state"
+out=$(sync_event closed-tickets 2>&1)
+assert_contains "$out" "ticket-closed: $TASK reported: kept: its PR $PR is still open" 'an open PR keeps a closed-ticket task'
+assert_equals '' "$(sed -n 's/^observed_at=//p' "$HOME_DIR/state/$TASK.ticket-closed")" \
+  'an open PR records no completion time'
+assert_equals 0 "$(mutations)" 'the closed-ticket check never writes Linear'
+out=$(sync_event closed-tickets 2>&1)
+assert_equals '' "$out" 'an unchanged open PR is reported once'
+printf 'exclude_task=wo*\n' >> "$HOME_DIR/config/linear"
+rm "$HOME_DIR/state/$TASK.ticket-closed"
+before=$(count 'query Closure')
+out=$(sync_event closed-tickets 2>&1)
+assert_equals '' "$out" 'excluded work is skipped quietly'
+assert_equals "$before" "$(count 'query Closure')" 'excluded work is not read'
+printf 'bad line\n' > "$HOME_DIR/config/linear-tickets"
+out=$(sync_event closed-tickets 2>&1)
+assert_equals 'ticket-closed: config/linear-tickets has a malformed line; nothing was checked' "$out" \
+  'a malformed workspace line stops the check'
+pass 'the closed-ticket check reads Linear only, keeps a task whose PR is open, and honors exclusions'
 
 make_case timeout
 touch "$CASE/slow"

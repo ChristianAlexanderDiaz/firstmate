@@ -5931,7 +5931,7 @@ EOF
   [ "$out" = ⏳ ] || fail "CI must show checks, not the stale gate: $out"
   FM_FAKE_CI_LOGS='all CI checks passed - still monitoring until merged or closed'
   out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" emoji --work-emoji)
-  [ "$out" = 🙋 ] || fail "green PR needs merge approval: $out"
+  [ "$out" = 🔀 ] || fail "green PR waits on merge approval: $out"
   printf 'yolo=on\n' >> "$d/state/emoji.meta"
   out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" emoji --work-emoji)
   [ "$out" = ⏳ ] || fail "automatic merge waits with checks: $out"
@@ -5958,6 +5958,35 @@ EOF
   pass "work-state emoji: building, review, CI, merge approval, external and captain waits, unknown, closed and secondmate"
 }
 test_work_state_emoji
+
+# A finished scout reads done, and an open board's author waits on the captain
+# whatever its last declaration, until it works again.
+test_work_state_emoji_done_and_board_author() {
+  reset_fakes
+  local d out
+  d=$(new_case work-emoji-done-board)
+  make_repo_on_branch "$d/wt" fm/work-emoji-done-board
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/scout.meta" "window=fm:fm-scout" "worktree=$d/wt" "kind=scout" "harness=claude"
+  arm_idle_record "$d/state" scout
+  mkdir -p "$d/data/scout"
+  printf '# Report\n' > "$d/data/scout/report.md"
+  printf 'done: report ready\n' > "$d/state/scout.status"
+  out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" FM_DATA_OVERRIDE="$d/data" "$CREW_STATE" scout --work-emoji)
+  [ "$out" = ✅ ] || fail "a finished scout must read done: $out"
+  mkdir -p "$d/state/procevent"
+  printf 'adapter=lavish\nowner_task=scout\nargv:\n%s\npoll\n%s\n' \
+    "$ROOT/bin/fm-procevent-lavish.sh" "$d/board.html" > "$d/state/procevent/lavish-board.source"
+  out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" FM_DATA_OVERRIDE="$d/data" "$CREW_STATE" scout --work-emoji)
+  [ "$out" = 🙋 ] || fail "an open board's author must wait on the captain: $out"
+  printf 'working: revising the board\n' > "$d/state/scout.status"
+  "$ROOT/bin/fm-busy-event.sh" apply "$d/state" scout busy \
+    --gen "$("$ROOT/bin/fm-busy-event.sh" arm "$d/state" scout)" --source claude-hook --event user-prompt-submit
+  out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" FM_DATA_OVERRIDE="$d/data" "$CREW_STATE" scout --work-emoji)
+  [ "$out" = 🔨 ] || fail "a board author at work must read building: $out"
+  pass 'work-state emoji: a finished scout reads done and an idle board author waits on the captain'
+}
+test_work_state_emoji_done_and_board_author
 
 # A no-mistakes release may append columns to its runs table after `pr`. The
 # worker must keep its current state and emoji rather than read unknown, and a
@@ -6112,9 +6141,9 @@ test_work_state_emoji_local_completion() {
     out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" emoji --work-emoji)
     [ "$out" = "$expected" ] || fail "local completion with yolo '$yolo': expected '$expected', got '$out'"
   done <<'EOF'
-off|🙋
-|🙋
-on|
+off|🔀
+|🔀
+on|⏳
 EOF
   gen=$("$ROOT/bin/fm-busy-event.sh" arm "$d/state" emoji)
   "$ROOT/bin/fm-busy-event.sh" apply "$d/state" emoji busy --gen "$gen" \
@@ -6124,7 +6153,7 @@ EOF
   assert_contains "$out" 'source: pane' 'resumed local worker uses current pane evidence'
   out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" emoji --work-emoji)
   [ "$out" = 🔨 ] || fail "resumed local worker must build: $out"
-  pass 'accepted local-only completion needs merge approval without a PR'
+  pass 'accepted local-only completion waits on merge without a PR'
 }
 test_work_state_emoji_local_completion
 

@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Retire stale restored-shell Herdr presentation children at locked session start.
+# Retire stale restored-shell Herdr presentation children whose task is gone.
 #
-# Usage: fm-herdr-session-cleanup.sh
+# Usage: fm-herdr-session-cleanup.sh [--sweep]
 #
-# The caller must already own this Firstmate home's session lock. This script is
+# Locked session start runs it bare; the presentation sweep
+# (bin/fm-presentation-close.sh) runs it with --sweep on each heartbeat, which
+# skips the main-space record below. This script is
 # home-local and considers only the current named Herdr session and ordinary
 # state/*.herdr-presentation journals in the effective FM_HOME. Each candidate
-# is additionally serialized by the existing state/.spawn-<task>.lock and the
-# shared named-session Herdr presentation lock, in that order.
+# is serialized by the existing state/.spawn-<task>.lock and the
+# shared named-session Herdr presentation lock, in that order, so a spawn in
+# flight is never a candidate.
 #
 # A visible title is discovery only. Cleanup requires the exact current
-# "└ <concise-task> · p:<22-char-token>" grammar, one token occurrence across
+# "└ <concise-task> · p:<22-char-token>" grammar, after any work-state emoji
+# prefix the label refresh added (fm_backend_herdr_work_state_label_base), one token occurrence across
 # the named-session snapshot, exactly one matching home-local journal, one tab,
 # one pane, absent task metadata, no registered agent, and a process proof that
 # the pane contains only one idle recognized shell with no child process. A
@@ -42,8 +46,9 @@ fm_backend_source herdr
 # shellcheck source=bin/fm-pr-lib.sh
 . "$SCRIPT_DIR/fm-pr-lib.sh"
 
+FM_HERDR_CLEANUP_CONTEXT='session-start'
 fm_herdr_cleanup_warn() {
-  printf 'warning: herdr session-start projection cleanup: %s\n' "$*" >&2
+  printf 'warning: herdr %s projection cleanup: %s\n' "$FM_HERDR_CLEANUP_CONTEXT" "$*" >&2
 }
 
 fm_herdr_cleanup_title_token() { # <workspace-title>
@@ -162,7 +167,8 @@ fm_herdr_cleanup_revalidate() { # <session> <workspace> <tab> <pane> <title> <to
   local journal=$8 id=$9 version=${10} bound_workspace=${11} bound_tab=${12} bound_pane=${13}
   local workspaces workspace_info tabs panes focus
   [ ! -e "$STATE/$id.meta" ] && [ ! -L "$STATE/$id.meta" ] || return 1
-  fm_herdr_cleanup_unique_match "$title" "$session" "$home_real" || return 1
+  fm_herdr_cleanup_unique_match "$(fm_backend_herdr_work_state_label_base "$title")" \
+    "$session" "$home_real" || return 1
   [ "$FM_HERDR_CLEANUP_JOURNAL" = "$journal" ] \
     && [ "$FM_HERDR_CLEANUP_ID" = "$id" ] \
     && [ "$FM_HERDR_CLEANUP_TOKEN" = "$token" ] \
@@ -208,9 +214,10 @@ fm_herdr_cleanup_revalidate() { # <session> <workspace> <tab> <pane> <title> <to
 fm_herdr_cleanup_one() { # <session> <workspace> <title> <home-real>
   local session=$1 workspace=$2 title=$3 home_real=$4 token journal id task_lock
   local version bound_workspace bound_tab bound_pane presentation_lock snapshot
-  local tab pane state close_status=0
-  token=$(fm_herdr_cleanup_title_token "$title") || return 0
-  if ! fm_herdr_cleanup_unique_match "$title" "$session" "$home_real"; then
+  local tab pane state close_status=0 base
+  base=$(fm_backend_herdr_work_state_label_base "$title")
+  token=$(fm_herdr_cleanup_title_token "$base") || return 0
+  if ! fm_herdr_cleanup_unique_match "$base" "$session" "$home_real"; then
     return 0
   fi
   journal=$FM_HERDR_CLEANUP_JOURNAL
@@ -276,7 +283,7 @@ fm_herdr_cleanup_one() { # <session> <workspace> <title> <home-real>
   state=$(fm_backend_herdr_pane_agent_state "$session" "$pane")
   if [ "$state" = dead ]; then
     if [ -f "$journal" ] && [ ! -L "$journal" ] \
-      && fm_herdr_cleanup_unique_match "$title" "$session" "$home_real" \
+      && fm_herdr_cleanup_unique_match "$base" "$session" "$home_real" \
       && [ "$FM_HERDR_CLEANUP_JOURNAL" = "$journal" ] \
       && [ "$FM_HERDR_CLEANUP_ID" = "$id" ] \
       && [ "$FM_HERDR_CLEANUP_VERSION" = "$version" ] \
@@ -348,7 +355,11 @@ fm_herdr_record_main_workspace() {
 }
 
 if [ "${FM_HERDR_SESSION_CLEANUP_SOURCE_ONLY:-0}" != 1 ]; then
-  fm_herdr_record_main_workspace
+  case "${1:-}" in
+    '') fm_herdr_record_main_workspace ;;
+    --sweep) FM_HERDR_CLEANUP_CONTEXT=sweep ;;
+    *) echo "usage: fm-herdr-session-cleanup.sh [--sweep]" >&2; exit 2 ;;
+  esac
   fm_herdr_session_cleanup
   exit 0
 fi

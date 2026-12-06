@@ -652,10 +652,12 @@ run_spawn() {  # <case-dir> <args...>
   # A claude spawn pre-registers workspace trust in the launching user's own
   # store (bin/fm-claude-trust.sh), so it runs against a throwaway HOME;
   # without it this suite would write the developer's real ~/.claude.json.
+  # An empty FM_RESOURCE_CONFIG with that HOME keeps fixture launches off the
+  # developer's host budget as well.
   mkdir -p "$case_dir/user-home"
   FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$(home_of "$case_dir")" HOME="$case_dir/user-home" \
     FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$case_dir/wt" TMUX="fake,1,0" \
-    CLAUDE_CONFIG_DIR='' \
+    CLAUDE_CONFIG_DIR='' FM_RESOURCE_CONFIG='' \
     PATH="$case_dir/fakebin:$PATH" \
     "$SPAWN" "$@" 2>&1
 }
@@ -1129,6 +1131,30 @@ test_recovery_uses_the_parent_of_a_trailing_slash_data_record() {
     || fail "relocated-data recovery used the wrong addressing root: $out"
   assert_absent "$marker" "relocated-data recovery retained its close marker"
   pass "recovery uses the parent of a trailing-slash data record"
+}
+
+# A closed Linear ticket's "no PR merged" note survives an interrupted close
+# with its spaces intact; any other free-form note is refused, not replayed.
+test_recovery_replays_a_closed_ticket_note() {
+  local case_dir id backlog marker out
+  id=atomic-recovery-ticket-note-b2
+  case_dir=$(make_home recovery-ticket-note)
+  backlog=$(backlog_of "$case_dir")
+  add_item "$case_dir" "$id"
+  start_item "$case_dir" "$id"
+  marker="$(home_of "$case_dir")/state/$id.backlog-close"
+  printf 'id=%s\ndata=%s\nspawn_gen=spawn-ticket-note\narg=--note\narg=no%%20PR%%20merged:%%20Linear%%20rm%%20-rf\n' \
+    "$id" "$(home_of "$case_dir")/data" > "$marker"
+  out=$(run_bootstrap "$case_dir")
+  [ "$(row_state "$case_dir" "$id")" = in_flight ] || fail "an unknown note was replayed: $out"
+  assert_present "$marker" "an unknown note's close record was discarded"
+  printf 'id=%s\ndata=%s\nspawn_gen=spawn-ticket-note\narg=--note\narg=no%%20PR%%20merged:%%20Linear%%20TOOL-9%%20duplicate\n' \
+    "$id" "$(home_of "$case_dir")/data" > "$marker"
+  out=$(run_bootstrap "$case_dir")
+  [ "$(row_state "$case_dir" "$id")" = "done" ] || fail "the closed-ticket note did not replay: $out"
+  assert_grep 'no PR merged: Linear TOOL-9 duplicate' "$backlog" "the replayed close lost its note"
+  assert_absent "$marker" "the replayed close record remained"
+  pass "recovery replays a closed ticket's no-PR note and refuses any other note"
 }
 
 test_completion_targets_a_nested_relative_data_directory() {
@@ -3105,6 +3131,7 @@ test_dispatch_refuses_a_blocked_row_before_creating_resources
 test_dispatch_refuses_a_held_in_flight_row_before_relaunch
 test_dispatch_reads_the_row_from_the_backlog_root
 test_recovery_uses_the_parent_of_a_trailing_slash_data_record
+test_recovery_replays_a_closed_ticket_note
 test_completion_targets_a_nested_relative_data_directory
 test_immediate_child_absolute_data_dispatches_and_completes
 test_bare_relative_data_dispatches_and_completes

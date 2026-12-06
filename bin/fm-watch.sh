@@ -3036,6 +3036,12 @@ nm_review_pane_tick() {
   [ "${#metas[@]}" -gt 0 ] || return 0
   touch "$STATE/.last-nm-review-pane"
   (
+    # One host-budget read names the queued spawns, so only those tasks pay for
+    # the seat proof behind their label.
+    FM_SEAT_QUEUED_TASKS=$(fm_run_timed 3 "$SCRIPT_DIR/fm-resource-run" status 2>/dev/null \
+      | jq -r '[.queue[]? | select(.class == "worker") | .task | strings] | unique | join(" ")' 2>/dev/null) \
+      || FM_SEAT_QUEUED_TASKS=
+    export FM_SEAT_QUEUED_TASKS
     for meta in "${metas[@]}"; do
       id=$(basename "$meta" .meta)
       FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CREW_STATE_NO_FORGE=1 \
@@ -3052,6 +3058,7 @@ RECONCILE_REQUEST_PID=
 # Alerts stay in this watcher's existing all-task status-span and endpoint
 # checks below: a slow display read cannot postpone Needs me or Stuck triggers.
 SIDEBAR_PID=
+HOUSEKEEPING_PID=
 SIDEBAR_NEXT=0
 sidebar_tick() {
   [ "$SECONDS" -ge "$SIDEBAR_NEXT" ] || return 0
@@ -3064,6 +3071,40 @@ sidebar_tick() {
   (FM_POLL="$POLL" fm_exec_timed 120 2 "$SCRIPT_DIR/fm-sidebar-state.sh" --sweep) \
     </dev/null >/dev/null 2>"$STATE/.sidebar.log" &
   SIDEBAR_PID=$!
+}
+
+# Heartbeat housekeeping runs beside the poll loop, bounded to twelve minutes:
+# the closed-ticket check reads Linear for tasks whose tickets closed,
+# acknowledged completed tasks retry their automatic cleanup in an opted-in
+# home, then the presentation sweep stops finished workers and closes the panes
+# of workers that are not running. One still running skips the next start, and
+# a watcher that exits leaves it to finish; its locks and records are
+# interruption-safe.
+heartbeat_housekeeping() {
+  if [ -n "$HOUSEKEEPING_PID" ]; then
+    kill -0 "$HOUSEKEEPING_PID" 2>/dev/null && return 0
+    wait "$HOUSEKEEPING_PID" 2>/dev/null || true
+    HOUSEKEEPING_PID=
+  fi
+  (
+    if [ -f "$CONFIG/linear" ] || [ -f "$CONFIG/linear-tickets" ]; then
+      fm_run_timed 120 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}" bash "$SCRIPT_DIR/fm-linear-lib.sh" closed-tickets \
+        >> "$STATE/.ticket-closed.log" 2>&1 \
+        || printf '%s closed-ticket check failed or exceeded 120s; task records retained\n' "$(date +%s)" >> "$STATE/.ticket-closed.log"
+    fi
+    if [ -e "$CONFIG/auto-teardown" ]; then
+      fm_run_timed 300 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}" bash "$SCRIPT_DIR/fm-auto-teardown.sh" --sweep \
+        >> "$STATE/.auto-teardown.log" 2>&1 \
+        || printf '%s automatic cleanup retry failed or exceeded 300s; task records retained\n' "$(date +%s)" >> "$STATE/.auto-teardown.log"
+    fi
+    fm_run_timed 300 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}" bash "$SCRIPT_DIR/fm-presentation-close.sh" --heartbeat \
+      >> "$STATE/.presentation-close.log" 2>&1 \
+      || printf '%s presentation sweep failed or exceeded 300s; task records retained\n' "$(date +%s)" >> "$STATE/.presentation-close.log"
+  ) </dev/null >/dev/null 2>&1 &
+  HOUSEKEEPING_PID=$!
 }
 
 reconcile_requests_pending() {
@@ -3898,10 +3939,7 @@ EOF
   hb=$(( HEARTBEAT * (1 << streak) ))
   [ "$hb" -gt "$HEARTBEAT_MAX" ] && hb=$HEARTBEAT_MAX
   if [ "$(age_of "$STATE/.last-heartbeat")" -ge "$hb" ]; then
-    fm_run_timed 45 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-      FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}" bash "$SCRIPT_DIR/fm-presentation-close.sh" --heartbeat \
-      >> "$STATE/.presentation-close.log" 2>&1 \
-      || printf '%s presentation sweep failed or exceeded 45s; task records retained\n' "$(date +%s)" >> "$STATE/.presentation-close.log"
+    heartbeat_housekeeping
     [ ! -f "$CONFIG/linear" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
       bash "$SCRIPT_DIR/fm-linear-lib.sh" tick || true
     # Triage: in always-on mode a heartbeat is benign unless the cheap fleet-scan

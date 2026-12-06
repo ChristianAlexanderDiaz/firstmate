@@ -1998,6 +1998,58 @@ test_projection_journal_v2_binds_and_advances_exact_endpoint() {
   pass "herdr presentation journal: version 2 binds exact home/endpoint/parent identities and advances atomically"
 }
 
+test_projection_journal_rebind_reuses_only_a_gone_token() {
+  local dir state home out token
+  dir="$TMP_ROOT/projection-journal-rebind"; state="$dir/state"; home="$dir/home"
+  mkdir -p "$state" "$home"
+  # A relaunch with no journal publishes one before any create.
+  out=$(ROOT="$ROOT" bash -c '
+    . "$ROOT/bin/backends/herdr.sh"
+    fm_backend_herdr_cli() { printf "{\"result\":{\"workspaces\":[]}}\n"; }
+    fm_backend_herdr_projection_journal_rebind_token "$1" fresh lab
+  ' _ "$state") || fail "a relaunch without a journal must publish one"
+  [ "$out" = "$(sed -n 's/^projection_id=//p' "$state/fresh.herdr-presentation")" ] \
+    || fail "the published journal must carry the printed token"
+  # An old binding whose token no space carries keeps that token and rebinds.
+  out=$(ROOT="$ROOT" HOME_DIR="$home" bash -c '
+    . "$ROOT/bin/backends/herdr.sh"
+    token=$(fm_backend_herdr_projection_journal_create "$1" moved) || exit 1
+    journal="$1/moved.herdr-presentation"
+    label=$(fm_backend_herdr_projection_workspace_label moved "$token")
+    fm_backend_herdr_projection_journal_bind "$journal" moved "$HOME_DIR" lab w2 w2:t2 w2:p2 w1 firstmate "$label" fm-moved || exit 1
+    fm_backend_herdr_cli() { printf "{\"result\":{\"workspaces\":[{\"workspace_id\":\"w1\",\"label\":\"firstmate\"}]}}\n"; }
+    again=$(fm_backend_herdr_projection_journal_rebind_token "$1" moved lab) || exit 1
+    [ "$again" = "$token" ] || exit 2
+    fm_backend_herdr_projection_journal_rebind "$journal" moved "$token" "$HOME_DIR" lab w5 w5:t1 w5:p1 w1 firstmate "$label" fm-moved || exit 3
+    fm_backend_herdr_projection_journal_rebind "$journal" moved other-token-xxxxxxxxxxx "$HOME_DIR" lab w6 w6:t1 w6:p1 w1 firstmate "$label" fm-moved && exit 4
+    fm_backend_herdr_projection_journal_snapshot "$journal" moved || exit 5
+    printf "%s|%s|%s|%s\n" "$FM_BACKEND_HERDR_JOURNAL_VERSION" "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_ID" \
+      "$FM_BACKEND_HERDR_JOURNAL_PANE_ID" "$FM_BACKEND_HERDR_JOURNAL_PROJECTION_ID"
+  ' _ "$state") || fail "a gone token must be reused and rebound exactly (status $?)"
+  token=$(sed -n 's/^projection_id=//p' "$state/moved.herdr-presentation")
+  [ "$out" = "2|w5|w5:p1|$token" ] || fail "the rebound journal must bind the new space under the same token: $out"
+  # A space still carrying the token, or an unreadable journal, changes nothing.
+  cp "$state/moved.herdr-presentation" "$dir/moved.before"
+  out=$(ROOT="$ROOT" TOKEN="$token" bash -c '
+    . "$ROOT/bin/backends/herdr.sh"
+    fm_backend_herdr_cli() { printf "{\"result\":{\"workspaces\":[{\"workspace_id\":\"w5\",\"label\":\"🔨 └ moved · p:%s\"}]}}\n" "$TOKEN"; }
+    fm_backend_herdr_projection_journal_rebind_token "$1" moved lab
+    printf "rc=%s" "$?"
+  ' _ "$state" 2>/dev/null)
+  [ "$out" = "rc=2" ] || fail "a token a space still carries must keep the relaunch flat: $out"
+  cmp -s "$dir/moved.before" "$state/moved.herdr-presentation" || fail "a refused rebind changed the journal"
+  printf 'version=9\n' > "$state/broken.herdr-presentation"
+  out=$(ROOT="$ROOT" bash -c '
+    . "$ROOT/bin/backends/herdr.sh"
+    fm_backend_herdr_cli() { printf "{\"result\":{\"workspaces\":[]}}\n"; }
+    fm_backend_herdr_projection_journal_rebind_token "$1" broken lab
+    printf "rc=%s" "$?"
+  ' _ "$state" 2>/dev/null)
+  [ "$out" = "rc=2" ] || fail "an unreadable journal must keep the relaunch flat: $out"
+  [ "$(cat "$state/broken.herdr-presentation")" = version=9 ] || fail "an unreadable journal was rewritten"
+  pass "herdr presentation journal: a relaunch reuses only a token no space carries and rebinds it exactly"
+}
+
 test_projection_create_uses_exact_response_ids_and_leaves_one_task_pane() {
   local dir state log resp fb out token journal
   dir="$TMP_ROOT/projection-create"; state="$dir/state"; mkdir -p "$dir/responses" "$state"
@@ -3936,13 +3988,13 @@ test_projection_custom_parent_binding_keeps_exact_identity_and_shape() {
   dir="$TMP_ROOT/projection-custom-parent"; mkdir -p "$dir/responses"
   log="$dir/log"; resp="$dir/responses"
   fb=$(make_herdr_fakebin "$dir")
-  for mode in exact emoji stacked renamed missing-parent extra-tab; do
+  for mode in exact emoji stacked vocabulary renamed missing-parent extra-tab; do
     : > "$log"; rm -f "$resp/.count"
     jq -cn --arg mode "$mode" '
       {result:{workspaces:[
         {workspace_id:"w0",label:"custom launcher"},
         {workspace_id:"w1",label:(if $mode == "renamed" then "renamed" else "custom launcher" end)},
-        {workspace_id:"w2",label:((if $mode == "emoji" then "⏳ " elif $mode == "stacked" then "🔨 🔍 " else "" end) + "└ custom-bind · p:AbCdEfGhIjKlMnOpQrStUv")}
+        {workspace_id:"w2",label:((if $mode == "emoji" then "⏳ " elif $mode == "stacked" then "🔨 🔍 " elif $mode == "vocabulary" then "🪑 🔀 ✅ " else "" end) + "└ custom-bind · p:AbCdEfGhIjKlMnOpQrStUv")}
       ]}}
       | if $mode == "missing-parent" then .result.workspaces |= map(select(.workspace_id != "w1")) else . end
     ' > "$resp/1.out"
@@ -3957,7 +4009,7 @@ test_projection_custom_parent_binding_keeps_exact_identity_and_shape() {
           fmtest AbCdEfGhIjKlMnOpQrStUv w2 w2:t2 w2:p2 w1 "custom launcher" \
           "└ custom-bind · p:AbCdEfGhIjKlMnOpQrStUv" fm-custom-bind' "$ROOT" 2>&1)
     status=$?
-    want=1; case "$mode" in exact|emoji|stacked) want=0 ;; esac
+    want=1; case "$mode" in exact|emoji|stacked|vocabulary) want=0 ;; esac
     expect_code "$want" "$status" "custom parent binding $mode returned an unexpected verdict: $out"
     assert_not_contains "$(cat "$log")" $'\x1fcreate' "binding verification must remain read-only"
     assert_not_contains "$(cat "$log")" $'\x1fclose' "binding verification must not close an endpoint"
@@ -6618,6 +6670,7 @@ test_release_floor_verdict_survives_losing_either_signal
 test_presentation_preference_reports_three_distinct_states
 test_projection_journal_is_atomic_and_uses_128_bit_token
 test_projection_journal_v2_binds_and_advances_exact_endpoint
+test_projection_journal_rebind_reuses_only_a_gone_token
 test_projection_create_uses_exact_response_ids_and_leaves_one_task_pane
 test_projection_create_never_closes_a_concurrent_same_label_tab
 test_projection_focus_snapshot_requires_exact_workspace_and_tab
@@ -6798,9 +6851,9 @@ test_work_state_label_sync() {
     printf "%s" "$token"
   ' "$ROOT" "$dir/state" "$home") || fail "could not create emoji journal"
   base="└ emoji · p:$token"
-  for mode in initial unchanged replace stacked unknown foreign duplicate secondmate tmux remote failed flat shared \
+  for mode in initial unchanged replace stacked vocabulary unknown foreign duplicate secondmate tmux remote failed flat shared \
     relaunched relaunched-clear relaunched-projected relaunched-parent attempt; do
-    rm -f "$dir/responses/.count" "$dir/responses/3.exit"
+    rm -f "$dir/responses/.count" "$dir/responses/4.exit"
     : > "$dir/log"
     fm_write_meta "$dir/state/emoji.meta" "backend=herdr" "kind=ship" "herdr_session=fmtest" "herdr_workspace_id=w2" "herdr_tab_id=w2:t2" "herdr_pane_id=w2:p2"
     label=$base; want="🔨 $base"
@@ -6809,12 +6862,13 @@ test_work_state_label_sync() {
       unchanged) label="🔨 $base" ;;
       replace) label="⏳ $base" ;;
       stacked) label="🔍 💤 $base" ;;
+      vocabulary) label="🪑 🔀 ✅ $base" ;;
       unknown) label="🔨 $base"; want=$base ;;
       foreign) label="somebody else · p:$token" ;;
       secondmate) printf 'kind=secondmate\n' >> "$dir/state/emoji.meta" ;;
       tmux) printf 'backend=tmux\n' >> "$dir/state/emoji.meta" ;;
       remote) printf 'remote_host=other-host\n' >> "$dir/state/emoji.meta" ;;
-      failed) printf '1\n' > "$dir/responses/3.exit" ;;
+      failed) printf '1\n' > "$dir/responses/4.exit" ;;
       flat|shared)
         mv "$dir/state/emoji.herdr-presentation" "$dir/state/saved-journal"
         label=fm-emoji; want='🔨 fm-emoji'
@@ -6845,7 +6899,9 @@ test_work_state_label_sync() {
       {result:{workspaces:[{workspace_id:"w1",label:"firstmate"},{workspace_id:"w2",label:$label}]}}
       | if $mode == "duplicate" then .result.workspaces += [{workspace_id:"w3",label:$label}] else . end
     ' > "$dir/responses/1.out"
-    printf '%s\n' '{"result":{"pane":{"pane_id":"w2:p2","workspace_id":"w2","tab_id":"w2:t2"}}}' > "$dir/responses/2.out"
+    # The unlocked check reads the list once; a due rename rereads it under the lock.
+    cp "$dir/responses/1.out" "$dir/responses/2.out"
+    printf '%s\n' '{"result":{"pane":{"pane_id":"w2:p2","workspace_id":"w2","tab_id":"w2:t2"}}}' > "$dir/responses/3.out"
     rc=0
     out=$(PATH="$fb:$PATH" FM_HOME="$home" FM_HERDR_LOG="$dir/log" FM_HERDR_RESPONSES="$dir/responses" LABEL_TEST_DIR="$dir" \
       bash -c '. "$0/bin/fm-backend.sh"; fm_backend_source herdr
@@ -6856,11 +6912,15 @@ test_work_state_label_sync() {
       ' "$ROOT" "$dir" "$mode" 2>&1) || rc=$?
     mutations=$(tr '\037' ' ' < "$dir/log")
     case "$mode" in
-      initial|replace|stacked|unknown|failed|flat|relaunched|relaunched-clear|attempt)
+      initial|replace|stacked|vocabulary|unknown|failed|flat|relaunched|relaunched-clear|attempt)
         assert_contains "$mutations" "workspace rename w2 $want" "rename preserves the exact existing task name ($mode): $out"
         ;;
       *) assert_not_contains "$mutations" 'workspace rename' "unsafe or unchanged label must not rename ($mode): $out" ;;
     esac
+    # A label already current needs only the one unlocked read.
+    if [ "$mode" = unchanged ]; then
+      [ "$(grep -c 'workspace' "$dir/log")" = 1 ] || fail "a current label must not reread under the shared lock: $mutations"
+    fi
     if [ "$mode" = failed ]; then [ "$rc" -ne 0 ] || fail "failed rename must retry next sweep"
     else [ "$rc" -eq 0 ] || fail "label sync failed ($mode): $out"; fi
   done

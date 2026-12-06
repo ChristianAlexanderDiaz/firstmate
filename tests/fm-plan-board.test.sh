@@ -63,7 +63,6 @@ class Inspect(HTMLParser):
         self.text = []
         self.stack = []
         self.unshown = []
-        self.labelled = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -79,8 +78,6 @@ class Inspect(HTMLParser):
         self.text.append(text)
         if any('hidden' in attrs for _, attrs in self.stack):
             self.unshown.append(text)
-        if any(tag == 'label' for tag, _ in self.stack):
-            self.labelled.append(text)
 
     def having(self, tag, **wanted):
         return [attrs for name, attrs in self.tags
@@ -136,11 +133,10 @@ build(sample)
 original = board.read_text()  # each build stamps a new live revision
 print('ok - each question reads Yes, No and My pick, with its names and numbers in a footnote under it')
 
-assert parsed.having('html')[0].get('data-lavish-annotate') == 'on'
+assert parsed.having('html')[0].get('data-lavish-annotate') == 'off'
 for option in plan['questions'][0]['options']:
-    assert option['label'] + ':' in parsed.text and option['label'] + ':' not in parsed.labelled
-    assert option['detail'] not in parsed.labelled
-print('ok - option words sit outside the pick control so a note can land on them')
+    assert option['label'] + ':' in parsed.text and option['detail'] in parsed.text
+print('ok - the board opens with Lavish notes off, so a click on an answer picks it and never covers the send')
 
 for key in ('schema', 'ticket', 'title', 'tldr', 'plans', 'builder_detail'):
     build(changed(lambda d: d.pop(key)), 'missing or unexpected fields')
@@ -426,6 +422,8 @@ for content, expected in [
     (original.replace('<p class="bd-foot" role="note">', '<p role="note">'), 'tool or model names outside a footnote: Opus, token'),
     (original.replace(plan['changes'][1]['say'], 'Then the long explanation moves.'), 'an order word opens a line: Then the long'),
     (original.replace(plan['questions'][1]['why'], 'First, one review is enough.'), 'an order word opens a line'),
+    (original.replace('data-lavish-annotate="off"', 'data-lavish-annotate="on"'), 'Lavish notes must start off'),
+    (original.replace(' data-lavish-annotate="off"', ''), 'Lavish notes must start off'),
 ]:
     assert content != original, expected
     board.write_text(content)

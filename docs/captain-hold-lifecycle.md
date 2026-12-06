@@ -219,12 +219,13 @@ Each key is reported as follows:
 | A replay whose answer and requested close mode match the newest record | An idempotent `closed:`. |
 | A replay with a mode mismatch | Skipped. |
 
-The command exits nonzero when any key was skipped.
+The command exits nonzero when any key was skipped or a fleet-board completion receipt it attempted was not recorded.
 `--source` is provenance text recorded in the durable decision, never a behavior switch, and the command carries no per-channel branch.
 
 ### Source bindings
 
 `bind`, `unbind`, and `binding` record that a captured-answer source feeds this intake, as a private record under `state/decision-bindings/`.
+A fleet board's binding also carries its board version and completion receipts, so a fully handled board can end its own session; `bin/fm-captain-hold.sh`'s header owns that contract.
 An unbound source feeds nothing, so the path is opt-in per source.
 `bind` deliberately does not require the source to exist yet.
 
