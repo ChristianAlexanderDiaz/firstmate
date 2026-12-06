@@ -523,6 +523,60 @@ else
   printf 'ok - skipped the held-task case (tasks-axi is not installed)\n'
 fi
 
+# A validation run whose code identity cannot be verified (TOOL-220). The
+# stand-in reader returns the exact crew-state line such a run produces, so
+# only the close rule's ordering is under test, not run attribution.
+CREW_LINE_BIN="$TMP_ROOT/crew-line-bin"
+mkdir -p "$CREW_LINE_BIN"
+cat > "$CREW_LINE_BIN/fm-crew-state.sh" <<'SH'
+#!/usr/bin/env bash
+cat "$FM_TEST_CREW_LINE"
+SH
+chmod +x "$CREW_LINE_BIN/fm-crew-state.sh"
+UNVERIFIED_LINE='state: unknown · source: run-step · selected run code identity unverified; run ids: R1'
+VERIFIED_LINE='state: working · source: run-step · running: review'
+close_with_line() {  # <home> <id> <crew line>
+  printf '%s\n' "$3" > "$TMP_ROOT/crew-line"
+  FM_HOME="$1" FM_CREW_STATE_BIN="$CREW_LINE_BIN/fm-crew-state.sh" FM_TEST_CREW_LINE="$TMP_ROOT/crew-line" \
+    "$ROOT/bin/fm-presentation-close.sh" "$2"
+}
+keeps_tab() {  # <home> <id> <why>
+  [ -z "$(sed -n 's/^presentation=//p' "$1/state/$2.meta")" ] || fail "$3 was recorded closed"
+  lab workspace get "$(sed -n 's/^herdr_workspace_id=//p' "$1/state/$2.meta")" >/dev/null || fail "$3 lost its tab"
+}
+new_task "$HOME_DIR" unverified
+close_with_line "$HOME_DIR" unverified "$UNVERIFIED_LINE"
+keeps_tab "$HOME_DIR" unverified 'an unverified run with no stop on record'
+printf 'spawn_gen=unverified-0\nstopped_at=1\n' > "$HOME_DIR/state/unverified.control-stopped"
+close_with_line "$HOME_DIR" unverified "$UNVERIFIED_LINE"
+keeps_tab "$HOME_DIR" unverified 'an unverified run stopped in an earlier generation'
+printf 'spawn_gen=unverified-1\nstopped_at=1\n' > "$HOME_DIR/state/unverified.control-stopped"
+close_with_line "$HOME_DIR" unverified "$VERIFIED_LINE"
+keeps_tab "$HOME_DIR" unverified 'a verified live run'
+pass 'a verified live run, or an unverified one without a stop of this generation, keeps its tab'
+close_with_line "$HOME_DIR" unverified "$UNVERIFIED_LINE"
+[ "$(field unverified presentation)" = closed ] \
+  || { cat "$HOME_DIR/state/unverified.presentation-close.log"; fail 'a worker stopped on purpose kept its tab behind an unverified run'; }
+if lab workspace get "$(field unverified herdr_workspace_id)" >/dev/null 2>&1; then
+  fail 'the stopped worker tab survived its recorded closure'
+fi
+[ "$(git -C "$TMP_ROOT/unverified" symbolic-ref HEAD)" = refs/heads/fm/unverified ] || fail 'closing the tab changed the branch'
+pass 'a worker stopped on purpose closes its tab even while its run identity is unverified'
+if command -v tasks-axi >/dev/null 2>&1; then
+  tasks-axi add callheld 'captain call fixture' --kind ship --file "$HELD_HOME/data/backlog.md" >/dev/null
+  tasks-axi start callheld --file "$HELD_HOME/data/backlog.md" >/dev/null
+  new_task "$HELD_HOME" callheld
+  close_with_line "$HELD_HOME" callheld "$UNVERIFIED_LINE"
+  keeps_tab "$HELD_HOME" callheld 'an unverified run with no captain call'
+  FM_HOME="$HELD_HOME" "$ROOT/bin/fm-captain-hold.sh" hold callheld --reason 'pick a path' >/dev/null
+  close_with_line "$HELD_HOME" callheld "$UNVERIFIED_LINE"
+  [ "$(sed -n 's/^presentation=//p' "$HELD_HOME/state/callheld.meta")" = closed ] \
+    || { cat "$HELD_HOME/state/callheld.presentation-close.log"; fail 'an open captain call kept its tab behind an unverified run'; }
+  pass 'an open captain call closes its tab even while its run identity is unverified'
+else
+  printf 'ok - skipped the captain-call case (tasks-axi is not installed)\n'
+fi
+
 # A stopped worker whose branch holds unlanded work: exit closes its tab, and
 # resume reopens the saved conversation in a new tab on the same branch.
 new_task "$HOME_DIR" parked

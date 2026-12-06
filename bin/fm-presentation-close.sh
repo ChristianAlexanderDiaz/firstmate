@@ -20,6 +20,9 @@
 #   open captain call.
 # A worker whose own latest declaration is still working, with none of those,
 # keeps its pane so the exited-worker recovery path still sees it.
+# A busy harness or a working validation run whose code identity is verified
+# keeps its pane outright. A run-step that cannot be verified yields only to a
+# deliberate stop of the current generation or an open captain call.
 # A task authoring an open board keeps its pane while that board is open.
 # A workspace already gone is recorded as closed without any Herdr mutation.
 # --stopped is fm-control exit's call after a verified stop. It passes
@@ -112,7 +115,7 @@ reason() {
 crew_line() {
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
     FM_DATA_OVERRIDE="$DATA" FM_CREW_STATE_NO_FORGE=1 \
-    "$SCRIPT_DIR/fm-crew-state.sh" "$id"
+    "$FM_CREW_STATE_BIN" "$id"
 }
 
 captain_hold_open() {  # exit status of fm-captain-hold.sh open: 0 open, 1 not, 2 unknown
@@ -180,8 +183,15 @@ not_running() {
   current=$(crew_line) || return 1
   case "$current" in
     'state: parked '*|'state: paused '*|'state: done '*|'state: blocked '*|'state: failed '*) return 0 ;;
-    # A busy harness or an attributed validation run is live work.
-    'state: working '*'source: pane'*|*'source: run-step'*) return 1 ;;
+    # A busy harness or an identity-verified validation run is live work.
+    'state: working '*'source: pane'*|'state: working '*'source: run-step'*) return 1 ;;
+    # An unverified run proves neither liveness nor exit, so only a proven
+    # deliberate stop or an open captain call outranks it.
+    *'source: run-step'*)
+      stopped_on_purpose && return 0
+      captain_hold_open
+      return
+      ;;
   esac
   stopped_on_purpose && return 0
   supervisor_settled && return 0
