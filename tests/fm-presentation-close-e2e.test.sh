@@ -5,6 +5,7 @@
 # FM_PRESENTATION_PROOF_DIR retains raw output and preservation snapshots.
 # FM_PRESENTATION_LAB_SESSION names the lab session, from fm-herdr-lab.sh name.
 set -eu
+# shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [ "${FM_PRESENTATION_STUB:-0}" = 1 ] || command -v herdr >/dev/null || { echo 'skip: herdr missing'; exit 0; }
 command -v jq >/dev/null || { echo 'skip: jq missing'; exit 0; }
@@ -222,13 +223,13 @@ for id in sample extra live foreign withdrawn acked crashed; do
   fm_wake_status_reported_commit "$HOME_DIR/state" "$f" "$(fm_wake_signal_sig "$f")"
 done
 heartbeat() {
-  local root=$1 rc=0 attempt sequence generation
+  local root=$1 rc=0 sequence generation
   rm -f "$HOME_DIR/state/.presentation-sweep.last"
   touch -t 200001010000 "$HOME_DIR/state/.last-heartbeat"
   touch "$HOME_DIR/state/.last-nm-review-pane" "$HOME_DIR/state/home-summary.json"
   touch -r "$HOME_DIR/state/.last-heartbeat" "$PROOF/heartbeat.before"
   : > "$PROOF/heartbeat.log"
-  for attempt in $(seq 1 12); do
+  for _ in $(seq 1 12); do
     rc=0
     FM_HEARTBEAT=999999 FM_HEARTBEAT_MAX=999999 FM_POLL=1 FM_SIGNAL_GRACE=0 \
       FM_CHECK_INTERVAL=999999 FM_HOME_SUMMARY_INTERVAL=999999 \
@@ -248,7 +249,7 @@ heartbeat() {
     || { cat "$PROOF/heartbeat.log"; fail 'heartbeat did not complete'; }
   # The sweep runs beside the watcher; a baseline watcher may predate its stamp.
   [ "$root" = "$ROOT" ] || return 0
-  for attempt in $(seq 1 600); do
+  for _ in $(seq 1 600); do
     [ ! -e "$HOME_DIR/state/.presentation-sweep.last" ] || return 0
     sleep 0.2
   done

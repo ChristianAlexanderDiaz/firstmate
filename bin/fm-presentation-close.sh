@@ -322,6 +322,7 @@ close_one() (
   case "$(fm_meta_get "$meta" kind)" in ship|scout) ;; *) exit 0 ;; esac
   [ -z "$(fm_meta_get "$meta" remote_host)" ] || exit 0
   locks=()
+  # shellcheck disable=SC2329 # Invoked by the EXIT trap below.
   cleanup() {
     local n
     for ((n=${#locks[@]}-1; n>=0; n--)); do fm_lock_release "${locks[n]}" || true; done
