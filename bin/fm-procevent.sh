@@ -1212,6 +1212,7 @@ cmd_start() {
     reservation_dir=$(fm_procevent_capture_reservation_prepare "$STATE") \
       || die "cannot retain the external capture reservation boundary"
     exec 6<"$reservation_dir" || die "cannot retain the external capture reservation boundary"
+    # shellcheck disable=SC2034 # Read in this shell by the sourced fm-procevent-lib.sh capture helpers.
     FM_PROCEVENT_CAPTURE_PINNED_INBOX=1
     export FM_PROCEVENT_CAPTURE_INBOX_FD=8
     runner="$id.runner"

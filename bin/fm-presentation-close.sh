@@ -51,9 +51,14 @@
 # Locks are control -> spawn -> meta -> named-session presentation. The first
 # three are try-only. The presentation lock every home shares is waited for:
 # five seconds in the heartbeat, 30 seconds for a direct, stopped or sweep run.
-# Exact metadata ownership, one tab/pane, its task label, a not-running task,
-# and shell-only processes are required.
-# A live agent, secondmate, foreign pane, or ambiguous read always refuses.
+# Exact metadata ownership, one tab with its task label, a not-running task,
+# and shell-only processes in the worker pane are required.
+# Another pane in that tab is allowed only when it holds no agent and only idle
+# shells or a known read-only viewer, such as the live no-mistakes view; each
+# such pane is rechecked and closed first. The viewer is identified by its own
+# command line (fm_backend_herdr_known_viewer_args), never by a pane title.
+# A live agent, secondmate, foreign pane or tab, unknown busy process, or
+# ambiguous read always refuses.
 # The existing focus-preserving exact-pane close removes the single-pane space.
 # No task data, branch, worktree, PR, inbox, status or backlog is removed.
 #
@@ -237,8 +242,10 @@ finished() {
   [ "$rc" = 1 ]
 }
 
+# The worker's workspace is exactly one fm-<id> tab holding its pane, maybe
+# beside other panes of that tab; prints those other panes, one per line.
 topology() {
-  local snapshot cwd wt
+  local snapshot cwd wt out
   cwd=$(fm_backend_herdr_current_path "$session:$pane") || return 1
   [ -d "$cwd" ] || return 1
   cwd=$(cd "$cwd" && pwd -P) || return 1
@@ -247,16 +254,36 @@ topology() {
   wt=$(cd "$wt" && pwd -P) || return 1
   case "$cwd" in "$wt"|"$wt"/*) ;; *) return 1 ;; esac
   snapshot=$(fm_backend_herdr_cli "$session" api snapshot) || return 1
-  printf '%s' "$snapshot" | jq -e --arg ws "$workspace" --arg tab "$tab" \
+  out=$(printf '%s' "$snapshot" | jq -r --arg ws "$workspace" --arg tab "$tab" \
     --arg pane "$pane" --arg label "fm-$id" '
     .result.snapshot as $s
     | [$s.workspaces[]? | select(.workspace_id == $ws)] as $w
     | [$s.tabs[]? | select(.workspace_id == $ws)] as $t
     | [$s.panes[]? | select(.workspace_id == $ws)] as $p
-    | ($w | length) == 1 and $w[0].tab_count == 1 and $w[0].pane_count == 1
-      and ($t | length) == 1 and $t[0].tab_id == $tab and $t[0].label == $label
-      and ($p | length) == 1 and $p[0].pane_id == $pane and $p[0].tab_id == $tab
-  ' >/dev/null
+    | if ($w | length) == 1 and $w[0].tab_count == 1 and $w[0].pane_count == ($p | length)
+        and ($t | length) == 1 and $t[0].tab_id == $tab and $t[0].label == $label
+        and ([$p[] | select(.pane_id == $pane)] | length) == 1
+        and all($p[]; .tab_id == $tab and (.pane_id | type) == "string")
+      then "ok", ($p[] | select(.pane_id != $pane) | .pane_id)
+      else empty end
+  ') || return 1
+  [ "${out%%$'\n'*}" = ok ] || return 1
+  out=${out#ok}
+  printf '%s' "${out#$'\n'}"
+}
+
+# Every pane beside the worker holds no agent and only idle shells or a known
+# read-only viewer, such as the live no-mistakes view.
+beside_safe() {  # <panes>
+  local other state
+  while IFS= read -r other; do
+    [ -n "$other" ] || continue
+    state=$(fm_backend_herdr_pane_agent_state "$session" "$other")
+    case "$state" in no-agent|stale-agent) ;; *) return 1 ;; esac
+    fm_backend_herdr_pane_shell_tree "$session" "$other" viewers || return 1
+  done <<EOF
+$1
+EOF
 }
 
 # A private copy of the task record with the closed-presentation fields; the
@@ -348,12 +375,27 @@ close_one() (
     exit 0
   fi
   ! board_open || { reason 'task authors an open board; its pane stays until the board ends'; exit 0; }
-  topology || { reason 'workspace ownership or single-pane topology not proven'; exit 0; }
+  beside=$(topology) || { reason 'workspace ownership or tab topology not proven'; exit 0; }
   agent=$(fm_backend_herdr_pane_agent_state "$session" "$pane")
   case "$agent" in no-agent|stale-agent) ;; *) reason 'agent exit not proven'; exit 0 ;; esac
   fm_backend_herdr_pane_shell_tree "$session" "$pane" || { reason 'pane has live or unreadable processes'; exit 0; }
+  if [ -n "$beside" ]; then
+    beside_safe "$beside" \
+      || { reason 'a pane beside the worker runs an agent or a process that is not a known viewer'; exit 0; }
+    # Close each viewer first, rechecking it just before; the worker pane then
+    # closes alone, exactly as a single-pane tab does.
+    while IFS= read -r other; do
+      [ -n "$other" ] || continue
+      beside_safe "$other" || { reason 'pre-close revalidation failed'; exit 0; }
+      fm_backend_herdr_projection_close_pane_focus_preserving "$session" "$other" \
+        "$(fm_backend_herdr_pane_agent_state "$session" "$other")" \
+        || { reason 'viewer pane close unconfirmed; task retained'; exit 0; }
+    done <<EOF
+$beside
+EOF
+  fi
   # Recheck the topology and process proof immediately before the exact close.
-  if ! topology || ! fm_backend_herdr_pane_shell_tree "$session" "$pane"; then
+  if ! beside=$(topology) || [ -n "$beside" ] || ! fm_backend_herdr_pane_shell_tree "$session" "$pane"; then
     reason 'pre-close revalidation failed'
     exit 0
   fi

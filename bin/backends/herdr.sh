@@ -1564,15 +1564,19 @@ fm_backend_herdr_task_binding_state() {  # <meta> <task-id>
 # fm_backend_herdr_pane_shell_tree: accept nested interactive shells left by a
 # worker launch. Unlike the agent classifier, this proof rejects EVERY non-shell
 # descendant, including background commands with no agent registration.
-fm_backend_herdr_pane_shell_tree() {  # <session> <pane-id>
-  local info root rows ps_bin=${FM_HERDR_PS_BIN:-ps}
+# With "viewers", a non-shell process whose own command line is a known
+# read-only viewer (fm_backend_herdr_known_viewer_args) is accepted too, but
+# never a process it starts.
+fm_backend_herdr_pane_shell_tree() {  # <session> <pane-id> [viewers]
+  local info root rows others pid ppid args ps_bin=${FM_HERDR_PS_BIN:-ps}
+  local viewers=${3:-}
   info=$(fm_backend_herdr_cli "$1" pane process-info --pane "$2") || return 1
   root=$(printf '%s' "$info" | jq -er --arg pane "$2" '
     .result.process_info | select(.pane_id == $pane)
     | .shell_pid | select(type == "number" and . > 1) | floor
   ') || return 1
   rows=$(LC_ALL=C "$ps_bin" -axo pid=,ppid=,stat=,comm=) || return 1
-  printf '%s\n' "$rows" | awk -v root="$root" '
+  others=$(printf '%s\n' "$rows" | awk -v root="$root" -v viewers="$viewers" '
     { pid[NR]=$1; parent[NR]=$2; stat[NR]=$3; name[NR]=$4; if ($1 == root) found++ }
     END {
       if (found != 1) exit 1
@@ -1584,10 +1588,40 @@ fm_backend_herdr_pane_shell_tree() {  # <session> <pane-id>
       }
       for (n=1; n<=NR; n++) if (pid[n] in tree) {
         sub(/^.*\//, "", name[n]); sub(/^-/, "", name[n])
-        if (name[n] !~ /^(sh|bash|zsh|dash|ksh|fish)$/ || stat[n] !~ /^[SI]/) exit 1
+        if (name[n] ~ /^(sh|bash|zsh|dash|ksh|fish)$/ && stat[n] ~ /^[SI]/) continue
+        # A viewer candidate must be a live child of a shell in this tree.
+        if (viewers == "viewers" && stat[n] ~ /^[SIR]/ && parent[n] in tree) {
+          print pid[n], parent[n]; continue
+        }
+        exit 1
       }
     }
-  '
+  ') || return 1
+  [ -n "$others" ] || return 0
+  # Each candidate is identified by its own command line, read per pid, and
+  # must still have the parent the tree walk saw.
+  while read -r pid ppid; do
+    args=$(LC_ALL=C "$ps_bin" -ww -p "$pid" -o ppid=,args= 2>/dev/null) || return 1
+    args=${args#"${args%%[![:space:]]*}"}
+    [ "${args%%[[:space:]]*}" = "$ppid" ] || return 1
+    args=${args#"$ppid"}
+    fm_backend_herdr_known_viewer_args "$args" || return 1
+    # A viewer's own child is never accepted, whatever it runs.
+    printf '%s\n' "$rows" | awk -v p="$pid" '$2 == p { exit 1 }' || return 1
+  done <<EOF
+$others
+EOF
+}
+
+# fm_backend_herdr_known_viewer_args: <args> is the command line of a known
+# read-only viewer firstmate opens beside a worker. Today that is only the
+# live no-mistakes view bin/fm-nm-review-pane.sh starts with
+# `no-mistakes attach`; argv0 may be a path to the same executable.
+fm_backend_herdr_known_viewer_args() {  # <args>
+  local -a argv
+  read -r -a argv <<<"$1"
+  [ "${#argv[@]}" -ge 2 ] || return 1
+  [ "${argv[0]##*/}" = no-mistakes ] && [ "${argv[1]}" = attach ]
 }
 
 # fm_backend_herdr_pane_idle_shell_pid: print the shell pid of <pane-id> only

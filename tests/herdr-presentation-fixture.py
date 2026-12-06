@@ -42,9 +42,17 @@ with (root / 'mutex').open('w') as lock:
                 log.write(json.dumps({'event': 'pane-exited', 'pane_id': t['pane_id'], 'workspace_id': t['workspace_id']}) + '\n')
     tabs[:] = [t for t in tabs if t['target'] in targets]
     spaces[:] = [w for w in spaces if any(t['workspace_id'] == w['workspace_id'] for t in tabs)]
+    # Each row is one pane; a split adds a row to its tab.
+    def tab_rows(rows):
+        seen = {}
+        for t in rows:
+            seen.setdefault(t['tab_id'], t)
+        return list(seen.values())
+
     for w in spaces:
         rows = [t for t in tabs if t['workspace_id'] == w['workspace_id']]
-        w['tab_count'] = w['pane_count'] = len(rows)
+        w['tab_count'] = len(tab_rows(rows))
+        w['pane_count'] = len(rows)
         if w['active_tab_id'] not in [t['tab_id'] for t in rows]:
             w['active_tab_id'] = rows[0]['tab_id']
 
@@ -66,7 +74,7 @@ with (root / 'mutex').open('w') as lock:
     elif cmd == ('session', 'list'):
         emit({'sessions': [{'name': os.environ['HERDR_LAB_SESSION'], 'running': True, 'socket_path': str(root / 'fake.sock')}]})
     elif cmd == ('api', 'snapshot'):
-        emit({'result': {'snapshot': {'workspaces': spaces, 'tabs': tabs, 'panes': tabs}}})
+        emit({'result': {'snapshot': {'workspaces': spaces, 'tabs': tab_rows(tabs), 'panes': tabs}}})
     elif cmd == ('api', 'schema'):
         emit({'result': {'commands': []}})
     elif cmd == ('workspace', 'get'):
@@ -91,7 +99,18 @@ with (root / 'mutex').open('w') as lock:
         emit({'result': {'workspace': {'workspace_id': ws}, 'tab': {'tab_id': tid}, 'root_pane': {'pane_id': pid}}})
     elif cmd == ('tab', 'list') or cmd == ('pane', 'list'):
         rows = [t for t in tabs if t['workspace_id'] == value('--workspace')]
-        emit({'result': {'tabs' if cmd[0] == 'tab' else 'panes': rows}})
+        emit({'result': {'tabs': tab_rows(rows)} if cmd[0] == 'tab' else {'panes': rows}})
+    elif cmd == ('pane', 'split'):
+        row = next(t for t in tabs if t['pane_id'] == args[2])
+        n = state['next']
+        state['next'] += 1
+        pid = row['workspace_id'] + ':p' + str(n)
+        target = tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 'fixture', '-c', value('--cwd'), 'bash --noprofile --norc')
+        tabs.append({**row, 'pane_id': pid, 'target': target, 'focused': False})
+        tabs[-1].pop('agent', None)
+        emit({'result': {'pane': {'pane_id': pid, 'tab_id': row['tab_id'], 'workspace_id': row['workspace_id']}}})
+    elif cmd == ('pane', 'rename'):
+        emit({'result': {'renamed': True}})
     elif cmd == ('tab', 'get') or cmd == ('pane', 'get'):
         field = 'tab_id' if cmd[0] == 'tab' else 'pane_id'
         row = next((t.copy() for t in tabs if t[field] == args[2]), None)
