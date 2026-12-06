@@ -3188,6 +3188,28 @@ test_projection_label_builder_uses_corner_and_strips_owner_prefixes() {
   pass "herdr presentation labels: └ concise-task · p:<full-token> for primary and secondmate children"
 }
 
+test_projection_label_names_the_ticket_and_accepts_the_earlier_form() {
+  local token label
+  token='AbCdEfGhIjKlMnOpQrStUv'
+  label=$(bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_projection_workspace_label too-118-boards-reach-dia '"$token" "$ROOT")
+  assert_equals "└ TOO-118: boards reach dia · p:$token" "$label" "ticket task label"
+  label=$(bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_projection_workspace_label 2ndmate-fmdev-f2/lc-305-refund-off '"$token" "$ROOT")
+  assert_equals "└ LC-305: refund off · p:$token" "$label" "owner-prefixed ticket task label"
+  label=$(bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_projection_workspace_label tool-188 '"$token" "$ROOT")
+  assert_equals "└ TOOL-188 · p:$token" "$label" "bare ticket task label"
+  label=$(bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_projection_workspace_label fm-hibit-r1 '"$token" "$ROOT")
+  assert_equals "└ hibit-r1 · p:$token" "$label" "a task id without a ticket keeps its name"
+  bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_projection_label_matches "$1" too-118-boards-reach-dia "$2"' \
+    "$ROOT" "└ too-118-boards-reach-dia · p:$token" "$token" || fail "earlier task-id label was not accepted"
+  bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_projection_label_matches "$1" too-118-boards-reach-dia "$2"' \
+    "$ROOT" "└ TOO-118: boards reach dia · p:$token" "$token" || fail "ticket label was not accepted"
+  if bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_projection_label_matches "$1" too-118-boards-reach-dia "$2"' \
+    "$ROOT" "└ TOO-118: other · p:$token" "$token"; then
+    fail "a different label was accepted"
+  fi
+  pass "herdr presentation labels name the ticket and still accept a workspace's earlier task-id label"
+}
+
 # Presentation-order fixtures. A layout is a space-separated list of ids; the
 # fixture derives each label from its id: wF is firstmate, wA/wB are the alpha
 # and bravo second mates, u* is an unowned worker, any other w* id is a worker,
@@ -6704,6 +6726,7 @@ test_endpoint_confirmed_gone_gates_on_structured_presence
 test_kill_refuses_when_presentation_lock_is_unavailable
 test_projection_seeded_prune_refuses_active_tab
 test_projection_label_builder_uses_corner_and_strips_owner_prefixes
+test_projection_label_names_the_ticket_and_accepts_the_earlier_form
 test_presentation_arrange_sorts_the_whole_session_and_is_idempotent
 test_presentation_arrange_primary_workers_without_their_second_mate_stay_with_firstmate_work
 test_presentation_arrange_refuses_ambiguous_layouts_and_failures

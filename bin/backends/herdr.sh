@@ -626,7 +626,7 @@ fm_backend_herdr_projection_journal_field() {  # <journal> <key>
 # journal or a version 2 exact projection binding without sourcing shell code.
 # Version 2 sets FM_BACKEND_HERDR_JOURNAL_* globals for same-process callers.
 fm_backend_herdr_projection_journal_snapshot() {  # <journal> <task-id>
-  local journal=$1 id=$2 lines expected_label expected_task_label exact
+  local journal=$1 id=$2 lines expected_task_label exact
   FM_BACKEND_HERDR_JOURNAL_VERSION=""
   FM_BACKEND_HERDR_JOURNAL_TASK_ID=""
   FM_BACKEND_HERDR_JOURNAL_PROJECTION_ID=""
@@ -680,9 +680,9 @@ fm_backend_herdr_projection_journal_snapshot() {  # <journal> <task-id>
   [ -n "$FM_BACKEND_HERDR_JOURNAL_PARENT_LABEL" ] \
     && [ -n "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_LABEL" ] \
     && [ -n "$FM_BACKEND_HERDR_JOURNAL_TASK_LABEL" ] || return 1
-  expected_label=$(fm_backend_herdr_projection_workspace_label "$id" "$FM_BACKEND_HERDR_JOURNAL_PROJECTION_ID")
   expected_task_label="fm-$id"
-  [ "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_LABEL" = "$expected_label" ] \
+  fm_backend_herdr_projection_label_matches "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_LABEL" \
+    "$id" "$FM_BACKEND_HERDR_JOURNAL_PROJECTION_ID" \
     && [ "$FM_BACKEND_HERDR_JOURNAL_TASK_LABEL" = "$expected_task_label" ]
 }
 
@@ -790,12 +790,27 @@ fm_backend_herdr_projection_journal_rebind() {  # <journal> <task-id> <token> <h
   fm_backend_herdr_projection_journal_write_v2 "$@"
 }
 
-# fm_backend_herdr_projection_concise_task_label: strip redundant owner
-# prefixes from a task id used only in the presentation workspace label.
-# Removes firstmate/, 2ndmate-<id>/, and a presentation-level fm- owner
-# prefix when present. The ordinary task tab remains fm-<id> and is not
-# built by this helper.
+# fm_backend_herdr_projection_concise_task_label: the task as the captain reads
+# it in the presentation workspace label. Strips redundant owner prefixes
+# (firstmate/, 2ndmate-<id>/, and a presentation-level fm- owner prefix), then
+# shows a task id that starts with its ticket as "TICKET-ID: short name", so
+# too-118-boards-reach-dia reads "TOO-118: boards reach dia" and tool-188 reads
+# "TOOL-188"; any other id is shown as it is. A pure function of the task id,
+# because readers re-derive the label as identity evidence. The ordinary task
+# tab remains fm-<id> and is not built by this helper.
 fm_backend_herdr_projection_concise_task_label() {  # <task-id>
+  local task
+  task=$(fm_backend_herdr_projection_legacy_task_label "$1")
+  if [[ "$task" =~ ^([a-z][a-z0-9]{1,9})-([0-9]{1,6})(-(.+))?$ ]]; then
+    task=$(printf '%s-%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" | tr '[:lower:]' '[:upper:]')${BASH_REMATCH[4]:+": ${BASH_REMATCH[4]//-/ }"}
+  fi
+  printf '%s' "$task"
+}
+
+# The label before ticket naming: the task id with owner prefixes stripped.
+# Workspaces created before it still carry this form, so the readers that
+# re-derive a label accept it too (fm_backend_herdr_projection_label_matches).
+fm_backend_herdr_projection_legacy_task_label() {  # <task-id>
   local task=$1
   case "$task" in
     firstmate/*) task=${task#firstmate/} ;;
@@ -813,6 +828,13 @@ fm_backend_herdr_projection_concise_task_label() {  # <task-id>
 # Labels and tokens remain non-authoritative correlators only.
 fm_backend_herdr_projection_workspace_label() {  # <task-id> <projection-id>
   printf '└ %s · p:%s' "$(fm_backend_herdr_projection_concise_task_label "$1")" "$2"
+}
+
+# fm_backend_herdr_projection_label_matches: 0 when <label> is the workspace
+# label this task and token derive, in the current form or the legacy one.
+fm_backend_herdr_projection_label_matches() {  # <label> <task-id> <projection-id>
+  [ "$1" = "$(fm_backend_herdr_projection_workspace_label "$2" "$3")" ] \
+    || [ "$1" = "$(printf '└ %s · p:%s' "$(fm_backend_herdr_projection_legacy_task_label "$2")" "$3")" ]
 }
 
 # The one work-state label vocabulary. bin/fm-crew-state.sh's work_state_emoji

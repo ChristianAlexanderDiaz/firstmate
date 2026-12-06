@@ -265,6 +265,8 @@ Another parent with the same presentation label does not prevent publication or 
 For a verified Herdr launcher, the parent label is the observed label of its exact workspace, even when it differs from the home's `firstmate` or `2ndmate-<id>` label.
 An absent, empty, or non-string parent label, or one containing NUL, carriage return, or newline, cannot be bound exactly and uses the separate-workspace fallback.
 
+The workspace title reads `└ <task> · p:<token>`, where a task id that starts with its ticket shows as the ticket and a short name, such as `└ TOO-118: boards reach dia · p:<token>` for `too-118-boards-reach-dia`, and any other task id shows as it is.
+A workspace created before ticket names keeps its task-id title, and every reader that matches a title against its task accepts either form.
 The token is visible in the workspace title, because Herdr exposes no verified hidden persistent field.
 Neither token, title, nor journal authorizes send, capture, task ownership, Treehouse return, or general recovery.
 

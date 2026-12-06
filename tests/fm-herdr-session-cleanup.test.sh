@@ -253,6 +253,19 @@ fm_herdr_session_cleanup >/dev/null 2>&1
 [ "$(wc -l < "$CLOSE_LOG" | tr -d ' ')" = 1 ] || fail "repeat cleanup closed again"
 pass "successful cleanup is idempotent on repeat"
 
+ID=too-118-boards-reach-dia
+for TITLE in "└ TOO-118: boards reach dia · p:$TOKEN" "└ too-118-boards-reach-dia · p:$TOKEN"; do
+  reset_fixture
+  fm_herdr_session_cleanup >/dev/null 2>&1
+  [ ! -e "$FM_STATE_OVERRIDE/$ID.herdr-presentation" ] || fail "ticket task cleanup kept the journal for $TITLE"
+  [ "$(wc -l < "$CLOSE_LOG" | tr -d ' ')" = 1 ] || fail "ticket task cleanup did not close exactly once for $TITLE"
+done
+TITLE="└ TOO-119: boards reach dia · p:$TOKEN"
+reset_fixture; assert_preserved "another ticket's title"
+ID=task
+TITLE="└ task · p:$TOKEN"
+pass "a ticket task's projection cleans up under its ticket label and its earlier task-id label"
+
 reset_fixture; printf '%s\n' '└ malformed p:AbCdEfGhIjKlMnOpQrStUv' > "$FIXTURE_DIR/title"; assert_preserved "malformed title"
 reset_fixture; printf '%s\n' '└ missing-token' > "$FIXTURE_DIR/title"; assert_preserved "missing token"
 reset_fixture; printf 'version=1\ntask_id=%s\nprojection_id=short\n' "$ID" > "$FM_STATE_OVERRIDE/$ID.herdr-presentation"; assert_preserved "malformed journal"
