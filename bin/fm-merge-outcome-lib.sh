@@ -104,6 +104,7 @@ fm_merge_outcome_report() {  # <home> <state> <task-id> <pr-url> <origin> [autho
     destination=''
   fi
 
+  # shellcheck disable=SC2034 # The sourced fm-wake-lib.sh below reads this scoped STATE.
   STATE=$state
   # shellcheck source=bin/fm-wake-lib.sh
   . "$_FM_MERGE_OUTCOME_LIB_DIR/fm-wake-lib.sh"
