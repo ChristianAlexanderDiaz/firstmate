@@ -1705,6 +1705,37 @@ test_worker_wait_limit_unverified_backend() {
   pass 'worker waits: a backend without recovery-grade liveness is refused once, never exited'
 }
 
+test_worker_wait_limit_failed_resume_is_reported() {
+  local dir out rc record queue
+  dir=$(new_case limit-failed-resume)
+  worker_limits_fixture "$dir"
+  out=$(run_limits "$dir" exit) || fail "failed-resume observation: $out"
+  printf '96400\n' > "$dir/fake/clock"
+  out=$(run_limits "$dir" exit) || fail "failed-resume parking: $out"
+  record="$dir/home/state/t1.captain-wait"
+  queue="$dir/home/state/.wake-queue"
+  [ "$(jq -r .phase "$record")" = parked ] || fail "the wait was not parked: $out"
+  printf 'resolved [key=choice]: review complete\n' >> "$dir/home/state/t1.status"
+  # No saved conversation, and the fresh-relaunch fallback then refuses
+  # because the instructions are gone.
+  rm "$dir/home/data/t1/brief.md"
+  rc=0
+  out=$(run_limits "$dir" relaunch) || rc=$?
+  [ "$rc" != 0 ] || fail "a failed resume reported success: $out"
+  assert_contains "$out" 'has no instructions' 'the failed resume lost its cause'
+  [ "$(jq -r .phase "$record")" = failed ] || fail "the failed resume was not recorded: $(cat "$record")"
+  # The next check reports the failed resume for reconciliation, once, even
+  # though the parking was already reported, and never launches it again.
+  out=$(run_limits "$dir" relaunch) || fail "failed-resume check: $out"
+  assert_grep 'its 86400s bound' "$queue" 'parking was not reported'
+  assert_grep 'requires reconciliation (failed)' "$queue" "a failed resume after parking was silent: $(cat "$queue")"
+  out=$(run_limits "$dir" relaunch) || fail "failed-resume replay: $out"
+  [ "$(wc -l < "$queue" | tr -d ' ')" = 2 ] || fail "a worker-limit notice repeated: $(cat "$queue")"
+  [ "$(grep -c 'falling back to a fresh relaunch' "$dir/home/state/t1.status")" = 1 ] \
+    || fail 'a claimed resume was attempted again'
+  pass 'worker waits: a resume that fails after parking is reported once'
+}
+
 test_worker_turn_limit() {
   local dir variant out
   for variant in busy unknown settles board completed generation; do
@@ -1759,6 +1790,7 @@ test_worker_turn_limit() {
 
 test_worker_wait_limit
 test_worker_wait_limit_unverified_backend
+test_worker_wait_limit_failed_resume_is_reported
 test_worker_turn_limit
 [ "${1-}" != --limits ] || exit 0
 

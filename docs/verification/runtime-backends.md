@@ -290,15 +290,17 @@ Live Herdr behavior still requires a post-merge check in an authorized isolated 
 
 ## Worker parking and turn ceiling
 
-Verified on 2026-12-05 with GNU Bash 5.3.9 and inert lifecycle fixtures:
+Verified on 2026-12-06 with GNU Bash 5.3.9 and inert lifecycle fixtures:
 
 ```sh
 bash bin/fm-test-run.sh tests/fm-control.test.sh
 bash bin/fm-test-run.sh tests/fm-crew-state.test.sh
+bash bin/fm-test-run.sh tests/fm-control-relaunch.test.sh
 FM_TEST_ONLY=test_deliberate_captain_park_does_not_request_recovery bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
 FM_TEST_ONLY=test_worker_limits_watch_dispatch bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
 FM_TEST_ONLY=test_worker_limits_sampling_cadence bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
 FM_TEST_ONLY=test_parked_wait_due_surfaces_once bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
+FM_TEST_ONLY=test_closed_parked_wait_keeps_its_lifecycle bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
 FM_TEST_ONLY=test_deliberate_captain_park_escalates_unread_steer bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
 FM_TEST_ONLY=test_exited_wait_recovery bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
 FM_TEST_ONLY=test_release_frees_held_work bash bin/fm-test-run.sh tests/fm-captain-hold-lifecycle.test.sh
@@ -309,15 +311,19 @@ Observed output, among the suites' other passing lines:
 ```text
 ok - worker waits: 30m idle captain and 24h other bounds, unknown state interrupted first, busy waits deferred, replacement clock, active-run and board guards, resume and one notice
 ok - worker waits: a backend without recovery-grade liveness is refused once, never exited
+ok - worker waits: a resume that fails after parking is reported once
 ok - turn ceiling: exact boundary despite progress, interrupt then exit including settling adapters, unknown adapter, board exemption, completion/generation reset and once-only report
 ok - captain parking: 1800s boundary, preserved work, and busy/unknown/owner/generation/answer guards
 ok - captain parking rechecks decision and busy state immediately before exit submission
 ok - captain parking: resume first, explicit unavailable fallback, safe refusals and exactly-once answer
 ok - intentional wait and turn-ceiling exits remain visible without contaminating a replacement
+ok - intentional wait and turn-ceiling exits keep their reasons after the worker pane closes
+ok - Herdr parking: a resolved wait resumes its parked worker after its pane closed, whether the address is gone or reused
 ok - deliberate captain parking suppresses exited-wait recovery; failures use its existing marker
 ok - watcher enforces limits for unarmed active workers and reports intentional stops once
 ok - watcher checks idle workers every probe and busy or unarmed workers on the slower limit cadence
 ok - a parked wait surfaces its declared clearing time once, only when it passes after parking
+ok - a parked wait behind a closed pane keeps its answer check and once-only notices without pane recovery
 ok - deliberate captain park escalates an unread instruction
 ok - exited gate, pause and unfinished work repeat recovery alerts until relaunch
 ok - release frees held work with the captain's words recorded and the body preserved
@@ -325,7 +331,8 @@ ok - release frees held work with the captain's words recorded and the body pres
 
 The control cases drive the executable against a stub backend CLI, a controlled clock, and disposable task records; answer-delivery cases replace the lifecycle functions with inert recorders.
 The ceiling cases include a stub interrupt that ends the turn, so the ceiling's own interrupt cannot refuse its exit.
-The crew-state case reads disposable records through a stub Herdr CLI.
+The crew-state cases read disposable records through a stub Herdr CLI, including a closed pane whose address is gone or holds another task's worker.
+The Herdr parking case drives the executable through a stub Herdr CLI from a closed, parked presentation to a fresh tab, and checks that a reused address receives no input.
 The hold lifecycle case checks the exact retained answer identity, including refusal after a re-hold or a later answer.
 The watcher cases use disposable records and stubbed control, tmux, Herdr, and no-mistakes commands.
 They prove parking, ceiling, and recovery integration, not live vendor classification or live lifecycle behavior.

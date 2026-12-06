@@ -1529,7 +1529,11 @@ if [ "$KIND" != secondmate ] && [ -n "$BACKEND_TARGET" ]; then
       parked|stopped) ;;
       *) continue ;;
     esac
-    [ "$(fm_backend_agent_state "$TASK_BACKEND" "$BACKEND_TARGET")" = dead ] || continue
+    # A closed presentation already proved the exit and the pane's removal; its
+    # retained address may since hold another task's worker.
+    if [ "$(meta_value presentation)" != closed ]; then
+      [ "$(fm_backend_agent_state "$TASK_BACKEND" "$BACKEND_TARGET")" = dead ] || continue
+    fi
     if [ "$limit_journal" = "$STATE/$ID.captain-wait" ]; then
       LOG_STATE=$(map_log_state "$LOG_LINE")
       case "$LOG_STATE" in

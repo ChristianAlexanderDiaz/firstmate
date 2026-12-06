@@ -7568,6 +7568,54 @@ test_parked_wait_due_surfaces_once() {
   pass 'a parked wait surfaces its declared clearing time once, only when it passes after parking'
 }
 
+test_closed_parked_wait_keeps_its_lifecycle() {
+  local dir pid meta line
+  dir=$(exited_wait_fixture closed-parked-wait)
+  meta=$(cat "$dir/state/parked.meta")
+  line='paused [key=vendor]: waiting for the vendor until 2020-01-01T00:00Z'
+  printf '%s\n' "$line" > "$dir/state/parked.status"
+  prime_status_seen "$dir/state" "$dir/state/parked.status"
+  jq -n --arg meta "$meta" --arg line "$line" \
+    '{phase:"parked",meta:$meta,gen:"old-incarnation",parked_at:1577836799,decision:{type:"status",identity:$line,key:"vendor",position:1}}' \
+    > "$dir/state/parked.captain-wait"
+  # The waiting-worker cleanup closed the parked worker's pane, so pane triage
+  # no longer lists it. The control plane still owns its answer and notices.
+  printf 'presentation=closed\npresentation_closed_at=1\n' >> "$dir/state/parked.meta"
+  cat > "$dir/fakebin/control" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_WAIT_LAB/control-calls"
+[ ! -f "$FM_WAIT_LAB/limit-fired" ] || exit 0
+. "$FM_LIMIT_TEST_ROOT/bin/fm-wake-lib.sh"
+fm_wake_append check worker-limit-parked 'check: worker limit parked: wait parked at its 86400s bound'
+touch "$FM_WAIT_LAB/limit-fired"
+STUB
+  chmod +x "$dir/fakebin/control"
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'closed parked worker notice was not delivered'; }
+  assert_grep 'parked relaunch --worker-limits' "$dir/control-calls" 'closed parked worker was not checked for its answer'
+  assert_grep 'check: worker limit parked' "$dir/watch.out" 'closed parked notice did not wake supervisor'
+  [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'closed parked notice duplicated'
+  ack_stopped_cycle "$dir/state" || fail 'could not acknowledge the closed parked notice'
+  # Its declared clearing time passed after parking: surfaced once, by task.
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'closed parked clearing time was not surfaced'; }
+  assert_grep 'check: parked wait due parked' "$dir/watch.out" 'closed parked clearing time lacked its reason'
+  [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'closed parked clearing time was queued twice'
+  ack_stopped_cycle "$dir/state" || fail 'could not acknowledge the closed parked clearing time'
+  : > "$dir/control-calls"
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "closed parked worker woke again: $(cat "$dir/watch.out")"; }
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "closed parked worker woke again: $(cat "$dir/watch.out")"; }
+  reap "$pid"
+  [ ! -s "$dir/state/.wake-queue" ] || fail 'closed parked worker notices repeated'
+  assert_grep 'parked relaunch --worker-limits' "$dir/control-calls" 'closed parked worker lost its answer check'
+  assert_no_grep 'agent-recovery' "$dir/watch.out" 'closed parked worker received pane recovery'
+  pass 'a parked wait behind a closed pane keeps its answer check and once-only notices without pane recovery'
+}
+
 test_deliberate_captain_park_escalates_unread_steer() {
   local dir pid rec meta
   dir=$(exited_wait_fixture deliberate-park-steer)
@@ -7899,6 +7947,7 @@ test_deliberate_captain_park_does_not_request_recovery
 test_worker_limits_watch_dispatch
 test_worker_limits_sampling_cadence
 test_parked_wait_due_surfaces_once
+test_closed_parked_wait_keeps_its_lifecycle
 test_deliberate_captain_park_escalates_unread_steer
 test_exited_wait_snapshot_identity
 test_exited_wait_recovery

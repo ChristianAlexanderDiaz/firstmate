@@ -24,8 +24,8 @@
 # declared wait parks after 24h and an overlong turn is interrupted and exited
 # (default 24h). bin/fm-captain-wait-lib.sh owns eligibility, journals and
 # answer binding for both. Neither supplies a decision on a worker's behalf,
-# parks a provably busy worker for a wait, or closes a board author, and every
-# worker-limit exit or refusal is reported once.
+# parks a provably busy worker for a wait, or closes a board author, and each
+# worker-limit exit, refusal or needed reconciliation is reported once.
 #
 # --finished is the presentation sweep's stop for a finished worker. Under the
 # control lock it rechecks bin/fm-presentation-close.sh --finished-eligible

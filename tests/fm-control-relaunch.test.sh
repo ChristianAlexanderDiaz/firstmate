@@ -2728,6 +2728,70 @@ test_herdr_stale_or_unrelated_records_keep_the_owner_controllable() {
   pass 'Herdr collision: unrelated, closed, and disproven records keep the proven owner controllable'
 }
 
+# A wait parked by the worker limits outlives its closed presentation. Once the
+# recorded wait is resolved, the parked worker resumes in a fresh tab whether
+# its old pane is gone or Herdr has handed that address to another task's live
+# worker, which receives no input.
+test_herdr_parked_wait_resumes_after_its_presentation_closed() {
+  local dir mode id survivor out rc line journal log
+  for mode in gone reused; do
+    id="parked-$mode"
+    survivor='%none'
+    [ "$mode" != reused ] || survivor='%7'
+    herdr_case_or_skip "$id" "$id" fmlab "$survivor" || {
+      echo "skip - herdr parking needs jq"
+      return 0
+    }
+    dir=$HERDR_CASE_DIR
+    rm -f "$dir/fake/herdr-stopped"
+    if [ "$mode" = reused ]; then
+      # Another task's live worker now holds the address under its own tab
+      # label; the tab this task opens next carries this task's label.
+      printf '%s' occupant > "$dir/fake/task-id"
+      : > "$dir/fake/herdr-agent-live"
+      mv "$dir/fakebin/herdr" "$dir/fakebin/herdr-stub"
+      cat > "$dir/fakebin/herdr" <<SH
+#!/usr/bin/env bash
+[ "\${1:-} \${2:-}" != 'tab create' ] || printf '%s' '$id' > "\$FM_FAKE_DIR/task-id"
+exec '$dir/fakebin/herdr-stub' "\$@"
+SH
+      chmod +x "$dir/fakebin/herdr"
+    fi
+    line='paused [key=vendor] [at=1000]: waiting for the vendor'
+    printf '%s\n' "$line" > "$dir/home/state/$id.status"
+    journal="$dir/home/state/$id.captain-wait"
+    jq -n --arg meta "$(cat "$dir/home/state/$id.meta")" --arg line "$line" \
+      '{phase:"parked",meta:$meta,gen:"launch-one",since:1000,wait_since:1000,parked_at:1000,limit:86400,decision:{type:"status",identity:$line,key:"vendor",position:1},status:$line,notice_event:"parked"}' \
+      > "$journal"
+    printf 'presentation=closed\npresentation_closed_at=1001\n' >> "$dir/home/state/$id.meta"
+    : > "$dir/fake/herdr-log"
+    rc=0
+    out=$(run_control "$dir" "$id" relaunch --worker-limits) || rc=$?
+    expect_code 0 "$rc" "an unanswered parked wait must stay parked ($mode)"$'\n'"$out"
+    [ "$(jq -r .phase "$journal")" = parked ] \
+      || fail "the closed presentation failed the parked wait ($mode): $(cat "$journal")"
+    assert_not_contains "$(cat "$dir/fake/herdr-log")" 'tab create' "an unanswered wait must not launch ($mode)"
+    printf 'resolved [key=vendor] [at=1002]: the vendor replied\n' >> "$dir/home/state/$id.status"
+    : > "$dir/fake/herdr-log"
+    rc=0
+    out=$(run_control "$dir" "$id" relaunch --worker-limits) || rc=$?
+    log=$(cat "$dir/fake/herdr-log")
+    expect_code 0 "$rc" "the resolved wait must resume its parked worker ($mode)"$'\n'"$out"$'\n'"$log"
+    [ "$(jq -r .phase "$journal")" = complete ] \
+      || fail "the resumed wait did not complete ($mode): $(cat "$journal") $(cat "$dir/home/state/.wake-queue" 2>/dev/null)"
+    [ "$(meta_field "$dir" "$id" herdr_pane_id)" = '%9' ] \
+      || fail "the resumed worker did not open a fresh tab ($mode)"
+    [ -z "$(meta_field "$dir" "$id" presentation)" ] \
+      || fail "the replacement kept the closed presentation marker ($mode)"
+    assert_grep 'the vendor replied' "$dir/home/data/$id/brief.md" \
+      "the recorded answer must reach the resumed worker ($mode)"
+    assert_present "$dir/fake/launched-command" "the resumed worker was not launched ($mode)"
+    assert_not_contains "$log" 'pane send-text %7' "the old address must receive no input ($mode)"
+    assert_not_contains "$log" 'pane send-keys %7' "the old address must receive no keys ($mode)"
+  done
+  pass 'Herdr parking: a resolved wait resumes its parked worker after its pane closed, whether the address is gone or reused'
+}
+
 test_herdr_relaunch_resumes_only_the_registered_pi_session() {
   local dir out rc=0 command registered
   # Both loop iterations relaunch with --harness pi, which fm-spawn.sh resolves
@@ -3371,6 +3435,7 @@ test_reclaim_refuses_an_unreadable_endpoint
 test_herdr_conflicting_records_never_authorize_endpoint_reuse
 test_herdr_unproven_endpoint_owner_still_refuses
 test_herdr_stale_or_unrelated_records_keep_the_owner_controllable
+test_herdr_parked_wait_resumes_after_its_presentation_closed
 test_herdr_relaunch_resumes_only_the_registered_pi_session
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server
 test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server

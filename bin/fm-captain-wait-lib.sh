@@ -31,22 +31,24 @@
 # turn source this is a conservative no-completion observation, not proof of
 # busy state. The ceiling interrupts the turn, then exits via fm-control; it
 # never kills a process.
-# One durable check reports each exit and refusal, including board exemptions;
-# interrupted actions are reconciled instead of blindly repeated. Wait answers
-# must resolve the same occurrence; an `until` date alone is never an answer.
+# One durable check reports each exit, refusal and needed reconciliation,
+# including board exemptions; interrupted actions are reconciled instead of
+# blindly repeated. Wait answers must resolve the same occurrence; an `until`
+# date alone is never an answer.
 # shellcheck disable=SC2153
 
 fm_captain_wait_meta() {  # <meta>
   sed -e '/^busy_gen=/d' -e '/^presentation=/d' -e '/^presentation_closed_at=/d' "$1"
 }
 
-# A parked worker is stopped when its agent is dead, or when its endpoint is
-# missing because the waiting-worker presentation was deliberately closed;
-# resume and relaunch prove that absence again before launching.
+# A parked worker is stopped when its agent is dead, or when the waiting-worker
+# presentation was deliberately closed and its endpoint is now missing or a
+# reused Herdr address; resume and relaunch prove that absence again before
+# launching, and never send input to the address's new occupant.
 fm_captain_wait_stopped() {
   case "$(agent_state)" in
     dead) return 0 ;;
-    missing) [ "$(fm_meta_get "$META" presentation)" = closed ] ;;
+    missing|reused) [ "$(fm_meta_get "$META" presentation)" = closed ] ;;
     *) return 1 ;;
   esac
 }
@@ -345,12 +347,14 @@ $answer"
 }
 
 # Report under the queue lock so a drain cannot consume a notice before its
-# journal says it was delivered. No status event is appended: that would replace
-# the declaration being preserved for the answer fold.
-fm_worker_limits_report() { # <journal> <message>
-  local record=$1 message=$2 json rc=0
-  [ "$(jq -r '.notice_sent // false' "$record")" != true ] || return 0
-  json=$(jq --arg message "$message" '.notice=$message | .notice_sent=true' "$record") || return 1
+# journal says it was delivered. A journal reports each kind of event once
+# (parked, refused, reconcile, ceiling), so a parked wait whose resume later
+# fails still says so. No status event is appended: that would replace the
+# declaration being preserved for the answer fold.
+fm_worker_limits_report() { # <journal> <event> <message>
+  local record=$1 event=$2 message=$3 json rc=0
+  [ "$(jq -r '.notice_event // empty' "$record")" != "$event" ] || return 0
+  json=$(jq --arg event "$event" --arg message "$message" '.notice=$message | .notice_event=$event' "$record") || return 1
   fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" "$STATE" || return 1
   fm_wake_append_locked check "worker-limit-$ID" "check: worker limit $ID: $message" \
     && fm_captain_wait_save "$record" "$json" || rc=$?
@@ -386,7 +390,11 @@ fm_worker_limits_control() {
   local now limit identity phase json since busy output rc=0 decision
   case "$KIND" in ship|scout) ;; *) return 0 ;; esac
   # Captain parking and the longer wait bound share one journal and answer path.
-  output=$(fm_captain_wait_control 2>&1) || rc=$?
+  # It runs in this process, never a command substitution: fm-spawn accepts a
+  # resume's relaunch only from the control lock's holder as its direct parent.
+  # A step that dies is marked failed by fm-control's exit handler, and the next
+  # check reports it.
+  fm_captain_wait_control || rc=$?
   phase=$(jq -r '.phase // empty' "$park" 2>/dev/null) || phase=
   if [ "$rc" != 0 ]; then
     case "$phase" in
@@ -396,13 +404,13 @@ fm_worker_limits_control() {
   if fm_captain_wait_matches "$park" "$META" "$ID"; then
     case "$phase" in
       parked|stopping)
-        fm_worker_limits_report "$park" "wait parked at its $(jq -r '.limit // 1800' "$park")s bound; task, local copy and listener records preserved; resumes when the recorded wait is resolved"
+        fm_worker_limits_report "$park" parked "wait parked at its $(jq -r '.limit // 1800' "$park")s bound; task, local copy and listener records preserved; resumes when the recorded wait is resolved"
         return ;;
       refused)
-        fm_worker_limits_report "$park" "$(jq -r .notice "$park")"
+        fm_worker_limits_report "$park" refused "$(jq -r .notice "$park")"
         return ;;
       failed|launching)
-        fm_worker_limits_report "$park" "wait lifecycle requires reconciliation ($phase): $output"
+        fm_worker_limits_report "$park" reconcile "wait lifecycle requires reconciliation ($phase); reconcile $park before retrying"
         return ;;
     esac
   fi
@@ -415,7 +423,7 @@ fm_worker_limits_control() {
   if fm_captain_wait_matches "$record" "$META" "$ID"; then
     case "$phase" in
       stopped|refused|stopping)
-        fm_worker_limits_report "$record" "$(jq -r '.notice // "turn ceiling action interrupted; reconcile before retrying"' "$record")"
+        fm_worker_limits_report "$record" ceiling "$(jq -r '.notice // "turn ceiling action interrupted; reconcile before retrying"' "$record")"
         # A new completion can re-arm a board exemption or a refused action.
         [ "$phase" != stopped ] && [ "$(jq -r .identity "$record")" != "$identity" ] || return 0
         ;;
@@ -460,7 +468,7 @@ fm_worker_limits_control() {
       && decision=$(fm_captain_wait_decision "$ID") \
       && [ "$decision" = "$(jq -c .decision "$park")" ]; then
       fm_captain_wait_park "$park" || return 1
-      json=$(jq '.notice_sent=true' "$park") || return 1
+      json=$(jq '.notice_event="parked"' "$park") || return 1
       fm_captain_wait_save "$park" "$json" || return 1
     fi
   else
@@ -469,5 +477,5 @@ fm_worker_limits_control() {
   fi
   json=$(jq --arg phase "$phase" --arg notice "$output" '.phase=$phase | .notice=$notice' "$record") || return 1
   fm_captain_wait_save "$record" "$json" || return 1
-  fm_worker_limits_report "$record" "$output"
+  fm_worker_limits_report "$record" ceiling "$output"
 }

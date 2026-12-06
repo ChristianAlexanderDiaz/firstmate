@@ -765,6 +765,7 @@ Stopping a worker with `fm-control.sh exit` closes its pane the same way and lea
 A read-only viewer left beside the worker in its tab, such as the live no-mistakes view, closes with it, as does a pane holding only an idle shell; the viewer is recognized by its own command line, never by its pane title.
 Live agents, secondmates, other tabs, any other pane process, open boards it authored, and uncertain ownership or process reads prevent closure.
 The task's decision or PR remains visible in fleet reporting, while its intentionally absent pane no longer produces recovery alarms, and a closed pane keeps its PR merge watch running.
+A worker parked by the [worker time limits](agent-control.md#worker-time-limits) still resumes automatically once its recorded wait is resolved.
 Use `fm-control.sh resume` to reopen a stopped worker's saved conversation, or the normal `fm-control.sh relaunch` with a progress note, to continue in a new workspace from the same local copy.
 If Herdr has recycled its old address for another task, relaunch creates a fresh workspace and leaves the new owner untouched.
 An ambiguous live binding refuses every control action, relaunch included, and so does another task's record still naming the same pane unless that pane's process is proven to run in the requested task's own local copy.

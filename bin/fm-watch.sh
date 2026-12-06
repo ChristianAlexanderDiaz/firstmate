@@ -30,7 +30,9 @@
 # Parking lifecycle and idle workers are checked on every probe; busy, unknown
 # and unarmed workers at most every FM_WORKER_LIMIT_CHECK_SECS (default 600),
 # because only day-long bounds apply to them. A parked wait whose declared
-# clearing time passes after parking surfaces once.
+# clearing time passes after parking surfaces once. A parked worker whose
+# presentation was closed leaves pane triage but keeps that lifecycle check and
+# notice on a cadence keyed by its task (closed_parked_check).
 # Printed reason lines:
 #   signal: <file>...      status/turn-end signals, surfaced when a listed status
 #                          span has a captain-relevant event OR a no-verb signal lacks
@@ -112,6 +114,13 @@
 #                          steering-inbox recovery; bin/fm-task-inbox-lib.sh owns
 #                          delivery-attempt, busy-deferral, and unavailable-endpoint policy
 #   check: <script>: <out> authenticated check output, always actionable
+#   check: worker limit <task>
+#                          a worker-limit exit, refusal or needed
+#                          reconciliation, each queued once by
+#                          bin/fm-captain-wait-lib.sh
+#   check: parked wait due <task>: ...
+#                          a parked wait's declared clearing time passed after
+#                          parking; surfaced once per parking
 #   check: process-event result captured: <keys>
 #                          a durably captured process-to-event result is queued
 #                          and has not been surfaced yet; reported once per
@@ -561,20 +570,59 @@ window_key() {  # <window>
 # A parked worker cannot recheck the clearing time its wait declared, so surface
 # that time once, as the live pane path would, without resuming the worker.
 # Only a time after parking qualifies: the live path already rechecked earlier.
-parked_wait_due() {  # <window> <task> <journal> <marker>
-  local win=$1 task=$2 park=$3 marker=$4 line until parked identity reason
+# The notice and its marker are keyed by task, not by the retained endpoint
+# address, which Herdr can hand to another task once the pane closes.
+parked_wait_due() {  # <task> <journal>
+  local task=$1 park=$2 marker="$STATE/.parked-due-$1" line until parked identity reason
   [ "$(jq -r '.decision.type' "$park")" = status ] || return 0
   line=$(jq -r '.decision.identity' "$park")
   until=$(status_paused_until "$line") || return 0
   parked=$(jq -r '.parked_at // 0' "$park")
   case "$parked" in ''|*[!0-9]*) parked=0 ;; esac
   [ "$until" -gt "$parked" ] && [ "$(date +%s)" -ge "$until" ] || return 0
-  identity="parked-due $line"
+  identity="$parked $line"
   [ "$(cat "$marker" 2>/dev/null || true)" != "$identity" ] || return 0
-  reason="stale: $win (parked wait due: task $task declared that its wait clears by now; confirm it cleared, then record the resolution to resume the parked worker)"
-  fm_wake_append stale "$win" "$reason" || exit 1
+  reason="check: parked wait due $task: task $task declared that its wait clears by now; confirm it cleared, then record the resolution to resume the parked worker"
+  fm_wake_append check "parked-due-$task" "$reason" || exit 1
   printf '%s' "$identity" > "$marker"
   wake "$reason"
+}
+
+# recorded_windows leaves closed presentations out, but a wait parked behind one
+# still needs the control plane: its recorded answer resumes the worker, a
+# lifecycle failure is reported once, and its declared clearing time passing
+# after parking surfaces once. Pane recovery stays off for the absent pane. One
+# grep per poll finds closed records; each one with a parking journal, current
+# or retired, is read at most once per exited-worker cadence.
+closed_parked_check() {
+  local meta task park output probe
+  while IFS= read -r meta; do
+    [ -n "$meta" ] || continue
+    task=${meta##*/}
+    task=${task%.meta}
+    park="$STATE/$task.captain-wait"
+    [ -f "$park" ] || continue
+    probe="$STATE/.parked-closed-probed-$task"
+    [ "$(age_of "$probe")" -ge "$WAIT_AGENT_CHECK_SECS" ] || continue
+    : > "$probe"
+    [ "$(fm_meta_get "$meta" presentation)" = closed ] || continue
+    case "$(fm_meta_get "$meta" kind)" in ship|scout) ;; *) continue ;; esac
+    fm_captain_wait_matches "$park" "$meta" "$task" || continue
+    case "$(jq -r '.phase // empty' "$park" 2>/dev/null)" in
+      stopping|parked|launching|failed) ;;
+      *) continue ;;
+    esac
+    if ! output=$("${FM_CONTROL_BIN:-$SCRIPT_DIR/fm-control.sh}" "$task" relaunch --worker-limits 2>&1); then
+      triage_log "worker limit lifecycle refused for $task; retained records for recovery: $output"
+    fi
+    if fm_wake_queued_keys check | grep -qxF "worker-limit-$task"; then
+      wake "check: worker limit $task"
+    fi
+    if fm_captain_wait_matches "$park" "$meta" "$task" \
+      && [ "$(jq -r '.phase // empty' "$park" 2>/dev/null)" = parked ]; then
+      parked_wait_due "$task" "$park"
+    fi
+  done < <(grep -lx 'presentation=closed' "$STATE"/*.meta 2>/dev/null || true)
 }
 
 # Independent of display churn and pause absorption. Probe liveness before
@@ -625,8 +673,8 @@ exited_wait_check() {  # <window> <task> <kind>
       if ! output=$("${FM_CONTROL_BIN:-$SCRIPT_DIR/fm-control.sh}" "$task" "$verb" --worker-limits 2>&1); then
         triage_log "worker limit lifecycle refused for $task; retained records for recovery: $output"
       fi
-      # The control journal queues each exit and refusal once. Deliver that row
-      # even when deliberate parking absorbs staleness.
+      # The control journal queues each exit, refusal and needed reconciliation
+      # once. Deliver that row even when deliberate parking absorbs staleness.
       if fm_wake_queued_keys check | grep -qxF "worker-limit-$task"; then
         wake "check: worker limit $task"
       fi
@@ -635,7 +683,7 @@ exited_wait_check() {  # <window> <task> <kind>
     if fm_captain_wait_matches "$park" "$STATE/$task.meta" "$task"; then
       case "$phase" in
         parked)
-          parked_wait_due "$win" "$task" "$park" "$marker"
+          parked_wait_due "$task" "$park"
           return 0
           ;;
         stopping) return 0 ;;
@@ -3978,6 +4026,7 @@ EOF
       fi
     fi
   done < <(recorded_windows)
+  closed_parked_check
 
   # Heartbeat: the watcher runs a cheap fleet-scan at a regular cadence no matter
   # what. Time-based via .last-heartbeat mtime; interval doubles per consecutive

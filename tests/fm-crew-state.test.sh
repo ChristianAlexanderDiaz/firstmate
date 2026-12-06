@@ -3159,6 +3159,43 @@ test_intentionally_stopped_worker_state() {
   pass 'intentional wait and turn-ceiling exits remain visible without contaminating a replacement'
 }
 
+test_intentionally_stopped_worker_state_after_presentation_close() {
+  reset_fakes
+  local d out meta phase file expected line stop occupant
+  d=$(new_case intentionally-stopped-closed)
+  make_repo_on_branch "$d/wt" fm/limited
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/limited.meta" "window=lab:w1:p2" "backend=herdr" \
+    "worktree=$d/wt" "kind=scout" "spawn_gen=launch-one"
+  meta=$(cat "$d/state/limited.meta")
+  # The waiting-worker cleanup closed the stopped worker's pane. Its retained
+  # address is then gone, or already holds another task's live worker.
+  printf 'presentation=closed\npresentation_closed_at=1\n' >> "$d/state/limited.meta"
+  for occupant in gone live; do
+    FM_FAKE_HERDR_MISSING=0
+    [ "$occupant" != gone ] || FM_FAKE_HERDR_MISSING=1
+    for stop in 'parked|paused [key=vendor]: waiting for the vendor|paused' \
+      'stopped|working: earlier activity|blocked'; do
+      IFS='|' read -r phase line expected <<< "$stop"
+      printf '%s\n' "$line" > "$d/state/limited.status"
+      file=captain-wait
+      [ "$phase" = parked ] || file=turn-limit
+      jq -n --arg meta "$meta" --arg phase "$phase" \
+        '{phase:$phase,meta:$meta,gen:"launch-one"}' > "$d/state/limited.$file"
+      out=$(run_crew_state "$d" limited)
+      assert_contains "$out" "state: $expected" "closed presentation lost its intentional stop ($occupant)"
+      assert_contains "$out" 'presentation: closed' "closed presentation was not reported ($occupant)"
+      if [ "$phase" = parked ]; then
+        assert_contains "$out" 'worker exited while waiting' "closed parked wait lost its resume reason ($occupant)"
+      else
+        assert_contains "$out" 'turn ceiling reached' "closed ceiling stop lost its reason ($occupant)"
+      fi
+      rm "$d/state/limited.$file"
+    done
+  done
+  pass 'intentional wait and turn-ceiling exits keep their reasons after the worker pane closes'
+}
+
 test_gone_window_in_live_session_ignores_stale_status_log() {
   reset_fakes
   local d; d=$(new_case gone-window-live-session)
@@ -5838,6 +5875,7 @@ test_no_run_idle_pane_custom_paused_verb
 test_no_run_idle_secondmate_resolved_event_not_state
 test_dead_window_ignores_stale_status_log
 test_intentionally_stopped_worker_state
+test_intentionally_stopped_worker_state_after_presentation_close
 test_gone_window_in_live_session_ignores_stale_status_log
 test_no_run_tmux_unreadable_reads_unreachable_not_gone
 test_dead_window_still_reports_terminal_run_step

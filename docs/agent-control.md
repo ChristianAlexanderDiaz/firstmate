@@ -69,8 +69,9 @@ A wait's 24 hours start when supervision first sees it in the current launch; tu
 A worker that is provably busy is never parked for its wait; the turn limit owns a long busy turn, and it interrupts that turn before exiting the worker.
 The existing one-hour inactivity warning remains separate: model progress can defer that warning but cannot extend the turn ceiling.
 The control plane preserves the task, local copy, pending answer, and listener records; a matching recorded resolution resumes a parked wait through the saved-conversation path below.
+That resume, and the stop's reason in current state, survive the waiting-worker cleanup closing the parked worker's pane, even after Herdr hands its old address to another task.
 A date for checking a wait does not prove that its dependency has cleared; when that date passes while the worker is parked, supervision notifies once instead.
-Each exit or refusal produces one durable notification, including an unsupported backend or an open board that prevents an exit.
+Each exit, refusal, or resume that needs reconciliation produces one durable notification, including an unsupported backend or an open board that prevents an exit.
 An open board author remains resident until its board finishes; the existing machine-pressure exception remains the only way to exit that author early.
 An active validation run prevents parking, while a ceiling on its worker's own turn still applies.
 Without a verified semantic turn source, supervision bounds the observed interval without a completed turn instead of claiming the worker is busy.
