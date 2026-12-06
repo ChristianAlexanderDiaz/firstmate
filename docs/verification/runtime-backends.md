@@ -2532,6 +2532,30 @@ Non-Herdr backends return before any viewer mutation.
 Task teardown cleanup of a recorded viewer, including one beside a chat pane from before a relaunch, is covered through the real `bin/fm-teardown.sh` by `test_herdr_flat_teardown_closes_recorded_viewer` in `tests/fm-teardown.test.sh`; this record does not include an observed run of that case.
 Live Herdr lifecycle verification was unavailable on this host because the lab helper could not establish its required running-default-session tripwire; this record makes no live-backend claim for the new pane behavior.
 
+### Viewer beside a stopped worker
+
+Verified on 2026-12-06 on macOS 27.0 (Darwin 27.0.0) with Herdr 0.9.3, no-mistakes custom-v1.102.0-138-g0cd4ec56, GNU Bash 5.3.9, jq 1.8.2, and Perl 5.34.1, in a guarded named lab session:
+
+```sh
+FM_PRESENTATION_LAB_SESSION=$(bin/fm-herdr-lab.sh name tool-213) bash tests/fm-presentation-close-e2e.test.sh
+```
+
+Observed output, for the cases that cover a pane beside the worker:
+
+```text
+ok - a stopped worker whose tab also holds a no-mistakes viewer loses the whole tab
+ok - a stopped worker whose tab also runs an unknown process keeps its tab
+ok - a live worker keeps its tab even beside a viewer
+ok - a finished worker beside a no-mistakes viewer is stopped after its grace period and its whole tab closes
+ok - a worker that finished inside its grace period keeps its tab and agent
+```
+
+Every other case in that run also reported `ok`, and the run exited 0 with the default session unchanged.
+`FM_PRESENTATION_STUB=1` runs the same cases against the recording CLI, and `test_viewer_tree_accepts_only_a_real_no_mistakes_viewer` in `tests/fm-backend-herdr.test.sh` pins the process proof with real processes.
+Those cases use a Perl stand-in whose command line reads `no-mistakes attach --run R1`.
+In the same lab, a real `no-mistakes attach --run <id>` view opened in a split pane read `no-mistakes attach --run <id>` from `ps -o args=`, stayed open with no child process, and was a direct child of the pane's shell; its kernel name was the installed executable's truncated name, so the proof reads the command line rather than the kernel name.
+Re-run the lab command after a no-mistakes upgrade that could change how `attach` runs.
+
 ### Secondmate retirement record guard
 
 Verified on 2026-10-20 on macOS arm64 with Herdr 0.9.3, protocol 22.

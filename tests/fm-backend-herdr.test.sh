@@ -789,6 +789,77 @@ test_registered_agent_with_an_empty_foreground_over_a_real_shell_settles_via_des
   pass "herdr stale registration: an empty foreground list over a real shell is not unreadable, it settles via the descendant walk"
 }
 
+# --- read-only viewer beside a worker (TOOL-213) ----------------------------
+#
+# A pane beside an exited worker may hold the live no-mistakes view. The
+# shell-tree proof accepts it only in "viewers" mode and only by its own real
+# command line; each case builds a real shell with a real child process.
+
+viewer_tree_case() {  # <dir-suffix> <perl-body> <argv1> [viewers]: prints accepted or refused
+  local dir="$TMP_ROOT/viewer-tree-$1" shell_pid child out=refused n
+  mkdir -p "$dir"
+  printf '%s\n' "$2" > "$dir/$3"
+  # The subshell forks and execs, so the shell waits on a child whose command
+  # line reads "no-mistakes <argv1> --run R1" while its kernel name is perl.
+  (cd "$dir" && exec bash -c "(exec -a no-mistakes perl $3 --run R1); :") &
+  shell_pid=$!
+  for n in $(seq 1 50); do
+    child=$(ps -axo pid=,ppid=,args= | awk -v p="$shell_pid" '$2 == p && $3 == "no-mistakes" { print $1 }')
+    [ -z "$child" ] || break
+    sleep 0.1
+  done
+  [ -n "$child" ] || { kill "$shell_pid" 2>/dev/null; fail "viewer stand-in did not start ($1)"; }
+  if FM_TEST_SHELL_PID=$shell_pid bash -c '. "$0/bin/backends/herdr.sh"
+    fm_backend_herdr_cli() {
+      printf "{\"result\":{\"process_info\":{\"pane_id\":\"w1:p3\",\"shell_pid\":%s}}}\n" "$FM_TEST_SHELL_PID"
+    }
+    fm_backend_herdr_pane_shell_tree fmtest w1:p3 "$1"' "$ROOT" "${4:-}"; then
+    out=accepted
+  fi
+  pkill -P "$child" 2>/dev/null || true
+  kill "$child" "$shell_pid" 2>/dev/null || true
+  wait "$shell_pid" 2>/dev/null || true
+  printf '%s' "$out"
+}
+
+test_viewer_tree_accepts_only_a_real_no_mistakes_viewer() {
+  command -v perl >/dev/null 2>&1 || { echo "skip: perl not found (viewer stand-in)"; return 0; }
+  local out
+  out=$(viewer_tree_case attach 'sleep 30;' attach viewers)
+  [ "$out" = accepted ] || fail "a shell running no-mistakes attach must pass the viewer proof, got '$out'"
+  out=$(viewer_tree_case attach-strict 'sleep 30;' attach)
+  [ "$out" = refused ] || fail "the worker pane's strict shell proof must still refuse a viewer, got '$out'"
+  out=$(viewer_tree_case other-subcommand 'sleep 30;' run viewers)
+  [ "$out" = refused ] || fail "no-mistakes with another subcommand is not a viewer, got '$out'"
+  out=$(viewer_tree_case viewer-child 'system("sleep 30");' attach viewers)
+  [ "$out" = refused ] || fail "a process the viewer starts must refuse the proof, got '$out'"
+  pass "herdr viewer proof: only a real no-mistakes attach process beside idle shells passes, never its children or other commands"
+}
+
+test_viewer_tree_refuses_an_unknown_busy_process() {
+  local dir="$TMP_ROOT/viewer-tree-busy" shell_pid out=refused child n
+  mkdir -p "$dir"
+  bash -c 'sleep 30; :' &
+  shell_pid=$!
+  for n in $(seq 1 50); do
+    child=$(ps -axo pid=,ppid= | awk -v p="$shell_pid" '$2 == p { print $1 }')
+    [ -z "$child" ] || break
+    sleep 0.1
+  done
+  if FM_TEST_SHELL_PID=$shell_pid bash -c '. "$0/bin/backends/herdr.sh"
+    fm_backend_herdr_cli() {
+      printf "{\"result\":{\"process_info\":{\"pane_id\":\"w1:p3\",\"shell_pid\":%s}}}\n" "$FM_TEST_SHELL_PID"
+    }
+    fm_backend_herdr_pane_shell_tree fmtest w1:p3 viewers' "$ROOT"; then
+    out=accepted
+  fi
+  kill "$child" "$shell_pid" 2>/dev/null || true
+  wait "$shell_pid" 2>/dev/null || true
+  [ -n "$child" ] || fail "busy stand-in did not start"
+  [ "$out" = refused ] || fail "an unknown busy process beside a worker must refuse the viewer proof, got '$out'"
+  pass "herdr viewer proof: an unknown busy process is never treated as a viewer"
+}
+
 test_projection_reclaim_rollback_refuses_a_stale_registration() {
   local out
   out=$(bash -c '. "$0/bin/backends/herdr.sh"
@@ -6609,6 +6680,8 @@ test_registered_agent_with_an_agent_descendant_outside_the_foreground_stays_aliv
 test_agent_descendant_under_a_spaced_install_path_stays_alive
 test_registered_agent_with_an_unreadable_process_view_is_unknown
 test_registered_agent_with_an_empty_foreground_over_a_real_shell_settles_via_descendant_walk
+test_viewer_tree_accepts_only_a_real_no_mistakes_viewer
+test_viewer_tree_refuses_an_unknown_busy_process
 test_projection_reclaim_rollback_refuses_a_stale_registration
 test_busy_state_never_reports_a_shell_only_pane_busy
 test_cli_caches_the_selected_client_within_a_process

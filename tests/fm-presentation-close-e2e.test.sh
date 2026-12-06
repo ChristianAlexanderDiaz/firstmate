@@ -532,6 +532,119 @@ stop_worker parked
 [ "$(cat "$TMP_ROOT/parked/draft.txt")" = uncommitted ] || fail 'closing the resumed tab lost uncommitted work'
 pass 'stopping a resumed worker closes the tab its resume opened'
 
+# A read-only viewer left beside a stopped worker in its tab (TOOL-213). The
+# stand-in's real command line is "no-mistakes attach --run R1", as the live
+# no-mistakes view's is; only the process proves it, never the pane title.
+VIEWER_DIR="$TMP_ROOT/viewer-standin"
+mkdir -p "$VIEWER_DIR"
+printf 'sleep 900;\n' > "$VIEWER_DIR/attach"
+VIEWER_CMD="(cd $VIEWER_DIR && exec -a no-mistakes perl attach --run R1)"
+beside() {  # <id> <command>: run <command> in a new pane beside the worker's
+  local pane
+  pane=$(lab pane split "$(field "$1" herdr_pane_id)" --direction down --ratio 0.55 \
+    --cwd "$(field "$1" worktree)" --no-focus | jq -er '.result.pane.pane_id')
+  lab pane rename "$pane" no-mistakes >/dev/null
+  lab pane run "$pane" "$2" >/dev/null
+  printf '%s' "$pane"
+}
+wait_args() {  # <pattern>: wait until a process whose command line matches <pattern> runs
+  local n
+  for n in $(seq 1 50); do
+    ! pgrep -f -- "$1" >/dev/null || return 0
+    sleep 0.2
+  done
+  fail "no process ran: $1"
+}
+if command -v perl >/dev/null 2>&1; then
+  new_task "$HOME_DIR" viewer
+  printf 'paused: waiting for review\n' > "$HOME_DIR/state/viewer.status"
+  lab pane report-agent "$(field viewer herdr_pane_id)" --source fixture --agent codex --state idle >/dev/null
+  viewer_ws=$(field viewer herdr_workspace_id)
+  viewer_pane=$(beside viewer "$VIEWER_CMD")
+  new_task "$HOME_DIR" besidebusy
+  printf 'paused: waiting for review\n' > "$HOME_DIR/state/besidebusy.status"
+  beside besidebusy 'exec /bin/sleep 901' >/dev/null
+  new_task "$HOME_DIR" liveview
+  lab pane run "$(field liveview herdr_pane_id)" 'exec -a codex /bin/sleep 902' >/dev/null
+  lab pane report-agent "$(field liveview herdr_pane_id)" --source fixture --agent codex --state working >/dev/null
+  beside liveview "$VIEWER_CMD" >/dev/null
+  wait_args 'no-mistakes attach --run R1'
+  wait_args 'sleep 901'
+  wait_args 'codex 902'
+  for id in viewer besidebusy liveview; do "$ROOT/bin/fm-presentation-close.sh" "$id"; done
+  [ "$(field viewer presentation)" = closed ] \
+    || { cat "$HOME_DIR/state/viewer.presentation-close.log"; fail 'a stopped worker beside a viewer kept its tab'; }
+  if lab workspace get "$viewer_ws" >/dev/null 2>&1; then fail 'the stopped worker tab with a viewer survived'; fi
+  if lab pane get "$viewer_pane" >/dev/null 2>&1; then fail 'the viewer pane survived its tab'; fi
+  [ "$(git -C "$TMP_ROOT/viewer" symbolic-ref HEAD)" = refs/heads/fm/viewer ] || fail 'closing the viewer tab changed the branch'
+  pass 'a stopped worker whose tab also holds a no-mistakes viewer loses the whole tab'
+  lab workspace get "$(field besidebusy herdr_workspace_id)" >/dev/null || fail 'a tab with an unknown busy process closed'
+  [ -z "$(field besidebusy presentation)" ] || fail 'a tab with an unknown busy process was recorded closed'
+  grep -F 'not a known viewer' "$HOME_DIR/state/besidebusy.presentation-close.log" >/dev/null \
+    || { cat "$HOME_DIR/state/besidebusy.presentation-close.log"; fail 'the busy-pane refusal was not recorded'; }
+  pass 'a stopped worker whose tab also runs an unknown process keeps its tab'
+  lab workspace get "$(field liveview herdr_workspace_id)" >/dev/null || fail 'a live worker beside a viewer lost its tab'
+  [ -z "$(field liveview presentation)" ] || fail 'a live worker beside a viewer was recorded closed'
+  pass 'a live worker keeps its tab even beside a viewer'
+  # A finished worker past its grace period is stopped by the sweep, and its
+  # whole tab, viewer included, then closes; one that finished just now stays.
+  # The stand-in has Claude's boxed composer and leaves on a submitted /exit;
+  # an idle Claude hook record is what lets the sweep see the worker idle.
+  # It runs as a child of the pane shell, as a real worker does, so its exit
+  # leaves that shell rather than the pane itself disappearing.
+  cat > "$TMP_ROOT/claude-standin.pl" <<'PL'
+use strict; use warnings; use utf8;
+binmode STDOUT, ':encoding(UTF-8)';
+$| = 1;
+system('stty raw -echo');
+my $buf = '';
+sub draw {
+  print "\e[2J\e[H\x{256d}" . ("\x{2500}" x 38) . "\x{256e}\r\n";
+  printf "\x{2502} > %-35s\x{2502}\r\n", $buf;
+  print "\x{2570}" . ("\x{2500}" x 38) . "\x{256f}\r\n";
+}
+draw();
+while (sysread(STDIN, my $c, 1)) {
+  if ($c eq "\r" || $c eq "\n") {
+    if ($buf =~ m{/exit}) { system('stty sane'); exit 0; }
+    $buf = '';
+  } elsif ($c eq "\x7f" || $c eq "\x08") { chop $buf; }
+  elsif ($c eq "\x03" || $c eq "\e") { $buf = ''; }
+  elsif ($c ge ' ') { $buf .= $c; }
+  draw();
+}
+PL
+  finished_task() {  # <id> <done-epoch>: an idle Claude-shaped worker beside a viewer
+    local id=$1
+    new_task "$HOME_DIR" "$id"
+    awk '{ print ($0 == "harness=codex") ? "harness=claude" : $0 }' "$HOME_DIR/state/$id.meta" \
+      > "$HOME_DIR/state/$id.meta.tmp" && mv "$HOME_DIR/state/$id.meta.tmp" "$HOME_DIR/state/$id.meta"
+    printf 'done [at=%s]: ready in branch fm/%s\n' "$2" "$id" > "$HOME_DIR/state/$id.status"
+    printf 'g1\n' > "$HOME_DIR/state/$id.busy-gen"
+    printf 'v1 gen=g1 seq=1 state=idle source=claude-hook event=Stop ts=%s\n' "$(date +%s)" \
+      > "$HOME_DIR/state/$id.busy-state"
+    lab pane run "$(field "$id" herdr_pane_id)" "(exec -a claude perl $TMP_ROOT/claude-standin.pl)" >/dev/null
+    lab pane report-agent "$(field "$id" herdr_pane_id)" --source fixture --agent claude --state idle >/dev/null
+    beside "$id" "$VIEWER_CMD"
+  }
+  finished_viewer=$(finished_task finished "$(( $(date +%s) - 3600 ))")
+  finished_ws=$(field finished herdr_workspace_id)
+  finished_task freshdone "$(date +%s)" >/dev/null
+  wait_args "claude $TMP_ROOT/claude-standin.pl"
+  sleep 1
+  FM_PRESENTATION_FINISHED_GRACE_SECS=600 "$ROOT/bin/fm-presentation-close.sh" --sweep > "$PROOF/finished-sweep.log" 2>&1
+  [ "$(field finished presentation)" = closed ] \
+    || { cat "$PROOF/finished-sweep.log" "$HOME_DIR/state/finished.presentation-close.log"; fail 'a finished worker beside a viewer kept its tab'; }
+  if lab workspace get "$finished_ws" >/dev/null 2>&1; then fail 'the finished worker tab survived'; fi
+  if lab pane get "$finished_viewer" >/dev/null 2>&1; then fail 'the finished worker viewer survived its tab'; fi
+  pass 'a finished worker beside a no-mistakes viewer is stopped after its grace period and its whole tab closes'
+  lab workspace get "$(field freshdone herdr_workspace_id)" >/dev/null || fail 'a worker that just finished lost its tab'
+  [ -z "$(field freshdone presentation)" ] || fail 'a worker that just finished was recorded closed'
+  pass 'a worker that finished inside its grace period keeps its tab and agent'
+else
+  printf 'ok - skipped the viewer cases (perl is not installed)\n'
+fi
+
 # Projected relaunch and the one-time repair rename spaces, which only the real
 # server implements; the recording CLI covers the flat cases above.
 if [ "${FM_PRESENTATION_STUB:-0}" != 1 ]; then

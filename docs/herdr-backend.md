@@ -550,7 +550,7 @@ The layout is selected when the pane opens, without moving focus.
 The viewer has its own presentation record and never replaces the chat endpoint used for steering, capture, or liveness.
 Repeated observations of the same run do not open another viewer.
 A terminal run closes the viewer; a replacement run opens its own view.
-A relaunched chat closes any viewer left beside its earlier pane, and task teardown closes the remaining viewer.
+A relaunched chat closes any viewer left beside its earlier pane, closing a stopped worker's tab closes a viewer still beside it, and task teardown closes the remaining viewer.
 An unreadable run or pane preserves the current view until supervision can verify it again.
 Other runtime backends are unaffected.
 
@@ -757,12 +757,13 @@ The current structural gate removes label inference from cleanup authority.
 
 ## Waiting-worker presentation
 
-Each home's watcher heartbeat closes the single-pane workspaces of its own workers that are not running, while preserving their PRs, branches, local copies, uncommitted changes, task records, inboxes, and backlog rows.
+Each home's watcher heartbeat closes the workspaces of its own workers that are not running, while preserving their PRs, branches, local copies, uncommitted changes, task records, inboxes, and backlog rows.
 A worker is not running once its agent has exited and its last word is a wait, a decision, a blocker, a failure or a completion, firstmate stopped or withdrew it on purpose, or its work item is held, including a quota or other external hold.
 A worker that exited while its own last word is still `working` keeps its pane, so the exited-worker recovery path still sees it.
 The same heartbeat first stops a worker that finished more than five minutes ago and now sits idle with nothing left for it, then closes its pane.
 Stopping a worker with `fm-control.sh exit` closes its pane the same way and leaves its branch and local copy where they are.
-Live agents, secondmates, additional panes, open boards it authored, and uncertain ownership or process reads prevent closure.
+A read-only viewer left beside the worker in its tab, such as the live no-mistakes view, closes with it, as does a pane holding only an idle shell; the viewer is recognized by its own command line, never by its pane title.
+Live agents, secondmates, other tabs, any other pane process, open boards it authored, and uncertain ownership or process reads prevent closure.
 The task's decision or PR remains visible in fleet reporting, while its intentionally absent pane no longer produces recovery alarms, and a closed pane keeps its PR merge watch running.
 Use `fm-control.sh resume` to reopen a stopped worker's saved conversation, or the normal `fm-control.sh relaunch` with a progress note, to continue in a new workspace from the same local copy.
 If Herdr has recycled its old address for another task, relaunch creates a fresh workspace and leaves the new owner untouched; an ambiguous live binding refuses control input.
@@ -772,6 +773,7 @@ A relaunched worker whose earlier tab was gone opens a projected tab bound like 
 Other runtime backends keep their existing behavior.
 
 [`bin/fm-presentation-close.sh`](../bin/fm-presentation-close.sh) owns eligibility, lifecycle locking, bounded heartbeat traversal, interruption recovery, diagnostics, and the metadata contract for recovery callers.
+[`Runtime verification`](verification/runtime-backends.md#viewer-beside-a-stopped-worker) records the live evidence for closing a viewer beside a stopped worker.
 The portable regression is [`tests/fm-presentation-close.test.sh`](../tests/fm-presentation-close.test.sh); the recording CLI heartbeat/relaunch proof is [`tests/fm-presentation-close-stub.test.sh`](../tests/fm-presentation-close-stub.test.sh), and the real isolated named-session proof is [`tests/fm-presentation-close-e2e.test.sh`](../tests/fm-presentation-close-e2e.test.sh).
 
 ## Endpoint metadata
