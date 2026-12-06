@@ -275,6 +275,10 @@ Every presented row is claimed to exactly one actor under the durable queue lock
 - A main drain validates that owner evidence under the queue lock and reclaims the grant when its process is gone or its identity no longer matches.
 - A main drain claims every currently unclaimed row and excludes an active branch grant from both presentation and acknowledgement.
 
+Wake sequences are allocated under the queue lock and persisted by atomic replacement before append.
+Allocation recovers a missing, damaged, or stale counter from the highest queued or claimed sequence, preventing reuse of an outstanding row's identity.
+`tests/fm-wake-queue.test.sh` covers counter recovery and failed replacement.
+
 ### Lock deadlines during presentation
 
 An ordinary presentation drain bounds both its initial queue-lock acquire and its later status-presentation-lock acquire at the deadline owned by the script header.
@@ -317,8 +321,9 @@ Failing the whole drain would strand the usable rows too.
 | Main `--ack-through <SEQ>` | Only claimed main rows at or below the cutoff. |
 | Branch | Only claimed branch rows at or below its cutoff. |
 
-A main acknowledgement first claims every unreserved row at or below its cutoff, so none is stranded.
-It leaves a row above the cutoff that arrived after presentation unowned, so an away-session grant can still take it rather than handing every later wake back to main.
+A main acknowledgement consumes only its existing presentation claim and never claims additional rows.
+A row released by the branch after main's presentation stays queued for the next drain, even below the cutoff.
+A row that arrived after presentation also stays unowned, so an away-session grant can still take it.
 
 Every settled branch prompt releases any residual grant.
 So an omitted or failed acknowledgement leaves the durable row available to a later main drain.
@@ -328,7 +333,7 @@ A successful acknowledgement has already removed it.
 An acknowledgement with a nonzero cutoff can remove none of the actor's rows while a presented row above the cutoff still waits.
 Such an acknowledgement is reported as having acknowledged nothing, with the command for that presented row when its recovery generation is available, or a request to drain again otherwise.
 An acknowledgement through zero confirms an empty recovery episode even if a later row has been presented.
-The presented set is read before any re-claim, so a row that arrived after presentation is never named for unseen acknowledgement.
+The remedy uses only the actor's presented set, so a row that arrived after presentation is never named for unseen acknowledgement.
 
 If a branch offer loses the claim race to main, it rejects its settlement so the watcher retains the actionable close until Pi accepts its main follow-up.
 
@@ -342,7 +347,8 @@ Main is woken for it on that check's own triggering close.
 Under the away-posture record the exclusion lifts and a check row is offered to and claimed by the branch like every other actionable row.
 
 `fm-wake-drain.sh` never reclassifies a row itself.
-It filters the queue to the current actor's opaque claim before same-key deduplication, then presents and acknowledges only that actor-local view.
+It filters the queue to the current actor's opaque claim before deduplication, then presents and acknowledges only that actor-local view.
+Check rows with the same key are deduplicated only when their payloads match, preserving distinct results for presentation.
 A missing or empty branch snapshot is refused loudly rather than read as "nothing eligible", because reaching the drain without the non-empty handoff promised by the extension is a wiring bug.
 A branch acknowledgement retires the check-row receipts - inactive-outcome, inactive-reconcile notice, and secondmate stall - of exactly the granted sequences it consumes, so a branch-consumed check is never re-queued by its producer.
 Attended, a grant names no check row and each scan finds nothing.

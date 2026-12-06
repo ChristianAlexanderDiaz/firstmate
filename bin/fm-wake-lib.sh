@@ -2426,6 +2426,44 @@ fm_wake_append() {
   return "$status"
 }
 
+# Allocate under the queue lock. Recover a damaged counter from pending rows
+# and actor claims, including a claim left after an interrupted acknowledgement.
+# Persist by replacement before append so interruption cannot truncate the
+# previous counter. Sequence values must remain exact for every queue consumer.
+fm_wake_next_sequence_locked() {
+  local seq_file="$STATE/.wake-queue.seq" seq path tmp
+  if [ -e "$seq_file" ] || [ -L "$seq_file" ]; then
+    [ -f "$seq_file" ] && [ ! -L "$seq_file" ] || return 1
+  fi
+  seq=$(cat "$seq_file" 2>/dev/null) || seq=0
+  case "$seq" in ''|*[!0-9]*) seq=0 ;; esac
+  set -- /dev/null
+  for path in "$FM_WAKE_QUEUE" "$STATE/.main-eligible-rows" "$STATE/.branch-eligible-rows"; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    [ -f "$path" ] && [ -r "$path" ] && [ ! -L "$path" ] || return 1
+    set -- "$@" "$path"
+  done
+  seq=$(awk -F '\t' -v counter="$seq" -v queue="$FM_WAKE_QUEUE" '
+    BEGIN { max=counter + 0 }
+    {
+      value = (FILENAME == queue ? $2 : $1)
+      if (value ~ /^[0-9]+$/) {
+        if (value + 0 > max) max=value + 0
+      } else if (FILENAME != queue) { bad=1 }
+    }
+    END {
+      if (bad || max >= 9007199254740991) exit 1
+      printf "%.0f\n", max + 1
+    }
+  ' "$@") || return 1
+  tmp=$(mktemp "$seq_file.tmp.XXXXXX") || return 1
+  if ! { printf '%s\n' "$seq" > "$tmp" && chmod 0600 "$tmp" && _fm_atomic_replace "$tmp" "$seq_file"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  printf '%s\n' "$seq"
+}
+
 # fm_wake_append_locked <kind> <key> <payload>
 # Locked core of fm_wake_append: appends the wake row under an already-held
 # FM_WAKE_QUEUE_LOCK. Callers that must commit another durable record atomically
@@ -2433,7 +2471,7 @@ fm_wake_append() {
 # deletes consumed rows under the same lock) acquire the lock once, run this and
 # their own write, then release.
 fm_wake_append_locked() {
-  local kind=$1 key=$2 payload=$3 clean_key clean_payload epoch seq seq_file status
+  local kind=$1 key=$2 payload=$3 clean_key clean_payload epoch seq status
   local recovery_marker
   case "$kind" in
     signal|stale|check|heartbeat) ;;
@@ -2443,18 +2481,12 @@ fm_wake_append_locked() {
   clean_key=$(printf '%s' "$key" | fm_wake_clean_field)
   clean_payload=$(printf '%s' "$payload" | fm_wake_clean_field)
   epoch=$(date +%s)
-  seq_file="$STATE/.wake-queue.seq"
   recovery_marker="$STATE/.watcher-down"
   status=0
 
   _fm_recovery_marker_publish "$recovery_marker" downtime "" append || status=$?
   if [ "$status" -eq 0 ]; then
-    seq=$(cat "$seq_file" 2>/dev/null || echo 0)
-    case "$seq" in
-      ''|*[!0-9]*) seq=0 ;;
-    esac
-    seq=$((seq + 1))
-    printf '%s\n' "$seq" > "$seq_file" || status=$?
+    seq=$(fm_wake_next_sequence_locked) || status=$?
   fi
   if [ "$status" -eq 0 ]; then
     printf '%s\t%s\t%s\t%s\t%s\n' "$epoch" "$seq" "$kind" "$clean_key" "$clean_payload" >> "$FM_WAKE_QUEUE" || status=$?
@@ -2634,6 +2666,10 @@ fm_wake_print_deduped() {
       dedupe = $3 SUBSEP $4
       if ($3 == "heartbeat") {
         dedupe = "heartbeat"
+      } else if ($3 == "check") {
+        # Check results have no status log to recover a different payload from.
+        # Length-prefix the key so field separators inside it cannot collide.
+        dedupe = $3 SUBSEP length($4) ":" $4 $5
       }
       if (!(dedupe in seen)) {
         order[++count] = dedupe
