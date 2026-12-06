@@ -571,6 +571,7 @@ __FM_BEARINGS_BOARD_DATA__
            note, while close carries the composer-declared completion mode. */
         var ctxData = {
           schema: "fm-bearings-answer.v1",
+          generation: data.completion_generation,
           question: item.key,
           selection: value || "",
           note: note
@@ -734,7 +735,8 @@ __FM_BEARINGS_BOARD_DATA__
           "Dispatch order - start this queued work now: " + ids.join(", "),
           { tag: "choice", text: "Dispatch: " + ids.join(", "), element: bar,
             queueKey: "dispatch.charted",
-            data: { question: "dispatch.charted", answer: dispatchAnswer } }
+            data: { question: "dispatch.charted", answer: dispatchAnswer,
+              generation: data.completion_generation } }
         );
       }
       bar.classList.add("is-queued");

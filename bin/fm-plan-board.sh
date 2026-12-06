@@ -184,11 +184,16 @@
 # Answers. Each question is a keyed Lavish question, and one send delivers every
 # answer in the fm-bearings-answer.v1 shape: the picked value, his own words, or
 # both. A direction is answered under key direction, an empty board under go,
-# and a change to a default under defaults. Lavish notes are on: a note can land
-# on any words, option tiles included, because only the small pick control is a
-# native input.
+# and a change to a default under defaults. Lavish notes start off, as Lavish
+# asks of any page that collects picks: a click anywhere on an option tile
+# picks it, and a half-written note never covers Send and swallows the press.
+# The reviewer can still turn notes on from the Lavish toolbar. Send shows
+# "Sent N answers." once Lavish takes the answers, and a "Not sent:" line when
+# the page is not open in Lavish or the hand-off fails; Lavish gives the page
+# no later delivery receipt.
 #
-# Pre-show lint requires the page title and heading in "TICKET: title" form, the
+# Pre-show lint requires Lavish notes off on the page (data-lavish-annotate="off"
+# on <html>), the page title and heading in "TICKET: title" form, the
 # title section as the first block, exactly one closed detail disclosure, and
 # at most one picture: one svg inside the fixed frame that passes every picture
 # rule above, with no image or embed anywhere else on the page. It rejects, in
@@ -640,6 +645,7 @@ class BoardLint(HTMLParser):
         self.kind = 'plan'
         self.unfooted = []
         self.plainly = []
+        self.annotate = None
 
     def inside(self, name):
         return any(tag == name for tag, _ in self.stack)
@@ -658,6 +664,8 @@ class BoardLint(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == 'html':
+            self.annotate = attrs.get('data-lavish-annotate')
         in_body = self.inside('body')
         if in_body and tag not in ('main', 'div', 'script', 'style') and self.first is None:
             self.first = (tag, attrs.get('id'))
@@ -724,6 +732,8 @@ def lint(board):
     parser.feed(board)
     parser.close()
     require(not parser.stack, 'unclosed board HTML')
+    require(parser.annotate == 'off', 'Lavish notes must start off: set data-lavish-annotate="off" on <html>, '
+            'or a click on an answer opens a note that covers the send')
     require(parser.first == ('section', 'tldr') and parser.tldr == 1, 'the title section must be the first block')
     titled = re.fullmatch(TICKET + r': \S.*', parser.title.strip())
     require(titled, 'page title must read TICKET: title')

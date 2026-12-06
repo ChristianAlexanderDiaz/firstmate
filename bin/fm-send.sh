@@ -2,6 +2,8 @@
 # Steer a task by durable record: write the message into the task's steering
 # inbox and ring a constant doorbell line into its terminal, best-effort.
 # Usage: fm-send.sh <target> [--resolve-key <key>]... [--fire-and-forget <delivery-id>] <text...>
+# FM_BOARD_PICK_RESULT and FM_BOARD_PICK_KEY opt a successful --resolve-key
+# send into the completion receipt contract owned by fm-captain-hold.sh.
 #   <target> may be an exact task id, a legacy fm-<id> task label resolved
 #   through this home's state/<id>.meta, or an explicit well-formed backend
 #   target. fm-send refuses unresolved guesses rather than falling back to a
@@ -746,6 +748,15 @@ fm_send_feed_resolved_holds() { # <answer-text>
   fi
 }
 
+fm_send_complete_board_pick() {
+  [ -n "${FM_BOARD_PICK_RESULT:-}" ] || return 0
+  [ -n "${FM_BOARD_PICK_KEY:-}" ] || return 1
+  if ! "$SCRIPT_DIR/fm-captain-hold.sh" picked "$FM_BOARD_PICK_RESULT" "$FM_BOARD_PICK_KEY"; then
+    echo 'error: answer delivered and resolved, but board completion failed; retry picked, do not resend the answer' >&2
+    return 1
+  fi
+}
+
 # Resolve the target's harness from its meta (recorded by fm-spawn), used only to
 # scope the codex `$<skill>` popup-settle below. A task selector carries
 # meta; an explicit backend-target escape hatch has none, so its harness is
@@ -1002,6 +1013,7 @@ else
     if [ -n "$RESOLVE_KEYS" ]; then
       fm_send_close_resolved_keys "$RESOLVE_ANSWER_TEXT" || exit 1
       fm_send_feed_resolved_holds "$RESOLVE_ANSWER_TEXT" || exit 1
+      fm_send_complete_board_pick || exit 1
     fi
     exit 0
   fi
@@ -1109,6 +1121,7 @@ else
       fi
       ;;
     esac
+    [ -z "$RESOLVE_KEYS" ] || fm_send_complete_board_pick || exit 1
     exit 0
   fi
   # Slash commands open a completion popup in some TUIs (verified on codex);
@@ -1210,6 +1223,7 @@ else
   if [ -n "$RESOLVE_KEYS" ]; then
     fm_send_close_resolved_keys "$RESOLVE_ANSWER_TEXT" || exit 1
     fm_send_feed_resolved_holds "$RESOLVE_ANSWER_TEXT" || exit 1
+    fm_send_complete_board_pick || exit 1
   fi
   # Submit landed with exact empty. Confirmation only proves the text was
   # accepted; the harness still needs a beat to spin up the

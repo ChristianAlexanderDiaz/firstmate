@@ -4562,6 +4562,44 @@ test_allow_no_pipeline_is_attended_only_and_gitlab_only() {
   pass "fm-pr-merge --allow-no-pipeline is attended-only, takes no value, and applies only to GitLab"
 }
 
+test_remaining_steps_at_merge() {
+  local case_dir url rc
+  url=https://github.com/example/repo/pull/61
+  case_dir=$(make_home_case remaining-steps-at-merge)
+  add_gh_mocks "$case_dir" 5555555555555555555555555555555555555555
+  printf 'manual\n' > "$case_dir/home/config/backlog-backend"
+  mkdir -p "$case_dir/home/data/task-x1"
+  printf '## Steps left after merge\n- Set dev settings.\n- Add dev secrets.\n- Apply infrastructure.\n' > "$case_dir/home/data/task-x1/brief.md"
+  run_pr_merge "$case_dir" task-x1 "$url" > "$case_dir/stdout" 2> "$case_dir/stderr" || fail 'merge with remaining steps failed'
+  assert_grep 'merge, 3 steps left' "$case_dir/stdout" 'merge omitted completion prompt'
+  assert_grep '- Add dev secrets.' "$case_dir/stdout" 'merge omitted remaining step'
+  assert_grep "$url" "$case_dir/home/data/task-x1/post-merge.md" 'next stage lost landed PR'
+  assert_grep '3 steps left' "$case_dir/state/.wake-queue" 'merge outcome hid unfinished ticket'
+
+  case_dir=$(make_home_case invalid-merge-steps)
+  add_gh_mocks "$case_dir" 5555555555555555555555555555555555555555
+  mkdir -p "$case_dir/home/data/task-x1"
+  printf '## Steps left after merge\nUnstructured setup work.\n' > "$case_dir/home/data/task-x1/brief.md"
+  rc=0
+  run_pr_merge "$case_dir" task-x1 "$url" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -ne 0 ] || fail 'invalid declaration was treated as complete'
+  assert_no_grep 'pr merge' "$case_dir/gh.log" 'invalid declaration reached forge merge'
+
+  # Listed steps need jq to read; without it the merge refuses rather than calling them done.
+  case_dir=$(make_home_case merge-steps-without-jq)
+  add_gh_mocks "$case_dir" 5555555555555555555555555555555555555555
+  mkdir -p "$case_dir/home/data/task-x1"
+  printf '## Steps left after merge\n- Apply infrastructure.\n' > "$case_dir/home/data/task-x1/brief.md"
+  mirror_path_without "$case_dir/nojq" jq
+  rc=0
+  PATH="$case_dir/nojq" run_pr_merge "$case_dir" task-x1 "$url" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -ne 0 ] || fail 'listed steps were treated as complete without jq'
+  assert_grep 'requires jq on PATH' "$case_dir/stderr" 'merge refusal did not name the missing jq'
+  assert_no_grep 'pr merge' "$case_dir/gh.log" 'unread declaration reached forge merge'
+  pass 'merge entrypoint presents remaining steps and retains the next stage'
+}
+
+test_remaining_steps_at_merge
 test_gitlab_head_override_args_refuse_before_recording
 test_secondmate_merge_reports_upward_once
 test_secondmate_merge_reports_on_the_local_route

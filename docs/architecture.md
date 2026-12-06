@@ -105,9 +105,9 @@ Its bare turn-ended signal is absorbed only by the ordinary authoritative workin
 A crew that declares `paused:` for a known external wait, or carries a verified `captain-held` transfer, is separately absorbed while idle and receives one stale notification per declaration; a declared deadline passing is a new condition, while elapsed reminder time alone is not.
 The first notification retains its existing timing, and a captain-held transfer is not rechecked while the away-posture record exists.
 An ordinary worker whose agent is confidently dead or missing with unfinished work, a run parked at a gate or a declared pause instead enters the independent recovery check in `bin/fm-watch.sh` (`exited_wait_check`), before ordinary pane capture and pause absorption.
-That check also schedules deliberate captain-wait parking through `bin/fm-control.sh`; `bin/fm-captain-wait-lib.sh` owns its idle threshold, identity journal, answer binding, and interruption policy.
-Intentional parking is excluded from unexpected-exit recovery until an answer arrives or lifecycle control needs reconciliation.
-The policy uses the existing semantic busy contract and task control lock, so unsupported or unknown state cannot authorize an exit, and persistent secondmates remain outside it.
+That check also schedules the worker time limits (captain-wait parking, the longer wait bound, and the turn ceiling) through `bin/fm-control.sh`; `bin/fm-captain-wait-lib.sh` owns their thresholds, identity journals, answer binding, and interruption policy.
+Intentional parking is excluded from unexpected-exit recovery until an answer arrives or lifecycle control needs reconciliation, and a turn-ceiling stop is excluded until a replacement launches.
+The policy uses the existing semantic busy contract and task control lock: unknown state never counts as idle, so it can reach an exit only through the day-long bounds, a backend without recovery-grade liveness is refused rather than exited, and persistent secondmates remain outside it.
 That check names the task and unfinished work, gate or pause.
 For a parked run with a usable run ID, it captures a fresh run-status snapshot when it can confirm the same gate; otherwise it supplies a command to read the findings.
 Its script header owns the detection budget and repeat cadence.

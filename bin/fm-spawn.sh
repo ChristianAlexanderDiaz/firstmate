@@ -161,9 +161,13 @@
 #   resume is a hard failure). Pass --herdr-resume-lock-wait to opt that
 #   resume into waiting for the lock instead, so two concurrent recoveries
 #   can serialize and each still replace its own exact husk. The flag acts
-#   only on that fresh ship or scout spawn path: --relaunch reuses the
-#   recorded endpoint without taking this lock, so the flag has no effect
-#   there, and a secondmate spawn never projects. Unbounded
+#   only on that fresh ship or scout spawn path: --relaunch reuses a recorded
+#   endpoint that still exists without taking this lock, so the flag has no
+#   effect there, and a secondmate spawn never projects. A --relaunch whose
+#   recorded endpoint is gone or reused opens its replacement through the same
+#   projected create, under the same lock and fallbacks, reusing the journal's
+#   token once no space carries it, and binds the journal to the new space; a
+#   token still carried by a space, or any degradation, keeps it flat. Unbounded
 #   blocking on a third-party session lock is never the default. At endpoint handoff, one idempotent
 #   fm_backend_herdr_presentation_arrange pass sorts the whole session into
 #   the presentation order, including project grouping and the primary home
@@ -1925,6 +1929,125 @@ spawn_herdr_presentation_arrange() {  # <session>
     fm_backend_herdr_presentation_arrange "$session"
   fi
   [ "$acquired" = 0 ] || spawn_herdr_presentation_order_lock_release
+}
+
+# Open this worker's endpoint as a presentation projection: a fresh spawn, or a
+# relaunch whose recorded endpoint is gone (rebind), so both end with the same
+# "└ <task> · p:<id>" space, fm-<id> tab and exact version 2 journal binding.
+# <launcher-pane> is the launcher's own Herdr pane, or empty; a rebind passes
+# the one it saved before HERDR_PANE_ID was reloaded from the task record.
+# <cwd> is the project for a fresh spawn and the recorded worktree for a rebind.
+# On success HERDR_PROJECTED=1, the endpoint globals are set, the session lock
+# stays held through launch handoff, and the abort cleanup is armed. Every
+# degradation warns and returns with HERDR_PROJECTED=0 so the caller opens the
+# flat layout; a failure after a workspace create exits.
+spawn_herdr_projection_open() {  # <session> <launcher-pane> <cwd> fresh|rebind
+  local session=$1 launcher_pane=$2 cwd=$3 mode=$4 launcher_status parent token label group_key home_id
+  local -a bind
+  # Session lock path resolution and exact parent binding both need a live
+  # named-session socket before journal publication.
+  if ! fm_backend_herdr_server_ensure "$session"; then
+    echo "warning: herdr presentation could not ensure its session server; using the ordinary flat layout without projection" >&2
+    return 0
+  fi
+  if [ "${FM_BACKEND_HERDR_PRESENTATION_PREFERENCE:-default}" = default ] &&
+    ! fm_backend_herdr_presentation_default_supported "$STATE" "$session"; then
+    return 0
+  fi
+  if ! spawn_herdr_presentation_order_lock_acquire "$session"; then
+    HERDR_PRESENTATION_LOCK_WEDGED=1
+    echo "warning: herdr presentation focus lock unavailable; using the ordinary flat layout without projection" >&2
+    return 0
+  fi
+  # The projected child is bound to this launcher's exact parent workspace;
+  # sidebar position follows docs/herdr-backend.md "Ordering". Its own herdr
+  # pane identity names that workspace directly; the label lookup is only the
+  # fallback for a launcher with no herdr ancestry at all. A claimed-but-broken
+  # identity refuses here rather than projecting under a guessed parent.
+  set +e
+  HERDR_PANE_ID=$launcher_pane fm_backend_herdr_launcher_identity "$session"
+  launcher_status=$?
+  set -e
+  case "$launcher_status" in
+  0)
+    parent=$FM_BACKEND_HERDR_LAUNCHER_WORKSPACE_ID
+    HERDR_PARENT_LABEL=$FM_BACKEND_HERDR_LAUNCHER_WORKSPACE_LABEL
+    ;;
+  2) parent=$(fm_backend_herdr_projection_parent_workspace_exact \
+    "$session" "$HERDR_PARENT_LABEL" 2>/dev/null || true) ;;
+  *)
+    spawn_herdr_presentation_order_lock_release
+    exit 1
+    ;;
+  esac
+  if [ -z "$parent" ] || [ -z "$HERDR_PARENT_LABEL" ]; then
+    echo "warning: herdr presentation parent is absent, ambiguous, or has no journalable label; using the ordinary flat layout without projection" >&2
+    spawn_herdr_presentation_order_lock_release
+    return 0
+  fi
+  if [ "$mode" = rebind ]; then
+    set +e
+    token=$(fm_backend_herdr_projection_journal_rebind_token "$STATE" "$ID" "$session")
+    launcher_status=$?
+    set -e
+    case "$launcher_status" in
+      0) ;;
+      2) spawn_herdr_presentation_order_lock_release; return 0 ;;
+      *) exit 1 ;;
+    esac
+  else
+    token=$(fm_backend_herdr_projection_journal_create "$STATE" "$ID") || exit 1
+  fi
+  label=$(fm_backend_herdr_projection_workspace_label "$ID" "$token")
+  if ! HERDR_SESSION=$session FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_projection_create_task \
+    "$cwd" "$label" "$W"; then
+    if [ "${FM_BACKEND_HERDR_PROJECTION_CLEANUP_SAFE:-0}" = 1 ]; then
+      HERDR_PROJECTION_ABORT_CLEANUP=1
+      HERDR_PROJECTION_ABORT_SESSION=$FM_BACKEND_HERDR_PROJECTION_SESSION
+      HERDR_PROJECTION_ABORT_TASK_PANE=$FM_BACKEND_HERDR_PROJECTION_PANE_ID
+      HERDR_PROJECTION_ABORT_SEEDED_PANE=$FM_BACKEND_HERDR_PROJECTION_SEEDED_PANE_ID
+    fi
+    exit 1
+  fi
+  HERDR_PROJECTED=1
+  HERDR_SES=$FM_BACKEND_HERDR_PROJECTION_SESSION
+  HERDR_WORKSPACE_ID=$FM_BACKEND_HERDR_PROJECTION_WORKSPACE_ID
+  HERDR_SEEDED_DEFAULT_TAB_ID=$FM_BACKEND_HERDR_PROJECTION_SEEDED_TAB_ID
+  HERDR_TAB_ID=$FM_BACKEND_HERDR_PROJECTION_TAB_ID
+  HERDR_PANE_ID=$FM_BACKEND_HERDR_PROJECTION_PANE_ID
+  HERDR_PROJECTION_ABORT_CLEANUP=1
+  HERDR_PROJECTION_ABORT_SESSION=$HERDR_SES
+  HERDR_PROJECTION_ABORT_TASK_PANE=$HERDR_PANE_ID
+  HERDR_PROJECTION_ABORT_SEEDED_PANE=$FM_BACKEND_HERDR_PROJECTION_SEEDED_PANE_ID
+  # Opt-in project groups (docs/herdr-backend.md "Project groups"):
+  # Without a group, the fork's whole-session pass below preserves
+  # serialized creation order rather than inserting ahead of older
+  # primary workers. Group placement remains response-bound and opt-in.
+  group_key=
+  [ ! -e "$CONFIG/herdr-project-groups" ] || group_key=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+    "$SCRIPT_DIR/fm-herdr-groups.sh" order-key "$ID" "$PROJ_ABS" 2>/dev/null) || group_key=
+  if [ -n "$group_key" ]; then
+    fm_backend_herdr_projection_order_best_effort \
+      "$HERDR_SES" "$HERDR_WORKSPACE_ID" "$HERDR_PARENT_LABEL" "$parent" "$group_key"
+  fi
+  home_id=$(fm_backend_herdr_projection_home_identity "$HERDR_LABEL_HOME" 2>/dev/null || true)
+  # A fresh spawn upgrades its own version 1 attempt; a rebind replaces the
+  # binding of whichever version still carries its token.
+  if [ "$mode" = rebind ]; then
+    bind=(fm_backend_herdr_projection_journal_rebind "$HERDR_PRESENTATION_JOURNAL" "$ID" "$token")
+  else
+    bind=(fm_backend_herdr_projection_journal_bind "$HERDR_PRESENTATION_JOURNAL" "$ID")
+  fi
+  if [ -n "$home_id" ] &&
+    fm_backend_herdr_projection_live_binding_matches \
+      "$HERDR_SES" "$token" "$HERDR_WORKSPACE_ID" "$HERDR_TAB_ID" "$HERDR_PANE_ID" \
+      "$parent" "$HERDR_PARENT_LABEL" "$label" "$W" &&
+    "${bind[@]}" "$home_id" "$HERDR_SES" "$HERDR_WORKSPACE_ID" "$HERDR_TAB_ID" "$HERDR_PANE_ID" \
+      "$parent" "$HERDR_PARENT_LABEL" "$label" "$W"; then
+    :
+  else
+    echo "warning: herdr presentation could not publish an exact restart binding; this task will use flat fallback after a restart" >&2
+  fi
 }
 
 # Batch dispatch (see header): when the first positional is an `id=repo` pair, treat every
@@ -4609,60 +4732,71 @@ if [ "$RELAUNCH" -eq 1 ]; then
     # reads (bin/fm-control-lib.sh owns those verdicts). tmux and every
     # secondmate were already refused, so there is no dispatch left to make.
     #
-    # This deliberately uses the FLAT container shape rather than Herdr's
-    # presentation projection: projection is a presentation-only layout that is
-    # never endpoint or ownership authority, and flat is already the documented
-    # fallback for every recovery it cannot bind exactly
-    # (docs/herdr-backend.md "Presentation spaces").
+    # Where the home projects its workers, the replacement is opened through the
+    # same projection a fresh spawn uses (spawn_herdr_projection_open), so the
+    # relaunched worker carries the same space label and its journal binds the
+    # new workspace, tab and pane. Waiting-worker cleanup and the label refresh
+    # then recognize it exactly as they recognize a fresh worker. A projected
+    # replacement inherits the fresh spawn's abort cleanup. Every degradation
+    # that function reports opens the flat layout below instead.
     #
-    # KNOWN LIMITATION (bead fm-herdr-rebind-leak-20260913): the tab minted
+    # KNOWN LIMITATION (bead fm-herdr-rebind-leak-20260913): the flat tab minted
     # below is registered with no abort cleanup, so a later refusal leaves that
     # pane behind and a retry mints another. Documented in
     # docs/agent-control.md rather than fixed here, because the remedy is
     # machinery the ordinary flat spawn path does not have either.
-    #
-    # Create a separate workspace and tab in the RECORDED herdr session. Without the explicit
-    # session the container would resolve from the AMBIENT one
-    # (${HERDR_SESSION:-default}), so reclaiming a task recorded on a named
-    # session from a seat that is not in it would silently relocate the task
-    # onto another herdr server - an identity change, published as a
-    # self-consistent but wrong record.
     HERDR_REBIND_SES=${RELAUNCH_TARGET%%:*}
-    HERDR_CONTAINER_RAW=$(HERDR_PANE_ID="$RELAUNCH_LAUNCHER_PANE_ID" \
-      fm_backend_herdr_container_ensure "$PROJ_ABS" task "$HERDR_REBIND_SES" "$W") || {
-      # container_ensure returns 1 for several unrelated reasons - a failed
-      # version check, a server that will not start, a cross-session launcher
-      # identity, a failed workspace create -
-      # and each already printed its own accurate message. Add only what this
-      # layer actually knows, and name the session mismatch solely when there
-      # IS one, rather than asserting a cause this condition cannot establish.
-      #
-      # A seat with NO herdr pane never reaches the cross-session guard at all:
-      # fm_backend_herdr_launcher_identity returns 2 for it and the placement
-      # creates a task workspace in the recorded session, which is what
-      # makes a plain ssh or cron reclaim work. Its ambient session still reads
-      # `default` (fm_backend_herdr_session's fallback), so the inequality alone
-      # would fire for EVERY named-session task reclaimed from a plain shell and
-      # send the operator chasing a session mismatch that was never the cause.
-      HERDR_AMBIENT_SES=$(fm_backend_herdr_session)
-      if [ -n "$RELAUNCH_LAUNCHER_PANE_ID" ] && [ "$HERDR_AMBIENT_SES" != "$HERDR_REBIND_SES" ]; then
-        echo "error: task $ID's endpoint could not be re-created in its recorded herdr session '$HERDR_REBIND_SES'; this seat is running in herdr session '$HERDR_AMBIENT_SES', and a reclaim never moves a task to another session" >&2
-      else
-        echo "error: task $ID's endpoint could not be re-created in its recorded herdr session '$HERDR_REBIND_SES'; see the refusal above for what failed" >&2
-      fi
-      exit 1
-    }
-    CONTAINER=${HERDR_CONTAINER_RAW%%$'\t'*}
-    HERDR_SEEDED_DEFAULT_TAB_ID=${HERDR_CONTAINER_RAW#*$'\t'}
-    HERDR_SES=${CONTAINER%%:*}
-    HERDR_WORKSPACE_ID=${CONTAINER#*:}
-    HERDR_TASK_IDS=$(fm_backend_herdr_create_task "$CONTAINER" "$W" "$WT" "$HERDR_SEEDED_DEFAULT_TAB_ID") || exit 1
-    read -r HERDR_TAB_ID HERDR_PANE_ID <<EOF
+    HERDR_PROJECTED=0
+    HERDR_LABEL_HOME=$FM_HOME
+    HERDR_PRESENTATION_JOURNAL=$(fm_backend_herdr_projection_journal_path "$STATE" "$ID")
+    if [ "$KIND" != secondmate ] &&
+      HERDR_SESSION=$HERDR_REBIND_SES fm_backend_herdr_presentation_enabled "$CONFIG" "$STATE"; then
+      HERDR_PARENT_LABEL=$(fm_backend_herdr_workspace_label)
+      spawn_herdr_projection_open "$HERDR_REBIND_SES" "$RELAUNCH_LAUNCHER_PANE_ID" "$WT" rebind
+    fi
+    if [ "$HERDR_PROJECTED" -ne 1 ]; then
+      # Create a separate workspace and tab in the RECORDED herdr session. Without the explicit
+      # session the container would resolve from the AMBIENT one
+      # (${HERDR_SESSION:-default}), so reclaiming a task recorded on a named
+      # session from a seat that is not in it would silently relocate the task
+      # onto another herdr server - an identity change, published as a
+      # self-consistent but wrong record.
+      HERDR_CONTAINER_RAW=$(HERDR_PANE_ID="$RELAUNCH_LAUNCHER_PANE_ID" \
+        fm_backend_herdr_container_ensure "$PROJ_ABS" task "$HERDR_REBIND_SES" "$W") || {
+        # container_ensure returns 1 for several unrelated reasons - a failed
+        # version check, a server that will not start, a cross-session launcher
+        # identity, a failed workspace create -
+        # and each already printed its own accurate message. Add only what this
+        # layer actually knows, and name the session mismatch solely when there
+        # IS one, rather than asserting a cause this condition cannot establish.
+        #
+        # A seat with NO herdr pane never reaches the cross-session guard at all:
+        # fm_backend_herdr_launcher_identity returns 2 for it and the placement
+        # creates a task workspace in the recorded session, which is what
+        # makes a plain ssh or cron reclaim work. Its ambient session still reads
+        # `default` (fm_backend_herdr_session's fallback), so the inequality alone
+        # would fire for EVERY named-session task reclaimed from a plain shell and
+        # send the operator chasing a session mismatch that was never the cause.
+        HERDR_AMBIENT_SES=$(fm_backend_herdr_session)
+        if [ -n "$RELAUNCH_LAUNCHER_PANE_ID" ] && [ "$HERDR_AMBIENT_SES" != "$HERDR_REBIND_SES" ]; then
+          echo "error: task $ID's endpoint could not be re-created in its recorded herdr session '$HERDR_REBIND_SES'; this seat is running in herdr session '$HERDR_AMBIENT_SES', and a reclaim never moves a task to another session" >&2
+        else
+          echo "error: task $ID's endpoint could not be re-created in its recorded herdr session '$HERDR_REBIND_SES'; see the refusal above for what failed" >&2
+        fi
+        exit 1
+      }
+      CONTAINER=${HERDR_CONTAINER_RAW%%$'\t'*}
+      HERDR_SEEDED_DEFAULT_TAB_ID=${HERDR_CONTAINER_RAW#*$'\t'}
+      HERDR_SES=${CONTAINER%%:*}
+      HERDR_WORKSPACE_ID=${CONTAINER#*:}
+      HERDR_TASK_IDS=$(fm_backend_herdr_create_task "$CONTAINER" "$W" "$WT" "$HERDR_SEEDED_DEFAULT_TAB_ID") || exit 1
+      read -r HERDR_TAB_ID HERDR_PANE_ID <<EOF
 $HERDR_TASK_IDS
 EOF
-    if [ -z "$HERDR_TAB_ID" ] || [ -z "$HERDR_PANE_ID" ]; then
-      echo "error: herdr did not return a tab/pane id for $W" >&2
-      exit 1
+      if [ -z "$HERDR_TAB_ID" ] || [ -z "$HERDR_PANE_ID" ]; then
+        echo "error: herdr did not return a tab/pane id for $W" >&2
+        exit 1
+      fi
     fi
     T="$HERDR_SES:$HERDR_PANE_ID"
     SES=$HERDR_SES
@@ -4703,7 +4837,7 @@ else
     HERDR_LAUNCHER_RELATIONSHIP=task
     if [ "$KIND" = secondmate ]; then
       HERDR_LABEL_HOME=$PROJ_ABS
-      HERDR_LAUNCHER_RELATIONSHIP=other-home
+      HERDR_LAUNCHER_RELATIONSHIP='other-home'
     fi
     HERDR_PRESENTATION_JOURNAL=$(fm_backend_herdr_projection_journal_path "$STATE" "$ID")
     HERDR_PROJECTED=0
@@ -4762,92 +4896,7 @@ else
           spawn_herdr_presentation_order_lock_release
         fi
       elif [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ]; then
-        # Session lock path resolution and exact parent binding both need a
-        # live named-session socket before journal publication.
-        if ! fm_backend_herdr_server_ensure "$HERDR_SES"; then
-          echo "warning: herdr presentation could not ensure its session server; using the ordinary flat layout without projection" >&2
-        elif [ "${FM_BACKEND_HERDR_PRESENTATION_PREFERENCE:-default}" = default ] &&
-          ! fm_backend_herdr_presentation_default_supported "$STATE" "$HERDR_SES"; then
-          :
-        elif spawn_herdr_presentation_order_lock_acquire "$HERDR_SES"; then
-          # The projected child is bound to this launcher's exact parent
-          # workspace; sidebar position follows docs/herdr-backend.md "Ordering".
-          # Its own herdr pane identity names that workspace
-          # directly; the label lookup is only the fallback for a launcher with
-          # no herdr ancestry at all. A claimed-but-broken identity refuses here
-          # rather than projecting under a guessed parent.
-          set +e
-          fm_backend_herdr_launcher_identity "$HERDR_SES"
-          HERDR_LAUNCHER_STATUS=$?
-          set -e
-          case "$HERDR_LAUNCHER_STATUS" in
-          0)
-            HERDR_PARENT_WORKSPACE_ID=$FM_BACKEND_HERDR_LAUNCHER_WORKSPACE_ID
-            HERDR_PARENT_LABEL=$FM_BACKEND_HERDR_LAUNCHER_WORKSPACE_LABEL
-            ;;
-          2) HERDR_PARENT_WORKSPACE_ID=$(fm_backend_herdr_projection_parent_workspace_exact \
-            "$HERDR_SES" "$HERDR_PARENT_LABEL" 2>/dev/null || true) ;;
-          *)
-            spawn_herdr_presentation_order_lock_release
-            exit 1
-            ;;
-          esac
-          if [ -z "$HERDR_PARENT_WORKSPACE_ID" ] || [ -z "$HERDR_PARENT_LABEL" ]; then
-            echo "warning: herdr presentation parent is absent, ambiguous, or has no journalable label; using the ordinary flat layout without projection" >&2
-            spawn_herdr_presentation_order_lock_release
-          else
-            HERDR_PROJECTION_ID=$(fm_backend_herdr_projection_journal_create "$STATE" "$ID") || exit 1
-            HERDR_PROJECTION_LABEL=$(fm_backend_herdr_projection_workspace_label "$ID" "$HERDR_PROJECTION_ID")
-            if ! FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_projection_create_task \
-              "$PROJ_ABS" "$HERDR_PROJECTION_LABEL" "$W"; then
-              if [ "${FM_BACKEND_HERDR_PROJECTION_CLEANUP_SAFE:-0}" = 1 ]; then
-                HERDR_PROJECTION_ABORT_CLEANUP=1
-                HERDR_PROJECTION_ABORT_SESSION=$FM_BACKEND_HERDR_PROJECTION_SESSION
-                HERDR_PROJECTION_ABORT_TASK_PANE=$FM_BACKEND_HERDR_PROJECTION_PANE_ID
-                HERDR_PROJECTION_ABORT_SEEDED_PANE=$FM_BACKEND_HERDR_PROJECTION_SEEDED_PANE_ID
-              fi
-              exit 1
-            fi
-            HERDR_PROJECTED=1
-            HERDR_SES=$FM_BACKEND_HERDR_PROJECTION_SESSION
-            HERDR_WORKSPACE_ID=$FM_BACKEND_HERDR_PROJECTION_WORKSPACE_ID
-            HERDR_SEEDED_DEFAULT_TAB_ID=$FM_BACKEND_HERDR_PROJECTION_SEEDED_TAB_ID
-            HERDR_TAB_ID=$FM_BACKEND_HERDR_PROJECTION_TAB_ID
-            HERDR_PANE_ID=$FM_BACKEND_HERDR_PROJECTION_PANE_ID
-            HERDR_PROJECTION_ABORT_CLEANUP=1
-            HERDR_PROJECTION_ABORT_SESSION=$HERDR_SES
-            HERDR_PROJECTION_ABORT_TASK_PANE=$HERDR_PANE_ID
-            HERDR_PROJECTION_ABORT_SEEDED_PANE=$FM_BACKEND_HERDR_PROJECTION_SEEDED_PANE_ID
-            # Opt-in project groups (docs/herdr-backend.md "Project groups"):
-            # Without a group, the fork's whole-session pass below preserves
-            # serialized creation order rather than inserting ahead of older
-            # primary workers. Group placement remains response-bound and opt-in.
-            HERDR_GROUP_ORDER_KEY=
-            [ ! -e "$CONFIG/herdr-project-groups" ] || HERDR_GROUP_ORDER_KEY=$(FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
-              "$SCRIPT_DIR/fm-herdr-groups.sh" order-key "$ID" "$PROJ_ABS" 2>/dev/null) || HERDR_GROUP_ORDER_KEY=
-            if [ -n "$HERDR_GROUP_ORDER_KEY" ]; then
-              fm_backend_herdr_projection_order_best_effort \
-                "$HERDR_SES" "$HERDR_WORKSPACE_ID" "$HERDR_PARENT_LABEL" "$HERDR_PARENT_WORKSPACE_ID" "$HERDR_GROUP_ORDER_KEY"
-            fi
-            HERDR_HOME_ID=$(fm_backend_herdr_projection_home_identity "$HERDR_LABEL_HOME" 2>/dev/null || true)
-            if [ -n "$HERDR_HOME_ID" ] &&
-              fm_backend_herdr_projection_live_binding_matches \
-                "$HERDR_SES" "$HERDR_PROJECTION_ID" "$HERDR_WORKSPACE_ID" \
-                "$HERDR_TAB_ID" "$HERDR_PANE_ID" "$HERDR_PARENT_WORKSPACE_ID" \
-                "$HERDR_PARENT_LABEL" "$HERDR_PROJECTION_LABEL" "$W" &&
-              fm_backend_herdr_projection_journal_bind \
-                "$HERDR_PRESENTATION_JOURNAL" "$ID" "$HERDR_HOME_ID" "$HERDR_SES" \
-                "$HERDR_WORKSPACE_ID" "$HERDR_TAB_ID" "$HERDR_PANE_ID" \
-                "$HERDR_PARENT_WORKSPACE_ID" "$HERDR_PARENT_LABEL" "$HERDR_PROJECTION_LABEL" "$W"; then
-              :
-            else
-              echo "warning: herdr presentation could not publish an exact restart binding; this task will use flat fallback after a restart" >&2
-            fi
-          fi
-        else
-          HERDR_PRESENTATION_LOCK_WEDGED=1
-          echo "warning: herdr presentation focus lock unavailable; using the ordinary flat layout without projection" >&2
-        fi
+        spawn_herdr_projection_open "$HERDR_SES" "${HERDR_PANE_ID:-}" "$PROJ_ABS" fresh
       fi
     fi
     if [ "$HERDR_PROJECTED" -ne 1 ]; then

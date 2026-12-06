@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Shared sidebar collector and display-only publisher.
-# Usage: fm-sidebar-state.sh <task> [--refresh] | --sweep | --help
+# Usage: fm-sidebar-state.sh <task> [--refresh | --seat] | --sweep | --help
+# --seat prints a local Herdr task's own seat wait and exits 0, or exits 1; the
+# workspace label reads it so the label and the row share one fact.
 # A plain read and crew-state --sidebar have no side effects. --refresh also
 # reports Herdr metadata and recovers a current unattended non-captain gate
 # once per run/gate/findings, including gates reached between observations.
@@ -72,6 +74,12 @@ sidebar_collect() {  # <task>
   case "$rc" in 0) captain=yes ;; 1) captain=no ;; esac
   wait_line=$(status_declared_wait_line "$STATE/$id.status")
   if status_is_captain_held "$wait_line" || [ "$(status_declared_wait_owner "$wait_line")" = captain ]; then captain=yes; fi
+  # An open board's author waits on the captain's answers unless it is working,
+  # the same reading as its workspace label.
+  case "$line" in
+    'state: working '*) ;;
+    *) if [ "$captain" != yes ] && fm_board_authored "$STATE" "$id"; then captain=yes; fi ;;
+  esac
   landed=no
   # These details are minted only by crew-state's merged PR reader.
   case "$line" in
@@ -86,7 +94,7 @@ sidebar_collect() {  # <task>
     busy=$(fm_run_timed 3 bash -c '. "$1/backends/herdr.sh"; fm_backend_herdr_classify_agent_status "$(fm_backend_herdr_agent_status_raw "$2" "$3")"' \
       bash "$SCRIPT_DIR" "$session" "$pane" 2>/dev/null) || busy=unknown
   fi
-  machine='' service='' stall='' ci_progress='' ci_queue='' ci_since=''
+  seat='' machine='' service='' stall='' ci_progress='' ci_queue='' ci_since=''
   key=$(fm_window_marker_key "$window")
   # The watcher owns the threshold and clears this count on renewed progress.
   local escalations=0
@@ -95,7 +103,7 @@ sidebar_collect() {  # <task>
   [ "$escalations" -le 0 ] || stall='no progress past watcher threshold'
   if [ "$backend" = herdr ]; then sidebar_machine_service; fi
   sidebar_ci_evidence
-  fm_sidebar_classify "$line" "$agent" "$kind" "$captain" "$landed" "$machine" "$service" "$stall" '' "$busy"
+  fm_sidebar_classify "$line" "$agent" "$kind" "$captain" "$landed" "$machine" "$service" "$stall" '' "$busy" "$seat"
   if [ "$FM_SIDEBAR_WORD" = Checking ] && [ -n "$ci_progress" ]; then
     if [ "$agent" = alive ]; then
       FM_SIDEBAR_DETAIL="CI $ci_progress - agent idle"
@@ -151,8 +159,23 @@ sidebar_machine_service() {
   facts=$(fm_run_timed 5 python3 "$SCRIPT_DIR/fm-sidebar-facts.py" "$shell" "$id" "$budget" 2>/dev/null) || facts=
   [ -z "$budget" ] || rm -f "$budget"
   while IFS=$'\t' read -r category value; do
-    case "$category" in machine) machine=$value ;; service) service=$value ;; esac
+    case "$category" in seat) seat=$value ;; machine) machine=$value ;; service) service=$value ;; esac
   done <<< "$facts"
+}
+
+sidebar_seat() {  # <task>
+  id=$1 meta="$STATE/$1.meta" seat='' machine='' service=''
+  case "$id" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
+  [ -z "$(fm_meta_get "$meta" remote_host)" ] || return 1
+  [ "$(fm_meta_get "$meta" presentation)" != closed ] || return 1
+  fm_backend_validate_task_endpoint "$meta" "$id" >/dev/null 2>&1 || return 1
+  [ "$FM_BACKEND_VALIDATED_BACKEND" = herdr ] || return 1
+  session=$(fm_meta_get "$meta" herdr_session)
+  pane=$(fm_meta_get "$meta" herdr_pane_id)
+  sidebar_machine_service
+  [ -n "$seat" ] || return 1
+  printf '%s\n' "$seat"
 }
 
 sidebar_ci_evidence() {
@@ -298,12 +321,13 @@ sidebar_sweep() {
 }
 
 case "${1:-}" in
-  --help) sed -n '2,20p' "$0"; exit 0 ;;
+  --help) sed -n '2,22p' "$0"; exit 0 ;;
   --sweep) sidebar_sweep ;;
-  ''|--*) echo 'usage: fm-sidebar-state.sh <task> [--refresh] | --sweep' >&2; exit 2 ;;
+  ''|--*) echo 'usage: fm-sidebar-state.sh <task> [--refresh | --seat] | --sweep' >&2; exit 2 ;;
   *)
     case "${2:-}" in
       --refresh) sidebar_refresh "$1" ;;
+      --seat) sidebar_seat "$1" ;;
       '') sidebar_collect "$1" && { [ -z "$FM_SIDEBAR_WORD" ] || printf '%s - %s\n' "$FM_SIDEBAR_WORD" "$FM_SIDEBAR_DETAIL"; } ;;
       *) exit 2 ;;
     esac

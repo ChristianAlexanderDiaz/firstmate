@@ -2,6 +2,7 @@
 # fm-linear-lib.sh - Linear lifecycle sync and intake/dispatch metadata.
 # Usage: fm-linear-lib.sh spawn|merge|closed|hold|release|idle|teardown|dependencies|refresh <task-id> [pr-url]
 #        fm-linear-lib.sh tick
+#        fm-linear-lib.sh closed-tickets
 #        fm-linear-lib.sh intake|dispatch <task-id>
 # intake uses explicit backlog lines Linear priority: 1..4, Linear estimate:
 # 1|2|3|5 and Loop: agent|agent-reviewed|milestones|Christian as defaults for
@@ -37,10 +38,18 @@
 # produces it with the recorded PR URL; the heartbeat produces it for a ship
 # whose worker the busy classifier reports idle or dead.
 # A relaunch (FM_LINEAR_RELAUNCH=1) preserves a started In Review issue.
-# `merge` skips an attachment the issue already has for that PR URL.
+# `merge` skips an attachment the issue already has for that PR URL. While the
+# ship declares steps left after merge (bin/fm-merge-steps-lib.sh), it selects
+# In Progress instead of Done and records <id>.linear-merge before any network
+# call. The team's GitHub automation can move the issue after that first write
+# and is never changed here, so the first heartbeat at least a minute later
+# repeats the merge event once, retiring the record when it succeeds or the work
+# is excluded, unmapped, unlinked, ambiguous, Triage, or without a credential.
+# Idle and teardown demotion leave a recorded next stage that still lists steps.
 # Private runtime records: <id>.linear-idle stores observation signature and
 # epoch, <id>.linear-dependencies keeps dependency clearing eligible after the
-# worker ends, and .linear-cursor rotates the existing heartbeat over tasks.
+# worker ends, <id>.linear-merge stores that pending confirmation's epoch and PR
+# URL, and .linear-cursor rotates the existing heartbeat over tasks.
 # Dependencies use deterministic home/source/target UUIDs; only owned blocking
 # relations are removed. No issue is deleted.
 # Triage issues and excluded/unmapped work are never mutated.
@@ -50,6 +59,28 @@
 # relaunch, teardown and merge-poll producers set FM_LINEAR_CONTROL_LOCK_HELD=1 while
 # holding the task's control lock; other callers acquire that same lock before
 # reading/updating its body.
+#
+# closed-tickets is the watcher heartbeat's closed-ticket check. It reads Linear
+# and never writes it. config/linear's key (FM_LINEAR_API_KEY or its
+# key_command, as for sync) reads that workspace, and
+# each config/linear-tickets line `<TEAM>[,<TEAM>...]=<key command>` reads the
+# named teams of another workspace; a team named there never falls back to
+# another key. A local ship or scout links to its ticket by its backlog body's
+# `Linear issue:` line, else by a task id that is the identifier in any letter
+# case; config/linear exclude_task patterns stay excluded. A ticket whose state
+# is completed (done) or canceled (canceled, duplicate), or that was once
+# assigned to the key's own user and no longer is (unassigned), is recorded in
+# state/<id>.ticket-closed with the spawn generation and observation time; a
+# ticket that reads open again removes it. A ship's recorded PR must read
+# closed without a merge: a merged one belongs to the merge watch, and an open
+# one keeps the task. In a home with config/auto-teardown the record completes
+# the task for bin/fm-auto-teardown.sh, which cleans it up through ordinary
+# teardown under a "no PR merged" backlog note; the landed-work test still
+# decides. A task kept for any lasting reason (unlanded work, an open PR,
+# captain call or decision, a missing report, automatic cleanup off) is reported
+# once per generation, ticket, verdict and reason as a `check: ticket-closed`
+# notification. A run visits at most 20 tasks, starts none after 60 seconds,
+# and rotates state/.ticket-closed-cursor.
 
 fm_linear_api() {  # <query> <variables-json>; sets LINEAR_RESPONSE
   local payload
@@ -302,6 +333,16 @@ fm_linear_closed_due() {  # <state> <task>; sets LINEAR_CLOSED_URL
   fm_linear_pr_closed "$LINEAR_CLOSED_URL"
 }
 
+# A merge that left steps, once the team's GitHub automation has had a minute.
+fm_linear_merge_due() {  # <state> <task>; sets LINEAR_MERGE_URL
+  local file="$1/$2.linear-merge" since
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  since=$(sed -n '1p' "$file")
+  LINEAR_MERGE_URL=$(sed -n '2p' "$file")
+  case "$since" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$(($(date +%s) - since))" -ge 60 ]
+}
+
 fm_linear_idle_due() {  # <state> <task>; classifier owns all harness/backend facts
   local state=$1 task=$2 meta="$1/$2.meta" verdict signature old since now backend target harness
   [ -f "$meta" ] || return 1
@@ -332,11 +373,11 @@ fm_linear_idle_due() {  # <state> <task>; classifier owns all harness/backend fa
   [ "$((now - since))" -gt 86400 ]
 }
 
-# Each heartbeat refreshes ship records and dependency markers in rotation
-# within one ten-second budget, starting no task with less than five seconds
-# left. The cursor names the last task attempted, so a timed-out task waits for
-# its next turn instead of starving the rest. This is part of the existing
-# watcher, not a daemon.
+# Each heartbeat refreshes ship records, dependency markers and pending merge
+# confirmations in rotation within one ten-second budget, starting no task with
+# less than five seconds left. The cursor names the last task attempted, so a
+# timed-out task waits for its next turn instead of starving the rest. This is
+# part of the existing watcher, not a daemon.
 fm_linear_tick() {
   local state=${FM_STATE_OVERRIDE:-${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$LINEAR_DIR/.." && pwd)}}/state}
   local previous task ids file deadline=$((SECONDS + 10)) LINEAR_BOUND
@@ -347,9 +388,9 @@ fm_linear_tick() {
       [ "$(sed -n 's/^kind=//p' "$file" | tail -1)" = ship ] || continue
       task=${file##*/}; printf '%s\n' "${task%.meta}"
     done
-    for file in "$state"/*.linear-dependencies; do
+    for file in "$state"/*.linear-dependencies "$state"/*.linear-merge; do
       [ -f "$file" ] || continue
-      task=${file##*/}; printf '%s\n' "${task%.linear-dependencies}"
+      task=${file##*/}; task=${task%.linear-dependencies}; printf '%s\n' "${task%.linear-merge}"
     done
   } | LC_ALL=C sort -u | LC_ALL=C awk -v previous="$previous" '
     $0 > previous {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}')
@@ -366,7 +407,7 @@ fm_linear_tick() {
 fm_linear_event() {
   local event=$1 id=$2 url=${3:-} home state data config row project kind team ids
   local key_command key_count pattern label title body linked candidates issue issue_id issue_team state_id input
-  local idle_due=0 closed_due=0 attached
+  local idle_due=0 closed_due=0 merge_due=0 attached confirm
   local identifier marker pr_body create_id lock='' metadata meta_kind meta_project issue_type merged
   home=${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$LINEAR_DIR/.." && pwd)}}
   state=${FM_STATE_OVERRIDE:-$home/state}
@@ -396,17 +437,24 @@ fm_linear_event() {
   . "$LINEAR_DIR/fm-backlog-transition-lib.sh"
   # shellcheck source=bin/fm-wake-lib.sh
   . "$LINEAR_DIR/fm-wake-lib.sh"
+  # shellcheck source=bin/fm-merge-steps-lib.sh
+  . "$LINEAR_DIR/fm-merge-steps-lib.sh"
   # A heartbeat with nothing due must not contend for the lifecycle lock.
   if [ "$event" = refresh ]; then
+    if fm_linear_merge_due "$state" "$id"; then merge_due=1; fi
     if fm_linear_idle_due "$state" "$id"; then idle_due=1; fi
     if [ "$idle_due" = 0 ] && fm_linear_closed_due "$state" "$id"; then closed_due=1; fi
-    [ "$idle_due" = 1 ] || [ "$closed_due" = 1 ] || [ -f "$state/$id.linear-dependencies" ] || exit 0
+    [ "$merge_due" = 1 ] || [ "$idle_due" = 1 ] || [ "$closed_due" = 1 ] ||
+      [ -f "$state/$id.linear-dependencies" ] || exit 0
   fi
   if [ "${FM_LINEAR_CONTROL_LOCK_HELD:-0}" != 1 ]; then
     lock="$state/.control-$id.lock"
     fm_lock_acquire_wait "$lock"
     LINEAR_LOCK=$lock
     trap 'fm_lock_release "$LINEAR_LOCK"' EXIT
+  fi
+  if [ "$merge_due" = 1 ]; then
+    fm_linear_merge_due "$state" "$id" || merge_due=0
   fi
   if [ "$idle_due" = 1 ]; then
     fm_linear_idle_due "$state" "$id" || idle_due=0
@@ -415,14 +463,32 @@ fm_linear_event() {
     fm_linear_closed_due "$state" "$id" || closed_due=0
   fi
   if [ "$event" = refresh ]; then
-    [ "$idle_due" = 1 ] || [ "$closed_due" = 1 ] || [ -f "$state/$id.linear-dependencies" ] || exit 0
+    [ "$merge_due" = 1 ] || [ "$idle_due" = 1 ] || [ "$closed_due" = 1 ] ||
+      [ -f "$state/$id.linear-dependencies" ] || exit 0
   fi
-  if [ "$closed_due" = 1 ]; then url=$LINEAR_CLOSED_URL; fi
-  case "$event" in merge|closed) fm_pr_url_parse "$url" ;; *) [ "$closed_due" = 1 ] || url='' ;; esac
+  if [ "$merge_due" = 1 ]; then
+    url=$LINEAR_MERGE_URL
+    # A record naming no PR can never be confirmed.
+    fm_pr_url_parse "$url" || { rm -f "$state/$id.linear-merge"; exit 1; }
+  elif [ "$closed_due" = 1 ]; then
+    url=$LINEAR_CLOSED_URL
+  fi
+  case "$event" in
+    merge|closed) fm_pr_url_parse "$url" ;;
+    *) [ "$merge_due" = 1 ] || [ "$closed_due" = 1 ] || url='' ;;
+  esac
+  if [ "$event" = merge ]; then
+    fm_merge_steps_read "$data" "$id"
+    if [ "$FM_MERGE_STEPS_COUNT" -gt 0 ] && [ ! -e "$state/$id.linear-merge" ]; then
+      confirm=$(mktemp "$state/.$id.linear-merge.XXXXXX")
+      printf '%s\n%s\n' "$(date +%s)" "$url" > "$confirm"
+      mv "$confirm" "$state/$id.linear-merge"
+    fi
+  fi
   row=$(fm_backlog_row_show "$data" "$id" --full) || {
-    # An archived or removed task has no dependencies left to clear.
+    # An archived or removed task has no dependencies or merge left to sync.
     [ "$event" = refresh ] && printf '%s\n' "$row" | grep -q '^code: NOT_FOUND$' || exit 1
-    rm -f "$state/$id.linear-dependencies"
+    rm -f "$state/$id.linear-dependencies" "$state/$id.linear-merge"
     exit 0
   }
   body=$(fm_linear_field "$row" body)
@@ -538,7 +604,9 @@ fm_linear_event() {
     ;; esac
   case "$event" in dependencies|refresh)
     fm_linear_dependencies "$data" "$state" "$id" "$row" "$issue_id"
-    if [ "$event" = refresh ] && [ "$closed_due" = 1 ]; then
+    if [ "$event" = refresh ] && [ "$merge_due" = 1 ]; then
+      event=merge
+    elif [ "$event" = refresh ] && [ "$closed_due" = 1 ]; then
       event=closed
     elif [ "$event" = refresh ] && [ "$idle_due" = 1 ]; then
       event=idle
@@ -548,6 +616,8 @@ fm_linear_event() {
     ;; esac
   case "$event" in
     idle|teardown)
+      # A merged ship whose next stage still lists steps is still being worked.
+      ! fm_merge_steps_open "$data" "$id" || exit 0
       # Only the In Progress state this sync sets means a working ship. Other
       # states, including custom review or waiting states, and captain-held
       # work keep their status.
@@ -579,6 +649,8 @@ fm_linear_event() {
         if [ "${FM_LINEAR_RELAUNCH:-0}" = 1 ] && fm_linear_review_state "$issue"; then kind=''; fi
       else
         kind=completed
+        fm_merge_steps_read "$data" "$id"
+        [ "$FM_MERGE_STEPS_COUNT" -eq 0 ] || kind=started
       fi
       if [ -n "$kind" ]; then
         state_id=$(fm_linear_state "$issue_team" "$kind")
@@ -615,11 +687,221 @@ fm_linear_event() {
           'any(.data.issue.attachments.nodes[]?; (.url | rtrimstr("/")) == $url)' >/dev/null; then
       attached=1
     fi
-    [ "$attached" = 0 ] || return 0
-    fm_linear_api 'mutation AttachPR($input:AttachmentCreateInput!){attachmentCreate(input:$input){success}}' \
-      "$(jq -cn --arg id "$issue_id" --arg url "$url" '{input:{issueId:$id,url:$url,title:"Merged pull request"}}')"
-    printf '%s' "$LINEAR_RESPONSE" | jq -e '.data.attachmentCreate.success == true' >/dev/null
+    if [ "$attached" = 0 ]; then
+      fm_linear_api 'mutation AttachPR($input:AttachmentCreateInput!){attachmentCreate(input:$input){success}}' \
+        "$(jq -cn --arg id "$issue_id" --arg url "$url" '{input:{issueId:$id,url:$url,title:"Merged pull request"}}')"
+      printf '%s' "$LINEAR_RESPONSE" | jq -e '.data.attachmentCreate.success == true' >/dev/null
+    fi
+    [ "$merge_due" = 0 ] || rm -f "$state/$id.linear-merge"
   fi
+}
+
+# Keys read this run, one "<source>\t<key>" line each; never written anywhere.
+LINEAR_CLOSED_KEYS=
+# FM_LINEAR_API_KEY, taken out of the environment before any child starts.
+LINEAR_CLOSED_ENV_KEY=
+
+# Every config/linear-tickets line names teams and a key command.
+fm_linear_closed_sources_valid() {  # <config-dir>
+  local file=$1/linear-tickets line
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    printf '%s\n' "$line" | LC_ALL=C grep -Eqx '[A-Z][A-Z0-9]*(,[A-Z][A-Z0-9]*)*=[[:print:]]+' || return 1
+  done < "$file"
+}
+
+# Sets LINEAR_KEY for <team>: the config/linear-tickets line naming the team,
+# else config/linear's key, read as its sync reads it (FM_LINEAR_API_KEY, then
+# its single key_command).
+fm_linear_closed_key() {  # <config-dir> <team-key>
+  local config=$1 team=$2 source='' command='' line number=0 teams
+  LINEAR_KEY=
+  if [ -f "$config/linear-tickets" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      number=$((number + 1))
+      case "$line" in ''|'#'*) continue ;; esac
+      teams=${line%%=*}
+      case ",$teams," in *",$team,"*) source=tickets:$number; command=${line#*=}; break ;; esac
+    done < "$config/linear-tickets"
+  fi
+  if [ -z "$source" ] && [ -f "$config/linear" ]; then
+    source=linear
+    if [ -z "$LINEAR_CLOSED_ENV_KEY" ]; then
+      command=$(sed -n 's/^key_command=//p' "$config/linear")
+      case "$command" in ''|*$'\n'*) return 1 ;; esac
+    fi
+  fi
+  [ -n "$source" ] || return 1
+  LINEAR_KEY=$(printf '%s' "$LINEAR_CLOSED_KEYS" | awk -F '\t' -v want="$source" '$1 == want { print $2; exit }')
+  [ -z "$LINEAR_KEY" ] || return 0
+  if [ "$source" = linear ] && [ -n "$LINEAR_CLOSED_ENV_KEY" ]; then
+    LINEAR_KEY=$LINEAR_CLOSED_ENV_KEY
+  else
+    LINEAR_KEY=$(bash -c "$command" 2>/dev/null) || { LINEAR_KEY=; return 1; }
+  fi
+  case "$LINEAR_KEY" in ''|*$'\n'*|*$'\r'*|*$'\t'*) LINEAR_KEY=; return 1 ;; esac
+  LINEAR_CLOSED_KEYS="$LINEAR_CLOSED_KEYS$source"$'\t'"$LINEAR_KEY"$'\n'
+}
+
+# The task's ticket: its backlog body's single `Linear issue:` line, else the
+# task id itself when it is an identifier.
+fm_linear_closed_identifier() {  # <data-dir> <task-id>
+  local row body marker=''
+  if row=$(fm_backlog_row_show "$1" "$2" --full 2>/dev/null); then
+    body=$(fm_linear_field "$row" body 2>/dev/null) || body=
+    marker=$(printf '%s\n' "$body" | sed -n 's/^Linear issue: //p')
+    case "$marker" in *$'\n'*) return 1 ;; esac
+  fi
+  [ -n "$marker" ] || marker=$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')
+  printf '%s\n' "$marker" | LC_ALL=C grep -Eqx '[A-Z][A-Z0-9]*-[0-9]+' || return 1
+  printf '%s\n' "$marker"
+}
+
+# Prints done, canceled, duplicate, unassigned or open. Unassigned needs the
+# key's own user among the ticket's past assignees on a complete history page.
+# shellcheck disable=SC2016 # GraphQL variables are literal; JSON variables carry their values.
+fm_linear_closed_verdict() {  # <identifier>
+  fm_linear_api 'query Closure($id:String!){viewer{id} issue(id:$id){identifier state{type name} assignee{id} history(first:100){nodes{fromAssignee{id} toAssignee{id}} pageInfo{hasNextPage}}}}' \
+    "$(jq -cn --arg id "$1" '{id:$id}')" || return 1
+  printf '%s' "$LINEAR_RESPONSE" | jq -er --arg want "$1" '
+    .data.viewer.id as $me
+    | .data.issue
+    | select(.identifier == $want and ($me | type) == "string" and ($me | length) > 0)
+    | if .state.type == "completed" then "done"
+      elif .state.type == "canceled" then
+        (if (.state.name | ascii_downcase) == "duplicate" then "duplicate" else "canceled" end)
+      elif (.assignee.id // "") != $me
+        and any(.history.nodes[]?; (.fromAssignee.id // "") == $me or (.toAssignee.id // "") == $me)
+        then "unassigned"
+      else "open" end'
+}
+
+fm_linear_closed_record() {  # <record> <spawn-gen> <issue> <verdict> <observed-at> <reported>
+  local stage
+  [ ! -L "$1" ] || return 1
+  stage=$(mktemp "${1%/*}/.${1##*/}.XXXXXX") || return 1
+  if printf 'spawn_gen=%s\nissue=%s\nverdict=%s\nobserved_at=%s\nreported=%s\n' \
+      "$2" "$3" "$4" "$5" "$6" > "$stage" && mv -f "$stage" "$1"; then
+    return 0
+  fi
+  rm -f "$stage"
+  return 1
+}
+
+fm_linear_closed_one() {  # <state> <data> <config> <task-id>
+  local state=$1 data=$2 config=$3 id=$4 meta record kind gen identifier verdict pr pattern
+  local reason='' observed reported='' output line signature words
+  meta="$state/$id.meta"
+  record="$state/$id.ticket-closed"
+  [ -f "$meta" ] && [ ! -L "$meta" ] || return 0
+  kind=$(fm_meta_get "$meta" kind)
+  case "$kind" in ship|scout) ;; *) return 0 ;; esac
+  [ -z "$(fm_meta_get "$meta" remote_host)" ] || return 0
+  gen=$(fm_meta_get "$meta" spawn_gen)
+  [ -n "$gen" ] || return 0
+  if [ -f "$config/linear" ]; then
+    while IFS= read -r pattern; do
+      # shellcheck disable=SC2254 # Configured shell globs deliberately match patterns.
+      case "$id" in $pattern) return 0 ;; esac
+    done < <(sed -n 's/^exclude_task=//p' "$config/linear")
+  fi
+  identifier=$(fm_linear_closed_identifier "$data" "$id") || return 0
+  fm_linear_closed_key "$config" "${identifier%-*}" || return 0
+  verdict=$(fm_linear_closed_verdict "$identifier") || return 0
+  if [ "$verdict" = open ]; then
+    if [ -f "$record" ] && [ ! -L "$record" ]; then rm -f "$record"; fi
+    return 0
+  fi
+  observed=$(date +%s)
+  pr=$(fm_meta_get "$meta" pr)
+  FM_PR_RECORD_MERGED=
+  FM_PR_RECORD_STATE=
+  if [ "$kind" = ship ] && [ -n "$pr" ] && ! fm_linear_pr_closed "$pr"; then
+    # A merged PR belongs to the merge watch; an unreadable one waits a heartbeat.
+    case "$FM_PR_RECORD_MERGED:$FM_PR_RECORD_STATE" in
+      false:OPEN|false:open|false:opened) reason="kept: its PR $pr is still open"; observed= ;;
+      *) return 0 ;;
+    esac
+  fi
+  if [ -f "$record" ] && [ ! -L "$record" ] && [ "$(fm_meta_get "$record" spawn_gen)" = "$gen" ] \
+    && [ "$(fm_meta_get "$record" issue)" = "$identifier" ] \
+    && [ "$(fm_meta_get "$record" verdict)" = "$verdict" ]; then
+    reported=$(fm_meta_get "$record" reported)
+  fi
+  fm_linear_closed_record "$record" "$gen" "$identifier" "$verdict" "$observed" "$reported" || return 0
+  if [ -z "$reason" ] && [ -e "$config/auto-teardown" ]; then
+    output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" \
+      FM_CONFIG_OVERRIDE="$config" bash "$LINEAR_DIR/fm-auto-teardown.sh" "$id" 2>/dev/null) || true
+    line=$(printf '%s\n' "$output" | grep -F "auto-teardown: $id" | tail -1)
+    if [ ! -e "$meta" ]; then
+      printf 'ticket-closed: %s cleaned up; Linear %s %s\n' "$id" "$identifier" "$verdict"
+      return 0
+    fi
+    case "$line" in
+      "auto-teardown: $id kept: "*) reason="kept: ${line#"auto-teardown: $id kept: "}" ;;
+      "auto-teardown: $id: "*) reason="kept: ${line#"auto-teardown: $id: "}" ;;
+      *) return 0 ;;
+    esac
+  elif [ -z "$reason" ]; then
+    reason='kept: automatic cleanup is off in this home (config/auto-teardown)'
+  fi
+  reason=$(printf '%s' "$reason" | cut -c1-300)
+  signature="$gen|$identifier|$verdict|$reason"
+  [ "$signature" != "$reported" ] || return 0
+  case "$verdict" in
+    duplicate) words='a duplicate' ;;
+    unassigned) words="no longer assigned to the Linear key's user" ;;
+    *) words=$verdict ;;
+  esac
+  fm_wake_append check "ticket-closed:$id" \
+    "check: ticket-closed $id: Linear $identifier is $words, but the task was $reason. Relay this; cleanup is never forced." \
+    || return 0
+  fm_linear_closed_record "$record" "$gen" "$identifier" "$verdict" "$observed" "$signature" || true
+  printf 'ticket-closed: %s reported: %s\n' "$id" "$reason"
+}
+
+fm_linear_closed_tick() {
+  local home state data config previous ids file task start count=0
+  home=${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$LINEAR_DIR/.." && pwd)}}
+  state=${FM_STATE_OVERRIDE:-$home/state}
+  data=${FM_DATA_OVERRIDE:-$home/data}
+  config=${FM_CONFIG_OVERRIDE:-$home/config}
+  [ -f "$config/linear" ] || [ -f "$config/linear-tickets" ] || return 0
+  if ! fm_linear_closed_sources_valid "$config"; then
+    printf 'ticket-closed: config/linear-tickets has a malformed line; nothing was checked\n'
+    return 0
+  fi
+  command -v jq >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 || return 0
+  # Main owns cleanup; branch drains must not mutate tasks outside their grants.
+  [ "${FM_SUPERVISION_ACTOR:-main}" = main ] || return 0
+  LINEAR_CLOSED_ENV_KEY=${FM_LINEAR_API_KEY:-}
+  unset FM_LINEAR_API_KEY
+  export FM_HOME=$home
+  # shellcheck source=bin/fm-backend.sh
+  . "$LINEAR_DIR/fm-backend.sh"
+  # shellcheck source=bin/fm-tasks-axi-lib.sh
+  . "$LINEAR_DIR/fm-tasks-axi-lib.sh"
+  # shellcheck source=bin/fm-backlog-transition-lib.sh
+  . "$LINEAR_DIR/fm-backlog-transition-lib.sh"
+  # shellcheck source=bin/fm-wake-lib.sh
+  . "$LINEAR_DIR/fm-wake-lib.sh"
+  FM_TASKS_AXI_TIMEOUT=${FM_TASKS_AXI_TIMEOUT:-10}
+  previous=$(cat "$state/.ticket-closed-cursor" 2>/dev/null || true)
+  ids=$(for file in "$state"/*.meta; do
+      [ -f "$file" ] && [ ! -L "$file" ] || continue
+      task=${file##*/}; printf '%s\n' "${task%.meta}"
+    done | LC_ALL=C sort -u | LC_ALL=C awk -v previous="$previous" '
+      $0 > previous {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}')
+  start=$SECONDS
+  while IFS= read -r task; do
+    [ -n "$task" ] || continue
+    [ "$count" -lt 20 ] && [ $((SECONDS - start)) -lt 60 ] || break
+    count=$((count + 1))
+    printf '%s\n' "$task" > "$state/.ticket-closed-cursor"
+    fm_linear_closed_one "$state" "$data" "$config" "$task" || true
+  done <<< "$ids"
 }
 
 fm_linear_main() {
@@ -633,6 +915,7 @@ fm_linear_main() {
       fm_linear_event "$@"
       return 0
       ;;
+    closed-tickets) fm_linear_closed_tick; return 0 ;;
   esac
   config=${FM_CONFIG_OVERRIDE:-${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$LINEAR_DIR/.." && pwd)}}/config}/linear
   if [ ! -f "$config" ]; then
@@ -652,8 +935,16 @@ fm_linear_main() {
     return "$result"
   fi
   fm_run_timed "${LINEAR_BOUND:-10}" bash "$LINEAR_DIR/fm-linear-lib.sh" --run "$@" >/dev/null 2>&1 || result=$?
-  # Heartbeat refreshes revisit excluded, unmapped and unlinked work routinely.
-  [ "${1:-}" != refresh ] || case "$result" in 22|23|24) return 0 ;; esac
+  if [ "${1:-}" = refresh ]; then
+    # Work this sync skips, or a home without a credential, can never confirm a
+    # merge, so its pending confirmation retires instead of retrying forever.
+    case "$result:${2:-}" in
+      2[1-4]:*[!A-Za-z0-9._-]*|2[1-4]:) ;;
+      2[1-4]:*) rm -f "${FM_STATE_OVERRIDE:-${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$LINEAR_DIR/.." && pwd)}}/state}/$2.linear-merge" ;;
+    esac
+    # Heartbeat refreshes revisit excluded, unmapped and unlinked work routinely.
+    case "$result" in 22|23|24) return 0 ;; esac
+  fi
   case "$result" in
     0) ;;
     20) printf 'linear: sync off (no config)\n' >&2 ;;

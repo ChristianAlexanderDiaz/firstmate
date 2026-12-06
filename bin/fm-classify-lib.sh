@@ -193,6 +193,24 @@ status_last_work_line() {  # <status-file>
   printf '%s\n' "$last"
 }
 
+# The worker's own latest declaration: status_last_work_line without
+# informational `note:` events either. A supervisor's resolution or note after a
+# done, paused, or blocked line never turns that declaration back into work.
+status_last_declaration_line() {  # <status-file>
+  local f=$1 line last='' verb legacy_re
+  [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 1
+  legacy_re="^[[:space:]]*(${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT})"
+  while IFS= read -r line || [ -n "$line" ]; do
+    _fm_status_line_is_event "$line" "$legacy_re" || continue
+    status_line_verb "$line" verb
+    case "$verb" in
+      "${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}"|note) ;;
+      *) last=$line ;;
+    esac
+  done < "$f"
+  printf '%s\n' "$last"
+}
+
 # 0 when <verb> is exactly one recognized status verb, with no leftover token.
 _fm_status_verb_recognized() {  # <verb>
   case "$1" in
@@ -434,6 +452,20 @@ status_declared_wait_owner() {  # <status-line> -> owner, or nothing
   case "${rest#*\]}" in *\[wait=*) return 0 ;; esac
   [ "$owner" != captain ] || printf '%s\n' "$owner"
   return 0
+}
+
+# 0 when <task> authors a board registered in <state>: that worker waits on the
+# captain's answers. bin/fm-board.py owns board registration; a home with no
+# registration naming the task costs only a scan of its own sources.
+fm_board_authored() {  # <state-dir> <task-id>
+  local state=$1 task=$2 source
+  for source in "$state"/procevent/*.source; do
+    [ -f "$source" ] || continue
+    grep -qx "owner_task=$task" "$source" 2>/dev/null || continue
+    python3 "$_FM_CLASSIFY_LIB_DIR/fm-board.py" authored "$state" "$task" >/dev/null 2>&1
+    return
+  done
+  return 1
 }
 
 # Walk the status lines on stdin back from the newest event past resolved lines

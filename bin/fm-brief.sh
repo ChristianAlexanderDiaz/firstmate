@@ -14,6 +14,15 @@
 # charters still use a single `{TASK}` charter fill. Firstmate may adjust other
 # sections when the task genuinely deviates (e.g. working an existing external
 # PR instead of shipping a new one).
+# Every ship brief carries a `## Steps left after merge` declaration, rendered
+# with the Definition of done (bin/fm-dod-lib.sh) so promoted scouts get it too.
+# Firstmate lists the post-merge steps the ticket already names when it fills
+# the brief; the worker keeps the list current and copies it to
+# data/<id>/ready.md before reporting ready, along with the change summary and
+# PR URL or local branch. Empty means the ticket is done at merge; list any
+# remaining setup, secrets, infrastructure apply or later environment work even
+# when someone else owns it, and never clear a step merely because the code is
+# ready. bin/fm-merge-steps-lib.sh owns the field syntax and merge-time reader.
 # Usage: fm-brief.sh <task-id> <repo-name> --mode <no-mistakes|direct-PR|local-only> [--branch-prefix <prefix>] [--base-branch <branch>] [--forge <none|gerrit|forgejo|external> [--shape squash]] [--herdr-lab]
 #        fm-brief.sh <task-id> <repo-name> --scout [--base-branch <branch>] [--herdr-lab]
 #        fm-brief.sh <task-id> --secondmate {<project>...|--no-projects}
@@ -756,9 +765,9 @@ fi
 # Ship task: shape Setup / Rule 1 by this task's explicit delivery mode, validated
 # above, and render the Definition of done from its single owner, bin/fm-dod-lib.sh,
 # which bin/fm-promote.sh renders too so a promoted scout receives the same contract.
-# The block opens with the fixed "Delivery contract: mode=<mode>" line that
-# bin/fm-spawn.sh checks against its own explicit --mode and the project's
-# registered forge before launching.
+# After its merge-completion section, the block carries the fixed
+# "Delivery contract: mode=<mode>" line that bin/fm-spawn.sh checks against its
+# own explicit --mode and the project's registered forge before launching.
 case "$MODE" in
   direct-PR)
     SETUP2=""

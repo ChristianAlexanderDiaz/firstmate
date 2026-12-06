@@ -64,6 +64,8 @@ new_world() {
   printf 'r1\n' > "$w/main/README.md"
   mkdir -p "$w/main/bin" "$w/main/.agents/skills"
   printf 'echo a\n' > "$w/main/bin/tool.sh"
+  # Spawn resolves its launch's context prefix through the primary's own helper.
+  cp "$ROOT/bin/fm-context-launch.sh" "$w/main/bin/fm-context-launch.sh"
   printf 's1\n' > "$w/main/.agents/skills/note.md"
   git -C "$w/main" add -A
   git -C "$w/main" commit -qm c1
@@ -923,6 +925,8 @@ new_remote_world() {
   printf 'v1\n' > "$w/main/AGENTS.md"
   mkdir -p "$w/main/bin" "$w/main/.agents/skills"
   printf 'echo a\n' > "$w/main/bin/tool.sh"
+  # Spawn resolves its launch's context prefix through the primary's own helper.
+  cp "$ROOT/bin/fm-context-launch.sh" "$w/main/bin/fm-context-launch.sh"
   printf 's1\n' > "$w/main/.agents/skills/note.md"
   git -C "$w/main" add -A
   git -C "$w/main" commit -qm c1

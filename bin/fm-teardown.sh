@@ -41,6 +41,9 @@
 # lift the deferral (it authorizes discarding unlanded WORK, never the
 # captain's question), and bin/fm-captain-hold.sh answer stays the only act
 # that closes the call.
+# Without --force, a ship also REFUSES while its Steps left after merge
+# declaration lists steps or cannot be read (bin/fm-merge-steps-lib.sh), since
+# landed code is not a finished ticket.
 # REFUSES if the worktree holds work that has not LANDED, because cleanup
 # hard-resets/removes the worktree and kills its processes. Work has landed when it is
 # reachable from any remote-tracking branch (a fork counts as a remote, so
@@ -200,6 +203,9 @@
 # Usage: fm-teardown.sh <task-id> [--force] [--legacy-record]
 # Internal --auto <spawn-gen> requires current automatic eligibility under the
 # lifecycle locks and cannot be combined with discard or legacy acceptance.
+# When that eligibility is a closed or reassigned Linear ticket, the backlog
+# item closes with a "no PR merged" note and the Linear sync leaves the ticket
+# alone: Linear already holds the decision.
 #   --force skips ordinary-task dirty and landed-work checks, skips scout report
 #   checks, and discards secondmate child work for kind=secondmate. Only use it
 #   when the captain has explicitly said to discard the work.
@@ -562,9 +568,12 @@ fm_backlog_record_present "$META" "task record" "$STATE" || {
   echo "error: teardown refused after locking: $FM_BACKLOG_TRANSITION_ERROR" >&2
   exit 1
 }
+# The locked recheck names its completion proof: normal, or ticket-closed when
+# a closed or reassigned Linear ticket completes work that merged nothing.
+AUTO_COMPLETION=
 if [ -n "$AUTO_SPAWN_GEN" ]; then
-  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
-    FM_CONFIG_OVERRIDE="$CONFIG" "$SCRIPT_DIR/fm-auto-teardown.sh" --eligible "$ID" "$AUTO_SPAWN_GEN" || {
+  AUTO_COMPLETION=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
+    FM_CONFIG_OVERRIDE="$CONFIG" "$SCRIPT_DIR/fm-auto-teardown.sh" --eligible "$ID" "$AUTO_SPAWN_GEN") || {
     echo "REFUSED: task $ID is no longer eligible for automatic teardown; nothing was changed" >&2
     exit 1
   }
@@ -1201,6 +1210,19 @@ ORCA_PATH_MATCH_VERIFIED=0
 CLEANUP_RECOVERY=$TEARDOWN_CLEANUP_RECOVERY
 
 KIND=$TEARDOWN_META_KIND
+# A landed branch is not proof that its ticket is finished.
+if [ "$KIND" = ship ] && [ "$FORCE" != --force ]; then
+  # shellcheck source=bin/fm-merge-steps-lib.sh
+  . "$SCRIPT_DIR/fm-merge-steps-lib.sh"
+  if ! fm_merge_steps_read "$DATA" "$ID"; then
+    echo "REFUSED: task $ID has an unreadable Steps left after merge declaration in $DATA/$ID/brief.md; fix it before cleanup; nothing was changed" >&2
+    exit 1
+  fi
+  if [ "$FM_MERGE_STEPS_COUNT" -gt 0 ]; then
+    echo "REFUSED: task $ID still lists steps left after merge in $DATA/$ID/brief.md; clear each step once it is verified done, or the whole list when the ship will not merge, before cleanup; nothing was changed" >&2
+    exit 1
+  fi
+fi
 TEARDOWN_POOL_SLOT_LOST=0
 EXPECTED_TREEHOUSE_PROJECT_LOCK=
 if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ] \
@@ -1707,10 +1729,12 @@ work_is_landed() {
 
 # The completion links this teardown already holds locally. A scout's
 # deliverable is its report, a local-only ship lands on local main, and every
-# other ship carries the PR recorded on its own record.
+# other ship carries the PR recorded on its own record. A ship completed by a
+# closed or reassigned Linear ticket (state/<id>.ticket-closed) merged nothing,
+# and its note says so: "no PR merged: Linear <ISSUE> <verdict>".
 BACKLOG_DONE_ARGS=()
 backlog_done_args() {
-  local data_relative
+  local data_relative record issue verdict
   BACKLOG_DONE_ARGS=()
   case "$KIND" in
     scout)
@@ -1718,7 +1742,15 @@ backlog_done_args() {
       BACKLOG_DONE_ARGS=(--report "$data_relative/$ID/report.md")
       ;;
     *)
-      if [ "$MODE" = local-only ]; then
+      if [ "$AUTO_COMPLETION" = ticket-closed ]; then
+        record="$STATE/$ID.ticket-closed"
+        [ -f "$record" ] && [ ! -L "$record" ] || return 1
+        issue=$(fm_meta_get "$record" issue)
+        verdict=$(fm_meta_get "$record" verdict)
+        printf '%s\n' "$issue" | grep -Eqx '[A-Z][A-Z0-9]*-[0-9]+' || return 1
+        case "$verdict" in done|canceled|duplicate|unassigned) ;; *) return 1 ;; esac
+        BACKLOG_DONE_ARGS=(--note "no PR merged: Linear $issue $verdict")
+      elif [ "$MODE" = local-only ]; then
         BACKLOG_DONE_ARGS=(--note "local main")
       elif [ -n "$PR_URL" ]; then
         BACKLOG_DONE_ARGS=(--pr "$PR_URL")
@@ -3441,6 +3473,7 @@ cleanup_firstmate_home_children() {
     fm_wake_queue_prune_task "$sub_state" "$child_id" "$child_t" 2>/dev/null || true
     fm_backlog_atomic_transition remove "$sub_state/$child_id.meta" "task record" "$sub_state" || return 1
     rm -f "$sub_state/$child_id.turn-ended" "$sub_state/$child_id.progress" \
+      "$sub_state/$child_id.captain-wait" "$sub_state/$child_id.turn-limit" \
       "$(fm_wake_signal_seen_path "$sub_state" "$sub_state/$child_id.turn-ended")" \
       "$sub_state/$child_id.pi-ext.ts" "$sub_state/$child_id.omp-ext.ts" \
       "$sub_state/$child_id.grok-turnend-token" "$sub_state/$child_id.kimi-turnend-token" \
@@ -3449,6 +3482,9 @@ cleanup_firstmate_home_children() {
       "$sub_state/$child_id.claude-settings.json" "$sub_state/$child_id.devin-config.json" \
       "$sub_state/$child_id.polytoken-busy.sh" \
       "$sub_state/$child_id.usage-limit" \
+      "$sub_state/$child_id.control-stopped" "$sub_state/$child_id.auto-teardown-retry" \
+      "$sub_state/$child_id.presentation-close.log" "$sub_state/$child_id.presentation-close.pending" \
+      "$sub_state/$child_id.presentation-close.checksum" "$sub_state/$child_id.ticket-closed" \
       "$sub_state/.$child_id.branch-outcome-index"
     chmod u+w "$sub_state/$child_id.git-hooks" 2>/dev/null || true
     rm -rf "$sub_state/$child_id.git-hooks" "$sub_state/$child_id.push-guard" \
@@ -3708,7 +3744,8 @@ fi
 # status unchanged.
 LINEAR_TEARDOWN_UNLANDED=0
 LINEAR_TEARDOWN_BRANCH=
-if [ -f "$CONFIG/linear" ] && [ "$KIND" = ship ] && [ -z "$PR_URL" ] && teardown_owns_worktree; then
+if [ -f "$CONFIG/linear" ] && [ "$KIND" = ship ] && [ -z "$PR_URL" ] \
+    && [ "$AUTO_COMPLETION" != ticket-closed ] && teardown_owns_worktree; then
   LINEAR_TEARDOWN_BASE=$(landing_base_ref 2>/dev/null || true)
   if [ -d "$WT" ] && [ "$MODE" != local-only ] && [ -n "$LINEAR_TEARDOWN_BASE" ] \
       && [ -z "$(git -C "$WT" log --oneline HEAD --not "$LINEAR_TEARDOWN_BASE" -- 2>/dev/null || echo unreadable)" ]; then
@@ -3992,13 +4029,16 @@ rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
   "$STATE/$ID.pi-ext.ts" "$STATE/$ID.omp-ext.ts" "$STATE/$ID.grok-turnend-token" \
   "$STATE/$ID.kimi-turnend-token" "$STATE/$ID.muse-session" \
   "$STATE/$ID.muse-session-current" "$STATE/$ID.cursor-session" \
-  "$STATE/$ID.captain-wait" \
+  "$STATE/$ID.captain-wait" "$STATE/$ID.turn-limit" \
   "$STATE/$ID.control-relaunch" "$STATE/$ID.control-relaunch.meta-prior" \
   "$STATE/$ID.control-relaunch.brief-prior" "$STATE/$ID.control-relaunch.note" \
   "$STATE/$ID.reconcile-nudged" "$STATE/$ID.gemini-settings.json" \
   "$STATE/$ID.claude-settings.json" "$STATE/$ID.devin-config.json" \
   "$STATE/$ID.polytoken-busy.sh" \
   "$STATE/$ID.usage-limit" \
+  "$STATE/$ID.control-stopped" "$STATE/$ID.auto-teardown-retry" \
+  "$STATE/$ID.presentation-close.log" "$STATE/$ID.presentation-close.pending" \
+  "$STATE/$ID.presentation-close.checksum" "$STATE/$ID.ticket-closed" \
   "$STATE/.$ID.branch-outcome-index" \
   "$STATE/.secondmate-relaunch-$ID" "$STATE/.secondmate-relaunch-bound-$ID"
 # The steering inbox (bin/fm-task-inbox-lib.sh) is runtime state for the
@@ -4071,7 +4111,8 @@ if [ "$LINEAR_TEARDOWN_UNLANDED" = 1 ]; then
 fi
 # After worker cleanup, reconcile a recorded PR closed without merging;
 # the sync confirms the closure with the forge before touching the ticket.
-if [ -f "$CONFIG/linear" ] && [ "$KIND" = ship ] && [ -n "$PR_URL" ]; then
+if [ -f "$CONFIG/linear" ] && [ "$KIND" = ship ] && [ -n "$PR_URL" ] \
+    && [ "$AUTO_COMPLETION" != ticket-closed ]; then
   FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_DATA_OVERRIDE=$DATA FM_CONFIG_OVERRIDE=$CONFIG \
     FM_LINEAR_CONTROL_LOCK_HELD=1 bash "$SCRIPT_DIR/fm-linear-lib.sh" closed "$ID" "$PR_URL" || true
 fi

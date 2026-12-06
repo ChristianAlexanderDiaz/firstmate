@@ -89,6 +89,21 @@ neighbor() {
 neighbor_retained() { [ -f "$CASE/state/task-b.meta" ] && [ -d "$CASE/neighbor-wt" ] || fail 'unacknowledged neighbor was removed'; }
 
 # Eligibility-only regressions never invoke teardown or a runtime lifecycle.
+make_case remaining-steps
+printf '## Steps left after merge\n- Finish dev setup.\n' > "$CASE/data/task-a/brief.md"
+OUT=$(in_home "$ROOT/bin/fm-merge-local.sh" task-a 2>&1)
+assert_contains "$OUT" 'merge, 1 step left' 'local landing states remaining work'
+assert_contains "$(cat "$CASE/data/task-a/post-merge.md")" '- Finish dev setup.' 'manual backlog still retains next stage'
+if in_home "$ROOT/bin/fm-auto-teardown.sh" --eligible task-a auto-teardown-test; then fail 'unfinished ticket became eligible for cleanup'; fi
+rc=0
+in_home "$ROOT/bin/fm-teardown.sh" task-a > "$CASE/refusal" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail 'ordinary cleanup discarded next stage'
+assert_contains "$(cat "$CASE/refusal")" 'steps left after merge' 'cleanup names unfinished work'
+retained
+printf '## Steps left after merge\n\n' > "$CASE/data/task-a/brief.md"
+in_home "$ROOT/bin/fm-auto-teardown.sh" --eligible task-a auto-teardown-test || fail 'finished next stage could not be cleaned up'
+pass 'landing retains unfinished ticket until remaining steps are cleared'
+
 make_case resolved-completion
 land
 printf 'resolved [key=review]: recorded\nresolved: acknowledged\n' >> "$CASE/state/task-a.status"
@@ -233,8 +248,11 @@ sed 's/harness=grok/harness=claude/' "$CASE/state/task-b.meta" > "$CASE/meta"
 mv "$CASE/meta" "$CASE/state/task-b.meta"
 in_home "$ROOT/bin/fm-busy-event.sh" arm "$CASE/state" task-b --state idle --source claude-hook --event Stop >/dev/null
 : > "$CASE/batch-calls"
-OUT=$(in_home env FM_TEST_PR_STATE=MERGED FM_CHECK_INTERVAL=0 FM_SIGNAL_GRACE=0 \
-  FM_HEARTBEAT=999999 timeout 60 bash "$ROOT/bin/fm-watch.sh") || fail "batch watcher failed: $OUT"
+# The repository's portable bound; GNU timeout is absent on stock macOS.
+# shellcheck disable=SC2016 # The child shell expands its positional arguments.
+OUT=$(in_home env FM_TEST_PR_STATE=MERGED FM_CHECK_INTERVAL=0 FM_SIGNAL_GRACE=0 FM_HEARTBEAT=999999 \
+  bash -c '. "$1/bin/fm-timeout-lib.sh"; fm_run_timed 60 bash "$1/bin/fm-watch.sh"' _ "$ROOT") \
+  || fail "batch watcher failed: $OUT"
 case "$OUT" in *'check: '*'task-a.check.sh: merged'*) ;; *) fail "batch merge was not surfaced: $OUT" ;; esac
 [ "$(wc -l < "$CASE/batch-calls")" -eq 1 ] || fail 'watcher performed more than one batch read in its sweep'
 [ ! -e "$CASE/state/task-a.check.sh" ] || fail 'merged task did not leave the polling list'
@@ -542,7 +560,7 @@ for verdict in captain routine; do
   rm "$CASE/config/supervision-host-off"
   printf 'claude\n' > "$CASE/config/supervision-host"
   PAYLOAD=$(printf '%0600d' 0)
-  if [ "$verdict" = captain ]; then first=task-b; last=task-a; else first=task-a; last=task-b; fi
+  if [ "$verdict" = captain ]; then first='task-b'; last='task-a'; else first='task-a'; last='task-b'; fi
   in_home "$ROOT/bin/fm-branch-outcome.sh" append --task "$first" --verdict "$verdict" --summary "$first $PAYLOAD" >/dev/null
   i=1
   while [ "$i" -le 6 ]; do
@@ -583,5 +601,166 @@ SH
     retired; neighbor_retained
   fi
 done
+
+# A closed or reassigned Linear ticket completes unfinished work that merged
+# nothing, recorded by the closed-ticket check for this spawn generation.
+ticket_record() {  # <verdict> [observed-at] [spawn-gen]
+  printf 'spawn_gen=%s\nissue=TOOL-9\nverdict=%s\nobserved_at=%s\nreported=\n' \
+    "${3:-auto-teardown-test}" "$1" "${2:-$(date +%s)}" > "$CASE/state/task-a.ticket-closed"
+}
+eligible_proof() { in_home "$ROOT/bin/fm-auto-teardown.sh" --eligible task-a auto-teardown-test; }
+make_case ticket-closed-eligibility
+printf 'working: building the fix\n' > "$CASE/state/task-a.status"
+if eligible_proof >/dev/null; then fail 'unfinished work without a closed ticket was eligible'; fi
+ticket_record 'done' "$(( $(date +%s) - 7300 ))"
+if eligible_proof >/dev/null; then fail 'a closed-ticket reading over two hours old was eligible'; fi
+ticket_record 'done' '' other-generation
+if eligible_proof >/dev/null; then fail "another generation's closed ticket was eligible"; fi
+ticket_record 'done'
+OUT=$(eligible_proof) || fail 'a closed ticket did not complete idle unfinished work'
+[ "$OUT" = ticket-closed ] || fail "eligibility named the wrong proof: $OUT"
+printf 'keep_open=1\n' >> "$CASE/state/task-a.meta"
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a kept: kept open on purpose (keep_open=1)' 'a kept-open task did not say why'
+grep -vx 'keep_open=1' "$CASE/state/task-a.meta" > "$CASE/meta"
+mv "$CASE/meta" "$CASE/state/task-a.meta"
+in_home "$ROOT/bin/fm-busy-event.sh" apply "$CASE/state" task-a busy --current-gen --source claude-hook --event UserPromptSubmit
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a waiting: the worker is still working' 'a busy worker was not left to work'
+[ ! -e "$CASE/state/task-a.auto-teardown-retry" ] || fail 'a busy worker was remembered for cleanup'
+in_home "$ROOT/bin/fm-busy-event.sh" apply "$CASE/state" task-a idle --current-gen --source claude-hook --event Stop
+# shellcheck disable=SC2016 # The child shell expands its positional arguments.
+RECORD=$(in_home bash -c '. "$1/bin/fm-task-inbox-lib.sh"; fm_task_inbox_write "$2" task-a "new instruction"' _ "$ROOT" "$CASE/state")
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a waiting: a steer is still unread' 'an unread steer did not hold cleanup'
+mv "$RECORD" "$CASE/state/task-a.inbox/handled/"
+printf 'working: building the fix\nneeds-decision [key=scope]: which scope\n' > "$CASE/state/task-a.status"
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a kept: an open decision' 'an open decision did not keep the task'
+printf 'working: building the fix\n' > "$CASE/state/task-a.status"
+fm_test_tasks_toml "$CASE/.tasks.toml"
+printf '## In flight\n\n## Queued\n\n## Done\n' > "$CASE/data/backlog.md"
+in_home "$ROOT/bin/fm-captain-hold.sh" hold task-a --title 'scope call' --reason 'pick a scope' >/dev/null
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a kept: an open captain call' 'an open captain call did not keep the task'
+# A backlog that cannot be read is not proof that no captain call is open.
+mv "$CASE/data/backlog.md" "$CASE/backlog.saved"
+mkdir "$CASE/data/backlog.md"
+OUT=$(run_auto)
+rmdir "$CASE/data/backlog.md"
+mv "$CASE/backlog.saved" "$CASE/data/backlog.md"
+assert_contains "$OUT" 'auto-teardown: task-a kept: its captain calls could not be read' 'an unreadable backlog was read as no captain call'
+retained
+pass 'a closed ticket completes idle unfinished work, and every lasting reason to keep it is named'
+
+make_case ticket-closed-scout
+sed 's/kind=ship/kind=scout/' "$CASE/state/task-a.meta" > "$CASE/meta"
+mv "$CASE/meta" "$CASE/state/task-a.meta"
+printf 'working: still investigating\n' > "$CASE/state/task-a.status"
+ticket_record canceled
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a kept: no report yet' 'a scout without its report was not kept'
+retained
+pass 'a closed-ticket scout still needs its report'
+
+make_case ticket-closed-unlanded
+printf 'working: building the fix\n' > "$CASE/state/task-a.status"
+ticket_record canceled
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a: REFUSED: local-only worktree' 'unlanded work was not refused by teardown'
+retained
+git -C "$CASE/wt" cat-file -e "$(git -C "$CASE/wt" rev-parse fm/task-a):change" || fail 'the unlanded commit was lost'
+[ -f "$CASE/state/task-a.auto-teardown-retry" ] || fail 'the refused closed-ticket cleanup was not remembered'
+pass 'a closed ticket never removes a copy that holds unlanded work'
+
+make_case ticket-closed-steps-left
+land
+printf 'working: finishing the next stage\n' > "$CASE/state/task-a.status"
+ticket_record 'done'
+printf '## Steps left after merge\n- Apply production infrastructure.\n' > "$CASE/data/task-a/brief.md"
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a kept: steps left after merge' 'a closed ticket hid steps left after merge'
+[ ! -e "$CASE/state/task-a.auto-teardown-retry" ] || fail 'listed steps were remembered as finished work'
+printf '## Steps left after merge\nUnstructured work remains.\n' > "$CASE/data/task-a/brief.md"
+OUT=$(run_auto)
+assert_contains "$OUT" 'auto-teardown: task-a kept: its steps left after merge cannot be read' 'an unreadable declaration was not named'
+retained
+pass 'a closed ticket never cleans up a ship whose steps left after merge remain'
+
+if command -v tasks-axi >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  # The heartbeat check end to end: Linear reads the ticket closed, and the
+  # task is cleaned up with an honest note, or kept and reported once.
+  ticket_case() {  # <name> <state-type> <state-name>
+    make_case "$1"
+    rm "$CASE/config/backlog-backend"
+    fm_test_tasks_toml "$CASE/.tasks.toml"
+    printf '## In flight\n\n## Queued\n\n## Done\n' > "$CASE/data/backlog.md"
+    (cd "$CASE" && tasks-axi add task-a 'Sample work' --kind ship --body 'Linear issue: TOOL-9' >/dev/null \
+      && tasks-axi start task-a >/dev/null)
+    printf 'TOOL=printf fake-key\n' > "$CASE/config/linear-tickets"
+    printf 'working: building the fix\n' > "$CASE/state/task-a.status"
+    jq -cn --arg type "$2" --arg name "$3" '{data:{viewer:{id:"me"},issue:{identifier:"TOOL-9",
+      state:{type:$type,name:$name},assignee:{id:"me"},history:{nodes:[],pageInfo:{hasNextPage:false}}}}}' \
+      > "$CASE/closure.json"
+    cat > "$FAKEBIN/curl" <<'PY'
+#!/usr/bin/env python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ['FM_HOME'])
+argv = sys.argv[1:]
+assert sys.stdin.read() == 'Authorization: fake-key\n'
+payload = json.loads(argv[argv.index('--data-binary') + 1])
+assert payload['query'].startswith('query Closure'), payload['query']
+with (root / 'closure-requests').open('a') as f:
+    f.write(payload['variables']['id'] + '\n')
+print((root / 'closure.json').read_text())
+PY
+    chmod +x "$FAKEBIN/curl"
+  }
+  closed_tickets() { in_home bash "$ROOT/bin/fm-linear-lib.sh" closed-tickets; }
+
+  ticket_case ticket-closed-cleanup completed Done
+  land
+  OUT=$(closed_tickets)
+  assert_contains "$OUT" 'ticket-closed: task-a cleaned up; Linear TOOL-9 done' 'a closed ticket with landed work was not cleaned up'
+  retired
+  [ ! -e "$CASE/state/task-a.ticket-closed" ] || fail 'cleanup left the closed-ticket record'
+  (cd "$CASE" && tasks-axi show task-a --full) > "$CASE/row" 2>&1 || true
+  assert_contains "$(cat "$CASE/row")" 'state: done' 'cleanup did not close the work item'
+  assert_contains "$(cat "$CASE/data/backlog.md" "$CASE/data/done-archive.md" 2>/dev/null)" \
+    'no PR merged: Linear TOOL-9 done' 'cleanup did not record that no PR merged'
+  pass 'a closed ticket cleans up landed work under a no-PR note'
+
+  ticket_case ticket-closed-kept canceled Duplicate
+  OUT=$(closed_tickets)
+  assert_contains "$OUT" 'ticket-closed: task-a reported: kept: REFUSED: local-only worktree' 'kept unlanded work was not reported'
+  retained
+  present_wakes
+  assert_contains "$OUT" 'ticket-closed task-a: Linear TOOL-9 is a duplicate, but the task was kept: REFUSED: local-only worktree' \
+    'the kept task was not raised for firstmate'
+  ack_wakes
+  OUT=$(closed_tickets)
+  assert_not_contains "$OUT" 'reported' 'an unchanged kept task was reported twice'
+  retained
+  printf '%s\n' '{"data":{"viewer":{"id":"me"},"issue":{"identifier":"TOOL-9","state":{"type":"started","name":"In Progress"},"assignee":{"id":"me"},"history":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}' \
+    > "$CASE/closure.json"
+  closed_tickets >/dev/null
+  [ ! -e "$CASE/state/task-a.ticket-closed" ] || fail 'a reopened ticket kept its closed record'
+  retained
+  pass 'a closed ticket over unlanded work is reported once and never forced; a reopened ticket clears it'
+
+  ticket_case ticket-closed-reassigned started 'In Progress'
+  land
+  printf '%s\n' '{"data":{"viewer":{"id":"me"},"issue":{"identifier":"TOOL-9","state":{"type":"started","name":"In Progress"},"assignee":{"id":"someone-else"},"history":{"nodes":[{"fromAssignee":{"id":"me"},"toAssignee":{"id":"someone-else"}}],"pageInfo":{"hasNextPage":false}}}}}' \
+    > "$CASE/closure.json"
+  rm "$CASE/config/auto-teardown"
+  OUT=$(closed_tickets)
+  assert_contains "$OUT" 'ticket-closed: task-a reported: kept: automatic cleanup is off in this home (config/auto-teardown)' \
+    'a home without automatic cleanup did not report the reassigned ticket'
+  retained
+  [ "$(sed -n 's/^verdict=//p' "$CASE/state/task-a.ticket-closed")" = unassigned ] || fail 'the reassignment was not recorded'
+  pass 'a ticket reassigned away is recorded, and a home without automatic cleanup is told instead'
+else
+  printf 'ok - skipped the closed-ticket check end to end (tasks-axi or jq is not installed)\n'
+fi
 
 printf 'PASS: task-scoped acknowledgement cleanup and ordinary teardown safety\n'

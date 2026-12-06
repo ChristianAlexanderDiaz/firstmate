@@ -467,9 +467,11 @@ feed_keyed_answers() {  # <adapter> <source-id> <result-file>
   origin=$("$SCRIPT_DIR/fm-captain-hold.sh" binding "$id" 2>/dev/null) || return 1
   [ -n "$origin" ] || return 1
   seq=$(fm_procevent_result_sequence "$result") || return 1
+  # --result names the capture so the intake can record any completion receipt
+  # its binding asks for; it changes nothing about which answers are fed.
   "$script" answers "$result" 2>/dev/null \
     | "$SCRIPT_DIR/fm-captain-hold.sh" answers "$origin" \
-        --source "the captured result $id sequence $seq" >/dev/null 2>&1
+        --source "the captured result $id sequence $seq" --result "$result" >/dev/null 2>&1
 }
 
 feed_reconcile_requests() {  # <adapter> <source-id> <result-file>
@@ -1210,6 +1212,7 @@ cmd_start() {
     reservation_dir=$(fm_procevent_capture_reservation_prepare "$STATE") \
       || die "cannot retain the external capture reservation boundary"
     exec 6<"$reservation_dir" || die "cannot retain the external capture reservation boundary"
+    # shellcheck disable=SC2034 # Read in this shell by the sourced fm-procevent-lib.sh capture helpers.
     FM_PROCEVENT_CAPTURE_PINNED_INBOX=1
     export FM_PROCEVENT_CAPTURE_INBOX_FD=8
     runner="$id.runner"

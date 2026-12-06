@@ -288,33 +288,55 @@ In a separate single send observation, the baseline took 3015 ms and recorded on
 These individual observations are not throughput measurements, and the later findings-status read adds up to three seconds to the documented bound.
 Live Herdr behavior still requires a post-merge check in an authorized isolated lab.
 
-## Workers parked for a captain answer
+## Worker parking and turn ceiling
 
-Verified on 2026-11-21 with GNU Bash 5.2.21 and inert lifecycle fixtures:
+Verified on 2026-12-06 with GNU Bash 5.3.9 and inert lifecycle fixtures:
 
 ```sh
 bash bin/fm-test-run.sh tests/fm-control.test.sh
-bash bin/fm-test-run.sh tests/fm-captain-hold-lifecycle.test.sh
+bash bin/fm-test-run.sh tests/fm-crew-state.test.sh
+bash bin/fm-test-run.sh tests/fm-control-relaunch.test.sh
 FM_TEST_ONLY=test_deliberate_captain_park_does_not_request_recovery bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
+FM_TEST_ONLY=test_worker_limits_watch_dispatch bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
+FM_TEST_ONLY=test_worker_limits_sampling_cadence bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
+FM_TEST_ONLY=test_parked_wait_due_surfaces_once bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
+FM_TEST_ONLY=test_closed_parked_wait_keeps_its_lifecycle bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
+FM_TEST_ONLY=test_deliberate_captain_park_escalates_unread_steer bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
 FM_TEST_ONLY=test_exited_wait_recovery bash bin/fm-test-run.sh tests/fm-watch-triage.test.sh
+FM_TEST_ONLY=test_release_frees_held_work bash bin/fm-test-run.sh tests/fm-captain-hold-lifecycle.test.sh
 ```
 
-Observed output:
+Observed output, among the suites' other passing lines:
 
 ```text
+ok - worker waits: 30m idle captain and 24h other bounds, unknown state interrupted first, busy waits deferred, replacement clock, active-run and board guards, resume and one notice
+ok - worker waits: a backend without recovery-grade liveness is refused once, never exited
+ok - worker waits: a resume that fails after parking is reported once
+ok - turn ceiling: exact boundary despite progress, interrupt then exit including settling adapters, unknown adapter, board exemption, completion/generation reset and once-only report
 ok - captain parking: 1800s boundary, preserved work, and busy/unknown/owner/generation/answer guards
 ok - captain parking rechecks decision and busy state immediately before exit submission
-ok - captain parking: answer identity, exactly one relaunch, durable answer across interruption
-ok - release frees held work with the captain's words recorded and the body preserved
+ok - captain parking: resume first, explicit unavailable fallback, safe refusals and exactly-once answer
+ok - intentional wait and turn-ceiling exits remain visible without contaminating a replacement
+ok - intentional wait and turn-ceiling exits keep their reasons after the worker pane closes
+ok - Herdr parking: a resolved wait resumes its parked worker after its pane closed, whether the address is gone or reused
 ok - deliberate captain parking suppresses exited-wait recovery; failures use its existing marker
-ok - exited gate and pause wake promptly, throttle repeats, and clear on relaunch
+ok - watcher enforces limits for unarmed active workers and reports intentional stops once
+ok - watcher checks idle workers every probe and busy or unarmed workers on the slower limit cadence
+ok - a parked wait surfaces its declared clearing time once, only when it passes after parking
+ok - a parked wait behind a closed pane keeps its answer check and once-only notices without pane recovery
+ok - deliberate captain park escalates an unread instruction
+ok - exited gate, pause and unfinished work repeat recovery alerts until relaunch
+ok - release frees held work with the captain's words recorded and the body preserved
 ```
 
 The control cases drive the executable against a stub backend CLI, a controlled clock, and disposable task records; answer-delivery cases replace the lifecycle functions with inert recorders.
+The ceiling cases include a stub interrupt that ends the turn, so the ceiling's own interrupt cannot refuse its exit.
+The crew-state cases read disposable records through a stub Herdr CLI, including a closed pane whose address is gone or holds another task's worker.
+The Herdr parking case drives the executable through a stub Herdr CLI from a closed, parked presentation to a fresh tab, and checks that a reused address receives no input.
 The hold lifecycle case checks the exact retained answer identity, including refusal after a re-hold or a later answer.
 The watcher cases use disposable records and stubbed control, tmux, Herdr, and no-mistakes commands.
-They prove parking policy and recovery integration, not live vendor classification or live lifecycle behavior.
-No vendor-emitted liveness signature changed, and the existing control capability checks still exclude unverified backends.
+They prove parking, ceiling, and recovery integration, not live vendor classification or live lifecycle behavior.
+No vendor-emitted signal changed: the ceiling reuses each harness's recorded interrupt and exit inputs, and the existing control capability checks still exclude unverified backends.
 Live Herdr lifecycle validation remains unverified and requires an authorized isolated lab.
 The policy owner is `bin/fm-captain-wait-lib.sh`; lifecycle implementation remains in `bin/fm-control.sh`.
 
@@ -1948,7 +1970,50 @@ ok - a recycled endpoint creates a fresh workspace and preserves its current liv
 
 These tests cover exited-worker closure, live-process and foreign-pane refusal, preserved waiting decisions, interrupted publication, and relaunch with missing or recycled endpoint IDs.
 [`bin/fm-presentation-close.sh`](../../bin/fm-presentation-close.sh) owns the recovery metadata contract.
-Real-server sidebar removal, restoration, and focus behavior remain unverified for this change until `tests/fm-presentation-close-e2e.test.sh` passes in the guarded named Herdr lab with the default-session tripwire intact.
+On 2026-12-05, the real-server proof passed on macOS arm64 against Herdr 0.9.3, protocol 22, in a guarded named lab session with the default-session tripwire intact; no model agent was exercised.
+The command was:
+
+```sh
+FM_PRESENTATION_LAB_SESSION=$(bin/fm-herdr-lab.sh name tool-210) bash tests/fm-presentation-close-e2e.test.sh
+```
+
+Its relaunch and repair results included:
+
+```text
+ok - stopping a resumed worker closes the tab its resume opened
+ok - a relaunched worker gets a projected tab bound in its journal, and stopping it closes that tab
+ok - a second relaunch keeps the same label and its stop closes the tab again
+ok - the repair dry run lists its plan and changes nothing
+ok - the repair re-adopts live workers and closes only agent-free spaces
+ok - a re-adopted worker loses its tab when it stops
+```
+
+That run covers real-server sidebar removal and restoration for stopped, resumed, and relaunched workers and the one-time `--repair` pass.
+Another run of the suite on 2026-12-05, against the same Herdr version on macOS 27.0 arm64 in a named lab session that `bin/fm-herdr-lab.sh` provisioned and tore down with the default-session tripwire intact, used the suite runner:
+
+```sh
+bash bin/fm-test-run.sh --jobs 1 tests/fm-presentation-close-e2e.test.sh
+```
+
+Its relaunch results included the conflicting-record cases:
+
+```text
+ok - public relaunch restores workspace and process, preserving work and task identity
+ok - a recycled endpoint creates a fresh workspace and preserves its current live owner
+ok - conflicting records refuse relaunch despite a matching label and preserve the other worker PID and worktree
+ok - a stale record naming the same endpoint leaves its proven live owner in control
+FM_TEST_SUMMARY total=1 failed=0 skipped_gate=0 duration_ms=71941
+```
+
+The relaunch refused while another task's record named the same pane and the live process ran in that task's worktree, and the other worker's process and both records stayed unchanged:
+
+```text
+error: task live's endpoint fm-lab-presentation-54083-10173:w3:p2 is also recorded by task occupant, and the process there is not proven to run in task live's own worktree; refusing to act on a worker that may belong to another task
+error: task live's endpoint reads 'ambiguous' rather than a positively classified state; refusing to send a lifecycle command into an unattributed endpoint
+error: relaunch of live failed while stopping the old agent and its state is 'ambiguous', so it was not proven stopped; its original instructions were restored and the durable record was retained for recovery
+```
+
+The suite asserts workspace removal, restoration, and refusal through Herdr's own reads; it does not assert sidebar focus.
 
 ### Per-home and presentation topology
 
@@ -2513,6 +2578,30 @@ The feature does not inspect harness output or introduce harness-specific state 
 Non-Herdr backends return before any viewer mutation.
 Task teardown cleanup of a recorded viewer, including one beside a chat pane from before a relaunch, is covered through the real `bin/fm-teardown.sh` by `test_herdr_flat_teardown_closes_recorded_viewer` in `tests/fm-teardown.test.sh`; this record does not include an observed run of that case.
 Live Herdr lifecycle verification was unavailable on this host because the lab helper could not establish its required running-default-session tripwire; this record makes no live-backend claim for the new pane behavior.
+
+### Viewer beside a stopped worker
+
+Verified on 2026-12-06 on macOS 27.0 (Darwin 27.0.0) with Herdr 0.9.3, no-mistakes custom-v1.102.0-138-g0cd4ec56, GNU Bash 5.3.9, jq 1.8.2, and Perl 5.34.1, in a guarded named lab session:
+
+```sh
+FM_PRESENTATION_LAB_SESSION=$(bin/fm-herdr-lab.sh name tool-213) bash tests/fm-presentation-close-e2e.test.sh
+```
+
+Observed output, for the cases that cover a pane beside the worker:
+
+```text
+ok - a stopped worker whose tab also holds a no-mistakes viewer loses the whole tab
+ok - a stopped worker whose tab also runs an unknown process keeps its tab
+ok - a live worker keeps its tab even beside a viewer
+ok - a finished worker beside a no-mistakes viewer is stopped after its grace period and its whole tab closes
+ok - a worker that finished inside its grace period keeps its tab and agent
+```
+
+Every other case in that run also reported `ok`, and the run exited 0 with the default session unchanged.
+`FM_PRESENTATION_STUB=1` runs the same cases against the recording CLI, and `test_viewer_tree_accepts_only_a_real_no_mistakes_viewer` in `tests/fm-backend-herdr.test.sh` pins the process proof with real processes.
+Those cases use a Perl stand-in whose command line reads `no-mistakes attach --run R1`.
+In the same lab, a real `no-mistakes attach --run <id>` view opened in a split pane read `no-mistakes attach --run <id>` from `ps -o args=`, stayed open with no child process, and was a direct child of the pane's shell; its kernel name was the installed executable's truncated name, so the proof reads the command line rather than the kernel name.
+Re-run the lab command after a no-mistakes upgrade that could change how `attach` runs.
 
 ### Secondmate retirement record guard
 

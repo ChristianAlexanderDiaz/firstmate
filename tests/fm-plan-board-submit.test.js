@@ -69,7 +69,8 @@ console.log('ok - generated board queues versioned choices and enforces the answ
 sends = 0;
 const all = send([['direction', 'overview', ''], ['review-length', 'short', ''], ['defaults', '', 'use list price'], ['go', 'go', '']]);
 assert.strictEqual(all.sent, 4);
-assert.strictEqual(all.message, 'Sent.');
+assert.strictEqual(all.message, 'Sent 4 answers.');
+assert.ok(!all.failed);
 assert.strictEqual(sends, 1);
 const batch = queued.slice(3);
 assert.strictEqual(new Set(batch.map(item => item.context.data.submission)).size, 1);
@@ -82,9 +83,32 @@ assert.strictEqual(send([['review-length', 'short', ''], ['rollout', '', 'reconc
 assert.strictEqual(queued.length, 7);
 assert.strictEqual(sends, 1);
 assert.match(send([]).message, /Pick an answer/);
-assert.match(window.fmPlanBoard.send(null, [{ question: 'rollout', title, selection: 'next', note: '', element: {} }]).message, /Preview only/);
-assert.match(window.fmPlanBoard.send({}, [{ question: 'rollout', title, selection: 'next', note: '', element: {} }]).message, /Preview only/);
+const one = [{ question: 'rollout', title, selection: 'next', note: '', element: {} }];
+assert.strictEqual(window.fmPlanBoard.send(lavish, one).message, 'Sent 1 answer.');
+assert.strictEqual(queued.length, 8);
+assert.strictEqual(sends, 2);
+queued.pop();
+for (const away of [null, {}]) {
+  const result = window.fmPlanBoard.send(away, one);
+  assert.ok(result.failed && result.sent === 0, JSON.stringify(result));
+  assert.match(result.message, /^Not sent: this page is not open in Lavish/);
+}
 assert.strictEqual(queued.length, 7);
 const quiet = { queuePrompt: (prompt, context) => queued.push({ prompt, context }) };
-assert.strictEqual(window.fmPlanBoard.send(quiet, [{ question: 'rollout', title, selection: 'next', note: '', element: {} }]).message, 'Queued for sending.');
+const held = window.fmPlanBoard.send(quiet, one);
+assert.deepStrictEqual([held.sent, held.queued, held.failed], [0, 1, undefined]);
+assert.match(held.message, /^Not sent yet: press Send to Agent/);
+assert.strictEqual(queued.length, 8);
 console.log('ok - one send delivers every answer under its own key, or none when one is refused');
+
+// The board says plainly when a send did not happen, so a press never looks sent when it was not.
+for (const broken of [
+  { queuePrompt: () => { throw new Error('gone'); }, sendQueuedPrompts: () => { sends += 1; } },
+  { queuePrompt: () => {}, sendQueuedPrompts: () => { throw new Error('gone'); } },
+]) {
+  const result = window.fmPlanBoard.send(broken, one);
+  assert.ok(result.failed && result.sent === 0, JSON.stringify(result));
+  assert.match(result.message, /^Not sent: something went wrong/);
+}
+assert.strictEqual(sends, 2);
+console.log('ok - a send that fails or cannot reach Lavish says Not sent instead of Sent');

@@ -443,6 +443,8 @@ new_git_world() {
   printf '%s\n' "instructions" > "$root/AGENTS.md"
   mkdir -p "$root/bin" "$root/.agents/skills"
   printf '%s\n' "echo spawn" > "$root/bin/fm-spawn.sh"
+  # Spawn resolves its launch's context prefix through the primary's own helper.
+  cp "$ROOT/bin/fm-context-launch.sh" "$root/bin/fm-context-launch.sh"
   printf '%s\n' "skill" > "$root/.agents/skills/example.md"
   git -C "$root" add -A
   git -C "$root" commit -qm initial

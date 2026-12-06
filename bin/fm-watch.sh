@@ -25,8 +25,14 @@
 # 15s poll), plus other work in the serial poll. Repeat recovery wakes use
 # FM_STALE_ESCALATE_SECS while recovery remains necessary. Only tmux and herdr provide
 # recovery-grade agent liveness; unknown/unverified backends keep existing behavior.
-# The same probe schedules conditional captain-wait exit/relaunch through
+# The same probe schedules conditional worker-limit exit/relaunch through
 # fm-control; bin/fm-captain-wait-lib.sh owns that policy and durable journal.
+# Parking lifecycle and idle workers are checked on every probe; busy, unknown
+# and unarmed workers at most every FM_WORKER_LIMIT_CHECK_SECS (default 600),
+# because only day-long bounds apply to them. A parked wait whose declared
+# clearing time passes after parking surfaces once. A parked worker whose
+# presentation was closed leaves pane triage but keeps that lifecycle check and
+# notice on a cadence keyed by its task (closed_parked_check).
 # Printed reason lines:
 #   signal: <file>...      status/turn-end signals, surfaced when a listed status
 #                          span has a captain-relevant event OR a no-verb signal lacks
@@ -108,6 +114,13 @@
 #                          steering-inbox recovery; bin/fm-task-inbox-lib.sh owns
 #                          delivery-attempt, busy-deferral, and unavailable-endpoint policy
 #   check: <script>: <out> authenticated check output, always actionable
+#   check: worker limit <task>
+#                          a worker-limit exit, refusal or needed
+#                          reconciliation, each queued once by
+#                          bin/fm-captain-wait-lib.sh
+#   check: parked wait due <task>: ...
+#                          a parked wait's declared clearing time passed after
+#                          parking; surfaced once per parking
 #   check: process-event result captured: <keys>
 #                          a durably captured process-to-event result is queued
 #                          and has not been surfaced yet; reported once per
@@ -388,6 +401,8 @@ TURNEND_CHURN_ABSORB_SECS=${FM_TURNEND_CHURN_ABSORB_SECS:-900}  # longest a task
 STALE_ESCALATE_SECS=${FM_STALE_ESCALATE_SECS:-240}  # idle secs before a provably-working stale escalates as a possible wedge
 WAIT_AGENT_CHECK_SECS=${FM_WAIT_AGENT_CHECK_SECS:-60}
 case "$WAIT_AGENT_CHECK_SECS" in ''|*[!0-9]*|0) WAIT_AGENT_CHECK_SECS=60 ;; esac
+WORKER_LIMIT_CHECK_SECS=${FM_WORKER_LIMIT_CHECK_SECS:-600}
+case "$WORKER_LIMIT_CHECK_SECS" in ''|*[!0-9]*|0) WORKER_LIMIT_CHECK_SECS=600 ;; esac
 # A busy pane is unconditional proof of liveness with no built-in duration bound,
 # so a hung foreground call can remain hidden even while its rendered busy
 # footer changes every poll. BUSY_TURN_MAX_SECS bounds how long any busy pane
@@ -552,13 +567,71 @@ window_key() {  # <window>
   fm_window_marker_key "$1"
 }
 
+# A parked worker cannot recheck the clearing time its wait declared, so surface
+# that time once, as the live pane path would, without resuming the worker.
+# Only a time after parking qualifies: the live path already rechecked earlier.
+# The notice and its marker are keyed by task, not by the retained endpoint
+# address, which Herdr can hand to another task once the pane closes.
+parked_wait_due() {  # <task> <journal>
+  local task=$1 park=$2 marker="$STATE/.parked-due-$1" line until parked identity reason
+  [ "$(jq -r '.decision.type' "$park")" = status ] || return 0
+  line=$(jq -r '.decision.identity' "$park")
+  until=$(status_paused_until "$line") || return 0
+  parked=$(jq -r '.parked_at // 0' "$park")
+  case "$parked" in ''|*[!0-9]*) parked=0 ;; esac
+  [ "$until" -gt "$parked" ] && [ "$(date +%s)" -ge "$until" ] || return 0
+  identity="$parked $line"
+  [ "$(cat "$marker" 2>/dev/null || true)" != "$identity" ] || return 0
+  reason="check: parked wait due $task: task $task declared that its wait clears by now; confirm it cleared, then record the resolution to resume the parked worker"
+  fm_wake_append check "parked-due-$task" "$reason" || exit 1
+  printf '%s' "$identity" > "$marker"
+  wake "$reason"
+}
+
+# recorded_windows leaves closed presentations out, but a wait parked behind one
+# still needs the control plane: its recorded answer resumes the worker, a
+# lifecycle failure is reported once, and its declared clearing time passing
+# after parking surfaces once. Pane recovery stays off for the absent pane. One
+# grep per poll finds closed records; each one with a parking journal, current
+# or retired, is read at most once per exited-worker cadence.
+closed_parked_check() {
+  local meta task park output probe
+  while IFS= read -r meta; do
+    [ -n "$meta" ] || continue
+    task=${meta##*/}
+    task=${task%.meta}
+    park="$STATE/$task.captain-wait"
+    [ -f "$park" ] || continue
+    probe="$STATE/.parked-closed-probed-$task"
+    [ "$(age_of "$probe")" -ge "$WAIT_AGENT_CHECK_SECS" ] || continue
+    : > "$probe"
+    [ "$(fm_meta_get "$meta" presentation)" = closed ] || continue
+    case "$(fm_meta_get "$meta" kind)" in ship|scout) ;; *) continue ;; esac
+    fm_captain_wait_matches "$park" "$meta" "$task" || continue
+    case "$(jq -r '.phase // empty' "$park" 2>/dev/null)" in
+      stopping|parked|launching|failed) ;;
+      *) continue ;;
+    esac
+    if ! output=$("${FM_CONTROL_BIN:-$SCRIPT_DIR/fm-control.sh}" "$task" relaunch --worker-limits 2>&1); then
+      triage_log "worker limit lifecycle refused for $task; retained records for recovery: $output"
+    fi
+    if fm_wake_queued_keys check | grep -qxF "worker-limit-$task"; then
+      wake "check: worker limit $task"
+    fi
+    if fm_captain_wait_matches "$park" "$meta" "$task" \
+      && [ "$(jq -r '.phase // empty' "$park" 2>/dev/null)" = parked ]; then
+      parked_wait_due "$task" "$park"
+    fi
+  done < <(grep -lx 'presentation=closed' "$STATE"/*.meta 2>/dev/null || true)
+}
+
 # Independent of display churn and pause absorption. Probe liveness before
 # spending a run read, and retain the recovery throttle across watcher restarts.
 # A new busy generation re-arms even if a successor dies before a live probe.
 # No status decision is manufactured: the stale wake requests recovery, not an
 # answer to gate findings. The usual supervisor recovery playbook owns action.
 exited_wait_check() {  # <window> <task> <kind>
-  local win=$1 task=$2 kind=$3 key probe marker gen identity agent line last detail run findings reason wt output gate park phase verb busy until
+  local win=$1 task=$2 kind=$3 key probe marker gen identity agent line last detail run findings reason wt output gate park phase verb until busy limits
   [ -n "$task" ] && [ "$kind" != secondmate ] || return 1
   key=$(window_key "$win")
   probe="$STATE/.wait-agent-probed-$key"
@@ -571,6 +644,8 @@ exited_wait_check() {  # <window> <task> <kind>
     if fm_captain_wait_matches "$park" "$STATE/$task.meta" "$task"; then
       case "$(jq -r .phase "$park")" in parked|stopping) return 0 ;; esac
     fi
+    if fm_captain_wait_matches "$STATE/$task.turn-limit" "$STATE/$task.meta" "$task" \
+      && [ "$(jq -r .phase "$STATE/$task.turn-limit")" = stopped ]; then return 0; fi
     return 1
   fi
   printf '%s' "$gen" > "$probe"
@@ -578,25 +653,47 @@ exited_wait_check() {  # <window> <task> <kind>
   phase=$(jq -r '.phase // empty' "$park" 2>/dev/null) || phase=
   # Share this liveness cadence and recovery marker; deliberate parking must
   # not be immediately undone by ordinary exited-worker recovery.
-  busy=
-  if [ "$gen" != unknown ] && [ -z "$phase" ]; then
-    busy=$(fm_busy_classify_meta "$STATE/$task.meta" "$task" "$STATE")
-  fi
-  if [ "${busy%% *}" = idle ] || [ -n "$phase" ]; then
+  if [ "$kind" = ship ] || [ "$kind" = scout ]; then
     verb='exit'
-    case "$phase" in stopping|parked|launching|failed) verb=relaunch ;; esac
-    if ! output=$("${FM_CONTROL_BIN:-$SCRIPT_DIR/fm-control.sh}" "$task" "$verb" --captain-wait 2>&1); then
-      triage_log "captain wait lifecycle refused for $task; retained records for recovery: $output"
+    limits=0
+    case "$phase" in stopping|parked|launching|failed) verb=relaunch; limits=1 ;; esac
+    # Parking lifecycle and idle workers keep this probe's cadence for captain
+    # parking. Busy, unknown and unarmed workers face only day-long bounds, so
+    # they are sampled every WORKER_LIMIT_CHECK_SECS instead.
+    if [ "$limits" = 0 ] && [ "$gen" != unknown ]; then
+      busy=$(fm_busy_classify_meta "$STATE/$task.meta" "$task" "$STATE")
+      [ "${busy%% *}" != idle ] || limits=1
+    fi
+    if [ "$limits" = 0 ] \
+      && [ "$(age_of "$STATE/.worker-limit-probed-$key")" -ge "$WORKER_LIMIT_CHECK_SECS" ]; then
+      limits=1
+    fi
+    if [ "$limits" = 1 ]; then
+      : > "$STATE/.worker-limit-probed-$key"
+      if ! output=$("${FM_CONTROL_BIN:-$SCRIPT_DIR/fm-control.sh}" "$task" "$verb" --worker-limits 2>&1); then
+        triage_log "worker limit lifecycle refused for $task; retained records for recovery: $output"
+      fi
+      # The control journal queues each exit, refusal and needed reconciliation
+      # once. Deliver that row even when deliberate parking absorbs staleness.
+      if fm_wake_queued_keys check | grep -qxF "worker-limit-$task"; then
+        wake "check: worker limit $task"
+      fi
     fi
     phase=$(jq -r '.phase // empty' "$park" 2>/dev/null) || phase=
     if fm_captain_wait_matches "$park" "$STATE/$task.meta" "$task"; then
       case "$phase" in
-        parked|stopping) return 0 ;;
+        parked)
+          parked_wait_due "$task" "$park"
+          return 0
+          ;;
+        stopping) return 0 ;;
       esac
     else
       phase=
     fi
   fi
+  if fm_captain_wait_matches "$STATE/$task.turn-limit" "$STATE/$task.meta" "$task" \
+    && [ "$(jq -r .phase "$STATE/$task.turn-limit")" = stopped ]; then return 0; fi
   agent=$(fm_backend_agent_state "$(window_backend "$win")" "$win" 2>/dev/null) || agent=unreadable
   case "$agent" in
     dead|missing) ;;
@@ -2678,6 +2775,22 @@ EOF
   return "$result"
 }
 
+# Commit the heartbeat-surfaced position for a span whose caller already
+# classified it and sent its missing PR-link reminders: the signal path and the
+# heartbeat scan each remind over exactly the span they surface and drop a file
+# whose reminder failed, so re-reading the log here would only repeat that work.
+commit_surfaced() {  # <status-file> <captured-end-offset> <captured-identity>
+  local f=$1 task
+  case "$f" in *.status) ;; *) return 0 ;; esac
+  [ -n "$2" ] && [ -n "$3" ] || return 0
+  task=$(basename "$f"); task=${task%.status}
+  status_presentation_marker_commit "$(_hb_surfaced_path "$task")" "$f" "$2" "$3"
+}
+
+# Mark a status log surfaced by a path that has not reminded its span (stale and
+# push transitions): send the PR-link reminders for the not-yet-surfaced span
+# first, and leave the position unmarked when a reminder fails so the heartbeat
+# backstop retries it.
 mark_surfaced() {  # <status-file> <captured-end-offset> <captured-identity>
   local f=$1 task record rest ident done_lines rc
   case "$f" in *.status) ;; *) return 0 ;; esac
@@ -2689,7 +2802,7 @@ mark_surfaced() {  # <status-file> <captured-end-offset> <captured-identity>
   rest=${record#*$'\t'}; ident=${rest%%$'\t'*}
   [ "$ident" = "$3" ] || return 0
   bounce_done_without_pr "$task" "$done_lines" "$ident" || return 0
-  status_presentation_marker_commit "$(_hb_surfaced_path "$task")" "$f" "$2" "$3"
+  commit_surfaced "$f" "$2" "$3"
 }
 
 # 0 when any signaled status file carries a captain-relevant event in the bytes
@@ -2759,7 +2872,7 @@ mark_all_captain_relevant_surfaced() {
     if [ "$endpoint" = ERROR ]; then
       mark_surface_reported "$f" "$ident" || rc=1
     else
-      mark_surfaced "$f" "$endpoint" "$ident" || rc=1
+      commit_surfaced "$f" "$endpoint" "$ident" || rc=1
     fi
   done <<EOF
 $FM_HEARTBEAT_SURFACE_ENDPOINTS
@@ -3036,6 +3149,12 @@ nm_review_pane_tick() {
   [ "${#metas[@]}" -gt 0 ] || return 0
   touch "$STATE/.last-nm-review-pane"
   (
+    # One host-budget read names the queued spawns, so only those tasks pay for
+    # the seat proof behind their label.
+    FM_SEAT_QUEUED_TASKS=$(fm_run_timed 3 "$SCRIPT_DIR/fm-resource-run" status 2>/dev/null \
+      | jq -r '[.queue[]? | select(.class == "worker") | .task | strings] | unique | join(" ")' 2>/dev/null) \
+      || FM_SEAT_QUEUED_TASKS=
+    export FM_SEAT_QUEUED_TASKS
     for meta in "${metas[@]}"; do
       id=$(basename "$meta" .meta)
       FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CREW_STATE_NO_FORGE=1 \
@@ -3052,6 +3171,7 @@ RECONCILE_REQUEST_PID=
 # Alerts stay in this watcher's existing all-task status-span and endpoint
 # checks below: a slow display read cannot postpone Needs me or Stuck triggers.
 SIDEBAR_PID=
+HOUSEKEEPING_PID=
 SIDEBAR_NEXT=0
 sidebar_tick() {
   [ "$SECONDS" -ge "$SIDEBAR_NEXT" ] || return 0
@@ -3064,6 +3184,40 @@ sidebar_tick() {
   (FM_POLL="$POLL" fm_exec_timed 120 2 "$SCRIPT_DIR/fm-sidebar-state.sh" --sweep) \
     </dev/null >/dev/null 2>"$STATE/.sidebar.log" &
   SIDEBAR_PID=$!
+}
+
+# Heartbeat housekeeping runs beside the poll loop, bounded to twelve minutes:
+# the closed-ticket check reads Linear for tasks whose tickets closed,
+# acknowledged completed tasks retry their automatic cleanup in an opted-in
+# home, then the presentation sweep stops finished workers and closes the panes
+# of workers that are not running. One still running skips the next start, and
+# a watcher that exits leaves it to finish; its locks and records are
+# interruption-safe.
+heartbeat_housekeeping() {
+  if [ -n "$HOUSEKEEPING_PID" ]; then
+    kill -0 "$HOUSEKEEPING_PID" 2>/dev/null && return 0
+    wait "$HOUSEKEEPING_PID" 2>/dev/null || true
+    HOUSEKEEPING_PID=
+  fi
+  (
+    if [ -f "$CONFIG/linear" ] || [ -f "$CONFIG/linear-tickets" ]; then
+      fm_run_timed 120 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}" bash "$SCRIPT_DIR/fm-linear-lib.sh" closed-tickets \
+        >> "$STATE/.ticket-closed.log" 2>&1 \
+        || printf '%s closed-ticket check failed or exceeded 120s; task records retained\n' "$(date +%s)" >> "$STATE/.ticket-closed.log"
+    fi
+    if [ -e "$CONFIG/auto-teardown" ]; then
+      fm_run_timed 300 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}" bash "$SCRIPT_DIR/fm-auto-teardown.sh" --sweep \
+        >> "$STATE/.auto-teardown.log" 2>&1 \
+        || printf '%s automatic cleanup retry failed or exceeded 300s; task records retained\n' "$(date +%s)" >> "$STATE/.auto-teardown.log"
+    fi
+    fm_run_timed 300 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}" bash "$SCRIPT_DIR/fm-presentation-close.sh" --heartbeat \
+      >> "$STATE/.presentation-close.log" 2>&1 \
+      || printf '%s presentation sweep failed or exceeded 300s; task records retained\n' "$(date +%s)" >> "$STATE/.presentation-close.log"
+  ) </dev/null >/dev/null 2>&1 &
+  HOUSEKEEPING_PID=$!
 }
 
 reconcile_requests_pending() {
@@ -3610,7 +3764,7 @@ EOF
       while IFS=$(printf '\t') read -r f surface_end surface_ident; do
         [ -n "$f" ] || continue
         fm_wake_status_seen_commit "$STATE" "$f" "$surface_end" "$surface_ident" || true
-        mark_surfaced "$f" "$surface_end" "$surface_ident"
+        commit_surfaced "$f" "$surface_end" "$surface_ident"
       done <<EOF
 $FM_SIGNAL_SURFACE_ENDPOINTS
 EOF
@@ -3888,6 +4042,7 @@ EOF
       fi
     fi
   done < <(recorded_windows)
+  closed_parked_check
 
   # Heartbeat: the watcher runs a cheap fleet-scan at a regular cadence no matter
   # what. Time-based via .last-heartbeat mtime; interval doubles per consecutive
@@ -3898,10 +4053,7 @@ EOF
   hb=$(( HEARTBEAT * (1 << streak) ))
   [ "$hb" -gt "$HEARTBEAT_MAX" ] && hb=$HEARTBEAT_MAX
   if [ "$(age_of "$STATE/.last-heartbeat")" -ge "$hb" ]; then
-    fm_run_timed 45 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-      FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}" bash "$SCRIPT_DIR/fm-presentation-close.sh" --heartbeat \
-      >> "$STATE/.presentation-close.log" 2>&1 \
-      || printf '%s presentation sweep failed or exceeded 45s; task records retained\n' "$(date +%s)" >> "$STATE/.presentation-close.log"
+    heartbeat_housekeeping
     [ ! -f "$CONFIG/linear" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
       bash "$SCRIPT_DIR/fm-linear-lib.sh" tick || true
     # Triage: in always-on mode a heartbeat is benign unless the cheap fleet-scan

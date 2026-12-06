@@ -144,6 +144,7 @@ case "${1:-}" in
          && [ "$(grep -c '^Enter$' "$D/keys")" -eq 2 ]; then
         printf 'zsh' > "$D/command"
       fi
+      if [ "$payload" = Escape ] && [ -f "$D/on-escape" ]; then bash "$D/on-escape"; fi
       if [ "$payload" = Escape ] && [ -f "$D/devin" ]; then
         case "$(cat "$D/devin")" in
           running) printf armed > "$D/devin" ;;
@@ -1588,6 +1589,210 @@ test_captain_wait_answer_binding_and_interruption() {
   done
   pass 'captain parking: resume first, explicit unavailable fallback, safe refusals and exactly-once answer'
 }
+
+worker_limits_fixture() {
+  captain_wait_fixture "$1"
+  printf 'spawn_gen=launch-one\n' >> "$1/home/state/t1.meta"
+  printf 'paused [key=choice] [at=10000]: waiting for external review\n' > "$1/home/state/t1.status"
+  cat > "$1/fakebin/crew-state" <<'SH'
+#!/usr/bin/env bash
+if [ -f "$FM_FAKE_DIR/crew-state" ]; then cat "$FM_FAKE_DIR/crew-state"; else
+  printf 'state: paused · source: status-log · waiting for external review\n'
+fi
+SH
+  chmod +x "$1/fakebin/crew-state"
+}
+
+run_limits() {
+  local dir=$1; shift
+  FM_CREW_STATE_BIN="$dir/fakebin/crew-state" run_control "$dir" t1 "$@" --worker-limits
+}
+
+test_worker_wait_limit() {
+  local dir variant out record gen due
+  for variant in external captain captain-unknown firstmate unarmed busy generation running resolved board; do
+    dir=$(new_case "limit-$variant")
+    worker_limits_fixture "$dir"
+    due=96400
+    case "$variant" in
+      captain)
+        printf 'paused [key=choice] [wait=captain] [at=10000]: review\n' > "$dir/home/state/t1.status"
+        due=11800
+        ;;
+      captain-unknown)
+        printf 'paused [key=choice] [wait=captain] [at=10000]: review\n' > "$dir/home/state/t1.status"
+        rm "$dir/home/state/t1.busy-gen" "$dir/home/state/t1.busy-state"
+        ;;
+      firstmate) printf 'needs-decision [key=choice] [at=10000]: choose\n' > "$dir/home/state/t1.status" ;;
+      unarmed) rm "$dir/home/state/t1.busy-gen" "$dir/home/state/t1.busy-state" ;;
+      generation) due=136400 ;;
+      board)
+        mkdir -p "$dir/home/state/procevent"
+        printf 'adapter=lavish\nowner_task=t1\nargv:\n%s\npoll\n%s\n' "$ROOT/bin/fm-procevent-lavish.sh" "$dir/board.html" > "$dir/home/state/procevent/lavish-limit.source" ;;
+    esac
+    out=$(run_limits "$dir" exit) || fail "$variant observation: $out"
+    case "$variant" in
+      busy)
+        "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 busy --current-gen --source fm-recovery --event begin >/dev/null ;;
+      generation)
+        # A replacement launched long after the declaration starts its own clock.
+        printf '50000\n' > "$dir/fake/clock"
+        gen=$("$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" t1 --state idle --source fm-spawn --event seed)
+        sed -i.bak "s/^busy_gen=.*/busy_gen=$gen/" "$dir/home/state/t1.meta"
+        out=$(run_limits "$dir" exit) || fail "replacement observation: $out"
+        ;;
+    esac
+    printf '%s\n' "$((due - 1))" > "$dir/fake/clock"
+    out=$(run_limits "$dir" exit) || fail "$variant early: $out"
+    [ ! -s "$dir/fake/literal" ] || fail "$variant exited before its bound"
+    case "$variant" in
+      running) printf 'state: working · source: run-step · validating\n' > "$dir/fake/crew-state" ;;
+      resolved) printf 'resolved [key=choice]: review complete\n' >> "$dir/home/state/t1.status" ;;
+    esac
+    printf '%s\n' "$due" > "$dir/fake/clock"
+    out=$(run_limits "$dir" exit) || fail "$variant due: $out"
+    if [ "$variant" = busy ]; then
+      [ ! -s "$dir/fake/literal" ] && [ -z "$(keys_sent "$dir")" ] || fail 'busy waiting worker was interrupted or exited'
+      # Its turn ends; that activity never restarted the wait, so it parks now.
+      "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 idle --current-gen --source fm-recovery --event end >/dev/null
+      printf '%s\n' "$((due + 1))" > "$dir/fake/clock"
+      out=$(run_limits "$dir" exit) || fail "busy turn end: $out"
+    fi
+    case "$variant" in
+      running|resolved|board)
+        [ ! -s "$dir/fake/literal" ] || fail "$variant worker exited"
+        ;;
+      *)
+        [ "$(literals "$dir")" = /exit ] || fail "$variant did not exit at its bound: $out"
+        case "$variant" in
+          unarmed|captain-unknown) [ "$(keys_sent "$dir")" = Escape ] || fail "$variant unknown state was not interrupted first" ;;
+          *) [ -z "$(keys_sent "$dir")" ] || fail "$variant idle worker was interrupted" ;;
+        esac
+        record="$dir/home/state/t1.captain-wait"
+        [ "$(jq -r .phase "$record")" = parked ] || fail "$variant was not parked"
+        [ -d "$dir/wt-t1" ] && [ -f "$dir/home/state/t1.meta" ] || fail 'lost task or copy'
+        out=$(run_limits "$dir" relaunch) || fail "$variant replay: $out"
+        [ "$(wc -l < "$dir/home/state/.wake-queue" | tr -d ' ')" = 1 ] || fail "$variant notice repeated"
+        if [ "$variant" = captain ]; then
+          assert_grep 'its 1800s bound' "$dir/home/state/.wake-queue" 'captain parking did not name its bound'
+        else
+          assert_grep 'its 86400s bound' "$dir/home/state/.wake-queue" "$variant parking did not name its bound"
+        fi
+        printf 'resolved [key=choice]: review complete\n' >> "$dir/home/state/t1.status"
+        WORKER_LIMITS=1 captain_wait_resume_policy "$dir" || fail "$variant did not resume"
+        assert_grep 'review complete' "$dir/fake/relaunch-notes" 'wait resolution absent from relaunch'
+        ;;
+    esac
+  done
+  pass 'worker waits: 30m idle captain and 24h other bounds, unknown state interrupted first, busy waits deferred, replacement clock, active-run and board guards, resume and one notice'
+}
+
+test_worker_wait_limit_unverified_backend() {
+  local dir out record
+  dir=$(new_case limit-unverified)
+  worker_limits_fixture "$dir"
+  # Only tmux and Herdr can prove an exit; any other backend is refused once.
+  sed -i.bak 's/^window=.*/window=sess:7/' "$dir/home/state/t1.meta"
+  printf 'backend=zellij\nzellij_session=sess\nzellij_tab_id=1\nzellij_pane_id=7\n' >> "$dir/home/state/t1.meta"
+  out=$(run_limits "$dir" exit) || fail "unverified observation: $out"
+  printf '96400\n' > "$dir/fake/clock"
+  out=$(run_limits "$dir" exit) || fail "unverified due: $out"
+  out=$(run_limits "$dir" exit) || fail "unverified replay: $out"
+  record="$dir/home/state/t1.captain-wait"
+  [ ! -s "$dir/fake/literal" ] && [ -z "$(keys_sent "$dir")" ] || fail 'unverified backend received lifecycle input'
+  [ "$(jq -r .phase "$record")" = refused ] || fail 'unverified refusal was not recorded'
+  [ "$(grep -c 'cannot prove an exit' "$dir/home/state/.wake-queue")" = 1 ] || fail "unverified refusal was not reported exactly once: $out"
+  pass 'worker waits: a backend without recovery-grade liveness is refused once, never exited'
+}
+
+test_worker_wait_limit_failed_resume_is_reported() {
+  local dir out rc record queue
+  dir=$(new_case limit-failed-resume)
+  worker_limits_fixture "$dir"
+  out=$(run_limits "$dir" exit) || fail "failed-resume observation: $out"
+  printf '96400\n' > "$dir/fake/clock"
+  out=$(run_limits "$dir" exit) || fail "failed-resume parking: $out"
+  record="$dir/home/state/t1.captain-wait"
+  queue="$dir/home/state/.wake-queue"
+  [ "$(jq -r .phase "$record")" = parked ] || fail "the wait was not parked: $out"
+  printf 'resolved [key=choice]: review complete\n' >> "$dir/home/state/t1.status"
+  # No saved conversation, and the fresh-relaunch fallback then refuses
+  # because the instructions are gone.
+  rm "$dir/home/data/t1/brief.md"
+  rc=0
+  out=$(run_limits "$dir" relaunch) || rc=$?
+  [ "$rc" != 0 ] || fail "a failed resume reported success: $out"
+  assert_contains "$out" 'has no instructions' 'the failed resume lost its cause'
+  [ "$(jq -r .phase "$record")" = failed ] || fail "the failed resume was not recorded: $(cat "$record")"
+  # The next check reports the failed resume for reconciliation, once, even
+  # though the parking was already reported, and never launches it again.
+  out=$(run_limits "$dir" relaunch) || fail "failed-resume check: $out"
+  assert_grep 'its 86400s bound' "$queue" 'parking was not reported'
+  assert_grep 'requires reconciliation (failed)' "$queue" "a failed resume after parking was silent: $(cat "$queue")"
+  out=$(run_limits "$dir" relaunch) || fail "failed-resume replay: $out"
+  [ "$(wc -l < "$queue" | tr -d ' ')" = 2 ] || fail "a worker-limit notice repeated: $(cat "$queue")"
+  [ "$(grep -c 'falling back to a fresh relaunch' "$dir/home/state/t1.status")" = 1 ] \
+    || fail 'a claimed resume was attempted again'
+  pass 'worker waits: a resume that fails after parking is reported once'
+}
+
+test_worker_turn_limit() {
+  local dir variant out
+  for variant in busy unknown settles board completed generation; do
+    dir=$(new_case "turn-$variant")
+    worker_limits_fixture "$dir"
+    printf 'working [at=10000]: implementing\n' > "$dir/home/state/t1.status"
+    "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 busy --current-gen --source fm-recovery --event begin >/dev/null
+    case "$variant" in
+      unknown) rm "$dir/home/state/t1.busy-gen" "$dir/home/state/t1.busy-state" ;;
+      settles)
+        # Adapters such as Pi close an interrupted turn and notify its end.
+        printf '%q apply %q t1 idle --current-gen --source fm-recovery --event end >/dev/null\ntouch %q\n' \
+          "$ROOT/bin/fm-busy-event.sh" "$dir/home/state" "$dir/home/state/t1.turn-ended" > "$dir/fake/on-escape" ;;
+      board)
+        mkdir -p "$dir/home/state/procevent"
+        printf 'adapter=lavish\nowner_task=t1\nargv:\n%s\npoll\n%s\n' "$ROOT/bin/fm-procevent-lavish.sh" "$dir/board.html" > "$dir/home/state/procevent/lavish-limit.source" ;;
+    esac
+    out=$(run_limits "$dir" exit) || fail "$variant initial turn: $out"
+    printf '96399\n' > "$dir/fake/clock"
+    touch "$dir/home/state/t1.progress"
+    out=$(run_limits "$dir" exit) || fail "$variant early turn: $out"
+    [ ! -s "$dir/fake/literal" ] || fail "$variant exited before turn ceiling"
+    case "$variant" in
+      completed) touch "$dir/home/state/t1.turn-ended" ;;
+      generation)
+        "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" t1 >/dev/null ;;
+    esac
+    printf '96400\n' > "$dir/fake/clock"
+    out=$(run_limits "$dir" exit) || fail "$variant turn ceiling: $out"
+    case "$variant" in
+      busy|unknown|settles)
+        [ "$(literals "$dir")" = /exit ] || fail "$variant did not stop at turn ceiling: $out"
+        [ "$(keys_sent "$dir")" = Escape ] || fail "$variant turn was not interrupted before its exit"
+        assert_grep 'worker exited' "$dir/home/state/.wake-queue" 'successful ceiling not reported'
+        ;;
+      board)
+        [ ! -s "$dir/fake/literal" ] && [ -z "$(keys_sent "$dir")" ] || fail 'turn ceiling interrupted or exited board author'
+        assert_grep 'clean exit refused' "$dir/home/state/.wake-queue" 'board exemption was silent'
+        ;;
+      *)
+        [ ! -s "$dir/fake/literal" ] || fail "$variant inherited predecessor turn clock"
+        [ ! -s "$dir/home/state/.wake-queue" ] || fail "$variant ended turn was reported as a ceiling hit"
+        ;;
+    esac
+    out=$(run_limits "$dir" exit) || fail "$variant turn replay: $out"
+    case "$variant" in busy|unknown|settles|board)
+      [ "$(wc -l < "$dir/home/state/.wake-queue" | tr -d ' ')" = 1 ] || fail "$variant ceiling repeated" ;;
+    esac
+  done
+  pass 'turn ceiling: exact boundary despite progress, interrupt then exit including settling adapters, unknown adapter, board exemption, completion/generation reset and once-only report'
+}
+
+test_worker_wait_limit
+test_worker_wait_limit_unverified_backend
+test_worker_wait_limit_failed_resume_is_reported
+test_worker_turn_limit
+[ "${1-}" != --limits ] || exit 0
 
 test_board_author_never_parks_or_exits
 test_pressure_exit_requires_evidence_and_oldest_idle_author

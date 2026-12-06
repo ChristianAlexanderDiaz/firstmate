@@ -1656,6 +1656,20 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   pass "fm-brief.sh: every crewmate scaffold forbids administering the shared worktree pool"
 }
 
+test_merge_completion_contract() {
+  local mode brief id
+  for mode in no-mistakes direct-PR local-only; do
+    id="merge-completion-$mode"
+    FM_HOME="$BRIEF_HOME" "$ROOT/bin/fm-brief.sh" "$id" sample --mode "$mode" >/dev/null || fail 'could not scaffold ship'
+    brief="$BRIEF_HOME/data/$id/brief.md"
+    assert_grep '## Steps left after merge' "$brief" 'ship omitted explicit declaration'
+    assert_grep "data/$id/ready.md" "$brief" 'ship omitted ready note'
+    assert_equals 'merge, and the ticket is done' "$(FM_HOME="$BRIEF_HOME" bash "$ROOT/bin/fm-merge-steps-lib.sh" "$id")" 'empty scaffold is a valid declaration'
+  done
+  pass 'every ship mode records merge completion in instructions and ready note'
+}
+
+test_merge_completion_contract
 test_script_parses
 test_no_heredoc_in_command_substitution
 test_help_includes_entire_header

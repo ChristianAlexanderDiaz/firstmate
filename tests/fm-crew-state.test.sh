@@ -3122,6 +3122,80 @@ test_dead_window_ignores_stale_status_log() {
   pass "dead window ignores stale status log"
 }
 
+test_intentionally_stopped_worker_state() {
+  reset_fakes
+  local d out meta phase file expected line stop
+  d=$(new_case intentionally-stopped)
+  make_repo_on_branch "$d/wt" fm/limited
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/limited.meta" "window=lab:w1:p2" "backend=herdr" \
+    "worktree=$d/wt" "kind=scout" "spawn_gen=launch-one"
+  FM_FAKE_HERDR_HUSK=1
+  FM_FAKE_HERDR_PROCESS=shell
+  meta=$(cat "$d/state/limited.meta")
+  # A parked wait keeps its declared state, so an unanswered decision still
+  # reads as one; a turn-ceiling stop needs review.
+  for stop in 'parked|paused [key=vendor]: waiting for the vendor|paused' \
+    'parked|needs-decision [key=shape]: choose a shape|parked' \
+    'stopped|working: earlier activity|blocked'; do
+    IFS='|' read -r phase line expected <<< "$stop"
+    printf '%s\n' "$line" > "$d/state/limited.status"
+    file=captain-wait
+    [ "$phase" = parked ] || file=turn-limit
+    jq -n --arg meta "$meta" --arg phase "$phase" \
+      '{phase:$phase,meta:$meta,gen:"launch-one"}' > "$d/state/limited.$file"
+    out=$(run_crew_state "$d" limited)
+    assert_contains "$out" "state: $expected" 'intentional stop has its recorded reason'
+    if [ "$phase" = parked ]; then
+      assert_contains "$out" 'source: status-log · worker exited while waiting' 'parked wait lost its declared state'
+    fi
+    assert_not_contains "$out" 'backend target gone' 'intentional exit is not missing work'
+    printf 'spawn_gen=launch-two\n' >> "$d/state/limited.meta"
+    out=$(run_crew_state "$d" limited)
+    assert_not_contains "$out" "state: $expected" 'replacement does not inherit stopped state'
+    printf '%s\n' "$meta" > "$d/state/limited.meta"
+    rm "$d/state/limited.$file"
+  done
+  pass 'intentional wait and turn-ceiling exits remain visible without contaminating a replacement'
+}
+
+test_intentionally_stopped_worker_state_after_presentation_close() {
+  reset_fakes
+  local d out meta phase file expected line stop occupant
+  d=$(new_case intentionally-stopped-closed)
+  make_repo_on_branch "$d/wt" fm/limited
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/limited.meta" "window=lab:w1:p2" "backend=herdr" \
+    "worktree=$d/wt" "kind=scout" "spawn_gen=launch-one"
+  meta=$(cat "$d/state/limited.meta")
+  # The waiting-worker cleanup closed the stopped worker's pane. Its retained
+  # address is then gone, or already holds another task's live worker.
+  printf 'presentation=closed\npresentation_closed_at=1\n' >> "$d/state/limited.meta"
+  for occupant in gone live; do
+    FM_FAKE_HERDR_MISSING=0
+    [ "$occupant" != gone ] || FM_FAKE_HERDR_MISSING=1
+    for stop in 'parked|paused [key=vendor]: waiting for the vendor|paused' \
+      'stopped|working: earlier activity|blocked'; do
+      IFS='|' read -r phase line expected <<< "$stop"
+      printf '%s\n' "$line" > "$d/state/limited.status"
+      file=captain-wait
+      [ "$phase" = parked ] || file=turn-limit
+      jq -n --arg meta "$meta" --arg phase "$phase" \
+        '{phase:$phase,meta:$meta,gen:"launch-one"}' > "$d/state/limited.$file"
+      out=$(run_crew_state "$d" limited)
+      assert_contains "$out" "state: $expected" "closed presentation lost its intentional stop ($occupant)"
+      assert_contains "$out" 'presentation: closed' "closed presentation was not reported ($occupant)"
+      if [ "$phase" = parked ]; then
+        assert_contains "$out" 'worker exited while waiting' "closed parked wait lost its resume reason ($occupant)"
+      else
+        assert_contains "$out" 'turn ceiling reached' "closed ceiling stop lost its reason ($occupant)"
+      fi
+      rm "$d/state/limited.$file"
+    done
+  done
+  pass 'intentional wait and turn-ceiling exits keep their reasons after the worker pane closes'
+}
+
 test_gone_window_in_live_session_ignores_stale_status_log() {
   reset_fakes
   local d; d=$(new_case gone-window-live-session)
@@ -5800,6 +5874,8 @@ test_no_run_idle_pane_paused
 test_no_run_idle_pane_custom_paused_verb
 test_no_run_idle_secondmate_resolved_event_not_state
 test_dead_window_ignores_stale_status_log
+test_intentionally_stopped_worker_state
+test_intentionally_stopped_worker_state_after_presentation_close
 test_gone_window_in_live_session_ignores_stale_status_log
 test_no_run_tmux_unreadable_reads_unreachable_not_gone
 test_dead_window_still_reports_terminal_run_step
@@ -5931,7 +6007,7 @@ EOF
   [ "$out" = ⏳ ] || fail "CI must show checks, not the stale gate: $out"
   FM_FAKE_CI_LOGS='all CI checks passed - still monitoring until merged or closed'
   out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" emoji --work-emoji)
-  [ "$out" = 🙋 ] || fail "green PR needs merge approval: $out"
+  [ "$out" = 🔀 ] || fail "green PR waits on merge approval: $out"
   printf 'yolo=on\n' >> "$d/state/emoji.meta"
   out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" emoji --work-emoji)
   [ "$out" = ⏳ ] || fail "automatic merge waits with checks: $out"
@@ -5958,6 +6034,35 @@ EOF
   pass "work-state emoji: building, review, CI, merge approval, external and captain waits, unknown, closed and secondmate"
 }
 test_work_state_emoji
+
+# A finished scout reads done, and an open board's author waits on the captain
+# whatever its last declaration, until it works again.
+test_work_state_emoji_done_and_board_author() {
+  reset_fakes
+  local d out
+  d=$(new_case work-emoji-done-board)
+  make_repo_on_branch "$d/wt" fm/work-emoji-done-board
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/scout.meta" "window=fm:fm-scout" "worktree=$d/wt" "kind=scout" "harness=claude"
+  arm_idle_record "$d/state" scout
+  mkdir -p "$d/data/scout"
+  printf '# Report\n' > "$d/data/scout/report.md"
+  printf 'done: report ready\n' > "$d/state/scout.status"
+  out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" FM_DATA_OVERRIDE="$d/data" "$CREW_STATE" scout --work-emoji)
+  [ "$out" = ✅ ] || fail "a finished scout must read done: $out"
+  mkdir -p "$d/state/procevent"
+  printf 'adapter=lavish\nowner_task=scout\nargv:\n%s\npoll\n%s\n' \
+    "$ROOT/bin/fm-procevent-lavish.sh" "$d/board.html" > "$d/state/procevent/lavish-board.source"
+  out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" FM_DATA_OVERRIDE="$d/data" "$CREW_STATE" scout --work-emoji)
+  [ "$out" = 🙋 ] || fail "an open board's author must wait on the captain: $out"
+  printf 'working: revising the board\n' > "$d/state/scout.status"
+  "$ROOT/bin/fm-busy-event.sh" apply "$d/state" scout busy \
+    --gen "$("$ROOT/bin/fm-busy-event.sh" arm "$d/state" scout)" --source claude-hook --event user-prompt-submit
+  out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" FM_DATA_OVERRIDE="$d/data" "$CREW_STATE" scout --work-emoji)
+  [ "$out" = 🔨 ] || fail "a board author at work must read building: $out"
+  pass 'work-state emoji: a finished scout reads done and an idle board author waits on the captain'
+}
+test_work_state_emoji_done_and_board_author
 
 # A no-mistakes release may append columns to its runs table after `pr`. The
 # worker must keep its current state and emoji rather than read unknown, and a
@@ -6112,9 +6217,9 @@ test_work_state_emoji_local_completion() {
     out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" emoji --work-emoji)
     [ "$out" = "$expected" ] || fail "local completion with yolo '$yolo': expected '$expected', got '$out'"
   done <<'EOF'
-off|🙋
-|🙋
-on|
+off|🔀
+|🔀
+on|⏳
 EOF
   gen=$("$ROOT/bin/fm-busy-event.sh" arm "$d/state" emoji)
   "$ROOT/bin/fm-busy-event.sh" apply "$d/state" emoji busy --gen "$gen" \
@@ -6124,7 +6229,7 @@ EOF
   assert_contains "$out" 'source: pane' 'resumed local worker uses current pane evidence'
   out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" emoji --work-emoji)
   [ "$out" = 🔨 ] || fail "resumed local worker must build: $out"
-  pass 'accepted local-only completion needs merge approval without a PR'
+  pass 'accepted local-only completion waits on merge without a PR'
 }
 test_work_state_emoji_local_completion
 

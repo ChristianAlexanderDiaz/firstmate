@@ -396,7 +396,10 @@ Configured dispatch metadata that cannot be read refuses launch for retry; lifec
 Normal ship launches create any missing ticket during intake, then the successful spawn selects the team's started state named `In Progress`, falling back to the first started state returned by Linear.
 The standalone spawn sync event can also create a missing ticket directly in that started state.
 Both creation paths specify the state explicitly, avoiding Linear's default Triage intake for teams with Triage enabled.
-A recorded PR merge, including one detected from the forge, selects the completed state named `Done`, falling back to the first completed state, and attaches the PR URL unless the issue already has an attachment for it, as Linear's own GitHub integration usually adds one first.
+A recorded PR merge, including one detected from the forge, selects the completed state named `Done`, falling back to the first completed state, unless the ship declares steps left after merge through `bin/fm-brief.sh`'s contract.
+With steps left it selects `In Progress` instead and keeps the same task open for its recorded next stage; `bin/fm-merge-steps-lib.sh` owns the declaration reader and stage record.
+Because the team's own GitHub automation may move the ticket after that first write, the first watcher heartbeat at least a minute after the merge repeats the selection once, retrying at later heartbeats until it succeeds.
+Both paths attach the PR URL unless the issue already has an attachment for it, as Linear's own GitHub integration usually adds one first.
 That integration also moves a ticket to its review state when a PR opens, so this sync does not.
 A captain hold adds the configured label without changing workflow status; its answer, release or reconciled close removes only that label.
 `In Progress` represents a working ship, not a standing assignment.
@@ -405,12 +408,12 @@ That branch lookup uses `gh-axi` within the sync's time bound, so ships on other
 Local-only ships are excluded from that rule, because their landed work is a fast-forward of the base and looks the same.
 A forced teardown that discards work with no recorded PR and no local landing proof (a clean worktree, ignoring harness leftovers, whose commits are on a remote or the base branch) returns the issue to Todo the same way.
 Other teardowns without a recorded PR, including one whose landing is merely unrecorded or unknown, or whose recorded worktree slot now belongs to another task, leave the status unchanged.
-Each existing watcher heartbeat checks recorded ships and dependency records in rotation within one ten-second budget; a timed-out task waits for its next turn.
+Each existing watcher heartbeat checks recorded ships, dependency records and pending merge confirmations in rotation within one ten-second budget; a timed-out task waits for its next turn.
 Heartbeat checks stay quiet when nothing is due (even without a credential) and for excluded, unmapped, unlinked, ambiguous or Triage work, and drop a dependency record whose task no longer exists.
 A ship classified idle or dead continuously for more than a day returns to Todo the same way, with a reason comment; activity, a new worker incarnation or unknown classification resets that interval.
 This uses the existing semantic busy classifier; missing evidence is never treated as idle.
 Ships whose harness has no busy-state hooks are never returned to Todo for inactivity, because sparse samples cannot prove a continuous day.
-Ships with a recorded PR or an open captain hold, and issues in any other state, such as a custom review, waiting or blocked state, keep their status under those two rules.
+Ships with a recorded PR, an open captain hold, or a recorded next stage that still lists steps after merge, and issues in any other state, such as a custom review, waiting or blocked state, keep their status under those two rules.
 A ship whose recorded PR the forge reports closed without merging, with no worker on it, returns its ticket to Todo the same way, with a reason comment, from whichever started state it sits in, including In Review.
 Teardown of a ship with a recorded PR makes that check once, and the existing watcher heartbeat repeats it for a ship whose worker the busy classifier reports idle with hooks or whose endpoint is dead, including harnesses without hooks.
 Later heartbeats make no further state changes or reason comments while the ticket remains outside a started state, but can reconcile the same PR again after it is reopened and closed again.
@@ -418,6 +421,22 @@ Open or merged PRs, a failed forge read, an issue that is not in a started state
 A successful spawn or relaunch restores In Progress, except that a relaunch preserves a ticket in a started state named exactly `In Review` (case-insensitive), because its PR is awaiting review.
 Backlog `block` and `unblock` commands mirror dependencies as Linear blocking relations when both tasks have eligible linked tickets.
 The heartbeat removes owned relations when a dependency clears through task completion.
+
+Each watcher heartbeat also runs a closed-ticket check that reads Linear and never writes it.
+It covers this home's local ships and scouts, linked by the backlog body's `Linear issue:` line or by a task id that is itself the ticket identifier in any letter case; it needs no `project` mapping, and `exclude_task` patterns stay excluded.
+A completed ticket (done), a canceled one (canceled, or duplicate when its state is named Duplicate), or one once assigned to the key's own user and now assigned elsewhere or to nobody (unassigned) completes the task for [automatic task cleanup](#automatic-task-cleanup-configauto-teardown); a ticket that reads open again withdraws that.
+A ship whose recorded PR is still open is kept, and one whose PR merged is left to its merge watch.
+A task kept for a lasting reason, such as unlanded work, an open PR, steps left after merge, an open decision or captain call, a missing scout report, or automatic cleanup being off in this home, is raised to firstmate once as a notification; nothing is forced.
+The check visits at most 20 tasks per heartbeat, starts none after 60 seconds, and rotates through the rest; [`bin/fm-linear-lib.sh`](../bin/fm-linear-lib.sh) `closed-tickets` owns the mechanics.
+
+Tickets that live in another Linear workspace are read with that workspace's own key, named in the optional `config/linear-tickets`, which works with or without `config/linear`.
+Each line names one or more team keys and a trusted shell command that prints that workspace's key; a team named there never falls back to `config/linear`'s key, and a malformed line stops the check with one diagnostic.
+Like `config/linear`, the file is not inherited; configure each home whose workers carry such tickets.
+
+```text
+# Obviously fake example; replace locally with the intended teams and command.
+IS,ENG=security find-generic-password -s example-other-linear-api -w
+```
 Dependency sync leaves workflow status unchanged and preserves manually created relations.
 It never creates a ticket for a dependency.
 Sync never mutates a Triage issue, deletes an issue, or writes a cycle field.
@@ -608,12 +627,16 @@ Backend guides and other documents refer here instead of restating the resolutio
 ### Automatic task cleanup (config/auto-teardown)
 
 The optional presence flag `config/auto-teardown` enables ordinary completed-task cleanup for this home; it is absent and off by default.
+The flag is inherited into secondmate homes under the primary-authoritative contract owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md), so a primary that opts in opts its secondmates in too.
 Set `keep_open=1` in a task's `state/<id>.meta` to retain that worker, and remove that row to restore automatic cleanup.
 The retention row may appear before or after the PR metadata block.
 [`bin/fm-auto-teardown.sh`](../bin/fm-auto-teardown.sh) owns eligibility and invocation mechanics; normal teardown retains its safety gates and reports refusals without forcing cleanup.
 After handling a task, main's successful `fm-wake-drain.sh --ack-through ... --recovery-generation ...` attempts cleanup only for that acknowledgement's task status, turn-ended, or poll-check rows.
 Successful `fm-branch-outcome.sh mark-processed --through ...` attempts cleanup only for tasks named by the newly acknowledged captain outcomes.
 Presenting outcomes, reading branch outcomes, acknowledging unrelated wakes, and landing a local branch do not trigger a fleet cleanup scan.
+A completed task whose acknowledged cleanup did not finish, because its worker was still busy, a steer was unread, its branch had not landed yet or teardown refused, is retried on each watcher heartbeat while its status log stays unchanged; newer status waits for main's next acknowledgement.
+A ship or scout whose Linear ticket the [closed-ticket check](#linear-sync-configlinear) reads closed or reassigned is also complete, with no PR merged, once its worker is idle or exited and no decision or captain call is open; a scout still needs its report.
+Teardown's landed-work test still decides whether that local copy holds work, and its backlog item closes with a `no PR merged: Linear <ISSUE> <verdict>` note.
 Current completion, an idle harness, no pending steering, and the ordinary teardown gates are rechecked under the task's lifecycle locks.
 The setting applies across runtime backends and primary harnesses through these acknowledgement entrypoints.
 

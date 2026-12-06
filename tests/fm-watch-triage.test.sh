@@ -250,7 +250,7 @@ SH
     while IFS=$'"'"'\t'"'"' read -r f end ident; do
       [ -n "$f" ] || continue
       fm_wake_status_seen_commit "$STATE" "$f" "$end" "$ident" || exit 11
-      mark_surfaced "$f" "$end" "$ident" || exit 11
+      commit_surfaced "$f" "$end" "$ident" || exit 11
     done <<< "$FM_SIGNAL_SURFACE_ENDPOINTS"
     stale_record=$(status_span_first_actionable_record "$STATE/nm.status" 0)
     stale_end=${stale_record%%$'"'"'\t'"'"'*}
@@ -7450,7 +7450,7 @@ STUB
   sleep 4
   kill -0 "$pid" 2>/dev/null || fail "deliberate park woke supervisor: $(cat "$dir/watch.out")"
   [ ! -s "$dir/state/.wake-queue" ] || { reap "$pid"; fail 'deliberate park queued a recovery'; }
-  assert_grep 'parked relaunch --captain-wait' "$dir/control-calls" 'park did not check for answer through control plane'
+  assert_grep 'parked relaunch --worker-limits' "$dir/control-calls" 'park did not check for answer through control plane'
   jq '.phase="failed"' "$dir/state/parked.captain-wait" > "$dir/failed.json"
   mv "$dir/failed.json" "$dir/state/parked.captain-wait"
   wait_for_exit "$pid" 200 || { reap "$pid"; fail 'failed deliberate park did not request recovery'; }
@@ -7458,6 +7458,162 @@ STUB
   assert_grep 'captain-wait failed' "$dir/watch.out" 'parking failure lost its retained journal context'
   [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'parking failure duplicated recovery'
   pass 'deliberate captain parking suppresses exited-wait recovery; failures use its existing marker'
+}
+
+test_worker_limits_watch_dispatch() {
+  local dir pid
+  dir=$(exited_wait_fixture worker-limit-dispatch)
+  printf 'working: active turn\n' > "$dir/state/parked.status"
+  prime_status_seen "$dir/state" "$dir/state/parked.status"
+  # No busy generation: even unconverted adapters must receive the limit
+  # check. The stub is lifecycle-inert but publishes through the real queue.
+  cat > "$dir/fakebin/control" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_WAIT_LAB/control-calls"
+[ ! -f "$FM_WAIT_LAB/limit-fired" ] || exit 0
+. "$FM_LIMIT_TEST_ROOT/bin/fm-wake-lib.sh"
+fm_wake_append check worker-limit-parked 'check: worker limit parked: turn ceiling reached; worker exited'
+jq -n --arg meta "$(cat "$STATE/parked.meta")" \
+  '{phase:"stopped",meta:$meta,gen:"old-incarnation"}' > "$STATE/parked.turn-limit"
+touch "$FM_WAIT_LAB/limit-fired"
+STUB
+  chmod +x "$dir/fakebin/control"
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'worker ceiling notice was not delivered'; }
+  assert_grep 'parked exit --worker-limits' "$dir/control-calls" 'active unarmed worker did not receive limit check'
+  assert_grep 'check: worker limit parked' "$dir/watch.out" 'ceiling event did not wake supervisor'
+  [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'ceiling notice duplicated'
+  ack_stopped_cycle "$dir/state" || fail 'could not acknowledge ceiling'
+  printf 'bash\n' > "$dir/agent"
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail 'ceiling stop requested duplicate recovery'; }
+  reap "$pid"
+  [ ! -s "$dir/state/.wake-queue" ] || fail 'intentional turn stop requeued recovery'
+  pass 'watcher enforces limits for unarmed active workers and reports intentional stops once'
+}
+
+test_worker_limits_sampling_cadence() {
+  local dir pid gen meta i
+  dir=$(exited_wait_fixture worker-limit-cadence)
+  printf 'working: active turn\n' > "$dir/state/parked.status"
+  prime_status_seen "$dir/state" "$dir/state/parked.status"
+  # A stopped ceiling keeps this endpoint out of pane triage, isolating the
+  # decision of when the limit check runs.
+  jq -n --arg meta "$(cat "$dir/state/parked.meta")" \
+    '{phase:"stopped",meta:$meta,gen:"old-incarnation"}' > "$dir/state/parked.turn-limit"
+  cat > "$dir/fakebin/control" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_WAIT_LAB/control-calls"
+STUB
+  chmod +x "$dir/fakebin/control"
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  for i in 1 2 3 4; do
+    wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "unarmed sampling woke on cycle $i: $(cat "$dir/watch.out")"; }
+  done
+  reap "$pid"
+  [ "$(wc -l < "$dir/control-calls" | tr -d ' ')" = 1 ] || fail 'an unarmed worker was checked on every probe'
+  # An idle armed worker keeps the per-probe cadence captain parking needs.
+  sed -i.bak 's/^harness=grok$/harness=claude/' "$dir/state/parked.meta"
+  meta=$(cat "$dir/state/parked.meta")
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$dir/state" parked --state idle --source fm-spawn --event seed)
+  printf 'busy_gen=%s\n' "$gen" >> "$dir/state/parked.meta"
+  jq -n --arg meta "$meta" --arg gen "$gen" '{phase:"stopped",meta:$meta,gen:$gen}' > "$dir/state/parked.turn-limit"
+  : > "$dir/control-calls"
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  for i in 1 2 3 4; do
+    wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "idle sampling woke on cycle $i: $(cat "$dir/watch.out")"; }
+  done
+  reap "$pid"
+  [ "$(wc -l < "$dir/control-calls" | tr -d ' ')" -ge 2 ] || fail 'an idle worker lost the per-probe limit check'
+  pass 'watcher checks idle workers every probe and busy or unarmed workers on the slower limit cadence'
+}
+
+test_parked_wait_due_surfaces_once() {
+  local dir pid meta line
+  dir=$(exited_wait_fixture parked-wait-due)
+  meta=$(cat "$dir/state/parked.meta")
+  printf 'bash\n' > "$dir/agent"
+  line='paused [key=vendor]: waiting for the vendor until 2020-01-01T00:00Z'
+  printf '%s\n' "$line" > "$dir/state/parked.status"
+  prime_status_seen "$dir/state" "$dir/state/parked.status"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/fakebin/control"
+  chmod +x "$dir/fakebin/control"
+  # Parked after its clearing time passed: the live path already rechecked it.
+  jq -n --arg meta "$meta" --arg line "$line" \
+    '{phase:"parked",meta:$meta,gen:"old-incarnation",parked_at:1577836801,decision:{type:"status",identity:$line,key:"vendor",position:1}}' \
+    > "$dir/state/parked.captain-wait"
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "earlier clearing time woke the supervisor: $(cat "$dir/watch.out")"; }
+  reap "$pid"
+  [ ! -s "$dir/state/.wake-queue" ] || fail 'a clearing time from before parking was surfaced again'
+  # Parked before its clearing time: nothing else can recheck it, so say so once.
+  jq '.parked_at=1577836799' "$dir/state/parked.captain-wait" > "$dir/due.json"
+  mv "$dir/due.json" "$dir/state/parked.captain-wait"
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'parked clearing time was not surfaced'; }
+  assert_grep 'parked wait due' "$dir/watch.out" 'parked clearing time lacked its reason'
+  [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'parked clearing time was queued twice'
+  ack_stopped_cycle "$dir/state" || fail 'could not acknowledge the parked clearing time'
+  FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "parked clearing time repeated: $(cat "$dir/watch.out")"; }
+  reap "$pid"
+  [ ! -s "$dir/state/.wake-queue" ] || fail 'parked clearing time surfaced twice'
+  pass 'a parked wait surfaces its declared clearing time once, only when it passes after parking'
+}
+
+test_closed_parked_wait_keeps_its_lifecycle() {
+  local dir pid meta line
+  dir=$(exited_wait_fixture closed-parked-wait)
+  meta=$(cat "$dir/state/parked.meta")
+  line='paused [key=vendor]: waiting for the vendor until 2020-01-01T00:00Z'
+  printf '%s\n' "$line" > "$dir/state/parked.status"
+  prime_status_seen "$dir/state" "$dir/state/parked.status"
+  jq -n --arg meta "$meta" --arg line "$line" \
+    '{phase:"parked",meta:$meta,gen:"old-incarnation",parked_at:1577836799,decision:{type:"status",identity:$line,key:"vendor",position:1}}' \
+    > "$dir/state/parked.captain-wait"
+  # The waiting-worker cleanup closed the parked worker's pane, so pane triage
+  # no longer lists it. The control plane still owns its answer and notices.
+  printf 'presentation=closed\npresentation_closed_at=1\n' >> "$dir/state/parked.meta"
+  cat > "$dir/fakebin/control" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_WAIT_LAB/control-calls"
+[ ! -f "$FM_WAIT_LAB/limit-fired" ] || exit 0
+. "$FM_LIMIT_TEST_ROOT/bin/fm-wake-lib.sh"
+fm_wake_append check worker-limit-parked 'check: worker limit parked: wait parked at its 86400s bound'
+touch "$FM_WAIT_LAB/limit-fired"
+STUB
+  chmod +x "$dir/fakebin/control"
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'closed parked worker notice was not delivered'; }
+  assert_grep 'parked relaunch --worker-limits' "$dir/control-calls" 'closed parked worker was not checked for its answer'
+  assert_grep 'check: worker limit parked' "$dir/watch.out" 'closed parked notice did not wake supervisor'
+  [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'closed parked notice duplicated'
+  ack_stopped_cycle "$dir/state" || fail 'could not acknowledge the closed parked notice'
+  # Its declared clearing time passed after parking: surfaced once, by task.
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'closed parked clearing time was not surfaced'; }
+  assert_grep 'check: parked wait due parked' "$dir/watch.out" 'closed parked clearing time lacked its reason'
+  [ "$(wc -l < "$dir/state/.wake-queue")" -eq 1 ] || fail 'closed parked clearing time was queued twice'
+  ack_stopped_cycle "$dir/state" || fail 'could not acknowledge the closed parked clearing time'
+  : > "$dir/control-calls"
+  FM_LIMIT_TEST_ROOT="$ROOT" FM_TEST_WAIT_CONTROL="$dir/fakebin/control" exited_wait_start "$dir" 1
+  pid=$EXITED_WAIT_PID
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "closed parked worker woke again: $(cat "$dir/watch.out")"; }
+  wait_poll_cycle "$dir/state" "$pid" 300 || { reap "$pid"; fail "closed parked worker woke again: $(cat "$dir/watch.out")"; }
+  reap "$pid"
+  [ ! -s "$dir/state/.wake-queue" ] || fail 'closed parked worker notices repeated'
+  assert_grep 'parked relaunch --worker-limits' "$dir/control-calls" 'closed parked worker lost its answer check'
+  assert_no_grep 'agent-recovery' "$dir/watch.out" 'closed parked worker received pane recovery'
+  pass 'a parked wait behind a closed pane keeps its answer check and once-only notices without pane recovery'
 }
 
 test_deliberate_captain_park_escalates_unread_steer() {
@@ -7776,173 +7932,6 @@ test_idle_noop_regressions() {
   test_idle_rearm_suppresses_only_unchanged_empty_recovery
 }
 
-# CI's stock macOS Bash lane sets FM_TEST_ONLY to run just the bash-3.2
-# churn-deferral regression. The rest of this file is not a 3.2 snapshot suite.
-if [ -n "${FM_TEST_ONLY:-}" ]; then
-  "$FM_TEST_ONLY"
-  exit 0
-fi
-
-test_idle_rearm_suppresses_only_unchanged_empty_recovery
-test_done_pr_url_classifier
-test_done_missing_pr_bounce
-test_exited_steer_wakes_running_successor
-test_deliberate_captain_park_does_not_request_recovery
-test_deliberate_captain_park_escalates_unread_steer
-test_exited_wait_snapshot_identity
-test_exited_wait_recovery
-test_status_span_actionable_classifier
-test_status_span_survives_a_later_routine_append
-test_status_span_respects_decision_closure
-test_status_span_closure_from_an_offset
-test_malformed_seen_signature_reads_the_whole_log
-test_stale_is_terminal_classifier
-test_classifier_primitives
-test_unrecognized_status_prefix_is_visible
-test_crew_is_provably_working_classifier
-test_status_is_paused_classifier
-test_crew_absorb_class_classifier
-test_crew_worktree_written_since_classifier
-test_empty_write_prune_widens_the_probe
-test_empty_write_prune_from_the_environment_widens_the_probe
-test_worktree_write_probe_is_wall_clock_bounded
-test_signal_crew_provably_working_classifier
-test_secondmate_status_routine_absorbed_routed_surfaced_classifier
-test_provably_working_signal_absorbed
-test_turn_ended_provably_working_absorbed
-test_turn_ended_not_working_surfaced
-test_turn_ended_churning_pane_absorbed
-test_turn_ended_churn_resets_prior_stale_classification
-test_turn_ended_churn_resets_wedge_state_before_stale_poll
-test_turn_ended_churn_existing_marker_absorbed
-test_turn_ended_still_pane_surfaced
-test_turn_ended_malformed_prior_hash_surfaced
-test_turn_ended_trailing_newline_prior_hash_surfaced
-test_secondmate_turn_ended_churning_pane_surfaced
-test_turn_ended_colliding_window_key_surfaced
-test_turn_ended_duplicate_endpoint_records_surfaced
-test_turn_ended_mixed_positive_evidence_batch_absorbed
-test_turn_ended_mixed_positive_evidence_batch_default_off
-test_status_and_turn_end_batch_never_uses_churn_evidence
-test_turn_ended_churn_absorb_off_by_default
-test_turn_ended_churn_absorb_bounded
-test_turn_ended_churn_timer_write_failure_surfaced
-test_turn_ended_invalid_churn_bound_surfaced
-test_turn_ended_oversized_churn_bound_surfaced
-test_turn_ended_invalid_churn_deadline_surfaced
-test_turn_ended_surfaced_batch_opens_no_partial_deadline
-test_working_note_not_working_surfaced
-test_secondmate_status_note_surfaced_despite_busy_agent
-test_secondmate_routine_progress_absorbed_then_note_surfaced
-test_secondmate_buried_block_wakes_despite_busy_agent
-test_self_announced_close_does_not_rewake_but_next_note_does
-test_self_announced_close_after_open_decisions_fold_does_not_rewake
-test_folded_worker_decision_without_home_append_still_wakes
-test_separate_self_announced_answers_after_fold_wake_once
-test_self_announced_close_after_fold_still_surfaces_folded_worker_failure
-test_self_announced_close_after_fold_still_surfaces_folded_secondmate_lines
-test_actionable_signal_surfaced
-test_needs_decision_signal_payload_marked_for_branch_exclusion
-test_needs_decision_reconciliation_required_still_marked
-test_captain_held_signal_payload_marked_for_branch_exclusion
-test_pending_reply_escalation_signal_payload_marked_for_branch_exclusion
-test_ordinary_blocked_signal_payload_remains_branch_eligible
-test_routine_signal_payload_not_marked_needs_decision
-test_actionable_signal_survives_a_later_routine_append
-test_keyed_decision_signal_reads_only_the_new_span
-test_release_completion_survives_a_later_routine_append
-test_routine_appends_after_a_classified_event_stay_absorbed
-test_unreadable_status_reports_once_per_file_state
-test_permission_recovery_surfaces_preserved_status
-test_terminal_stale_surfaced
-test_stale_terminal_status_overridden_by_active_run
-test_nonterminal_stale_provably_working_absorbed_then_escalated
-test_wedge_escalation_marks_demand_deep_inspection_after_threshold
-test_wedge_escalation_resets_when_pane_becomes_active
-test_gone_endpoint_reports_once_instead_of_escalating_forever
-test_sidebar_rotation_does_not_delay_blocker_wake
-test_live_and_unproven_endpoints_still_wedge_escalate
-test_wedge_guards_absent_config_keeps_the_unchanged_ladder
-test_wedge_guard_critical_defers_one_window_at_a_time_up_to_the_cap
-test_wedge_guard_failures_fail_open
-test_wedge_guard_never_defers_a_gone_endpoint
-test_gone_report_rearms_when_the_endpoint_comes_back
-test_second_death_after_a_same_window_relaunch_reports_in_full
-test_identical_dead_display_of_a_successor_still_reports
-test_term_stops_a_watcher_blocked_inside_a_poll
-test_term_stops_a_watcher_whose_cleanup_marker_lock_is_held
-test_cleanup_marker_lock_bound_is_decimal_with_zero_default
-test_busy_pane_below_turn_age_bound_is_absorbed
-test_busy_pane_stable_hash_escalates_past_turn_age_bound
-test_busy_pane_changing_hash_escalates_past_turn_age_bound
-test_busy_pane_turn_end_touch_resets_age
-test_busy_pane_native_progress_resets_age
-test_busy_pane_repeated_escalation_reaches_demand_deep_inspection
-test_busy_pane_default_turn_age_bound_is_3600s
-test_busy_declared_pause_is_rechecked_not_wedge_escalated
-test_afk_busy_declared_pause_hands_off_plain_stale
-test_afk_busy_declared_pause_ticking_pane_hands_off_once
-test_nonterminal_stale_not_working_surfaced
-test_nonterminal_stale_paused_absorbed_then_resurfaced
-test_exited_declared_pause_is_bounded_but_live_gate_surfaces
-test_own_work_wait_keeps_first_alert_then_long_cadence
-test_absorbed_replacement_wait_does_not_inherit_the_old_throttle
-test_live_declared_wait_churn_honors_the_resurface_throttle
-test_live_paused_until_controls_recheck_time
-test_wedge_threshold_defers_to_a_declared_wait_under_a_working_verdict
-test_wedge_threshold_keeps_a_wait_past_a_default_key_answer
-test_wedge_threshold_recheck_names_the_captain_for_a_held_lane
-test_wedge_threshold_defers_to_a_backlog_captain_hold
-test_wedge_threshold_defers_to_a_parked_gate_awaiting_a_human
-test_wedge_threshold_parked_gate_needs_an_unanswered_decision
-test_wedge_threshold_parked_gate_is_off_until_armed
-test_wedge_defer_refuses_a_half_filled_wait_record
-test_open_captain_call_bounds_stale_churn
-test_stale_churn_without_a_captain_call_still_alarms
-test_ready_pr_poll_bounds_stale_churn
-test_ready_pr_without_poll_still_alarms
-test_failed_wake_append_does_not_arm_the_captain_hold_throttle
-test_reheld_captain_call_starts_its_own_resurface_window
-test_secondmate_paused_resurfaces_in_normal_mode
-test_secondmate_captain_held_resurfaces_in_normal_mode
-test_secondmate_nonpaused_stale_remains_suppressed
-test_secondmate_unpause_clears_pause_tracking
-test_nonterminal_stale_pause_transitions_reclassify_unchanged_hash
-test_nonterminal_paused_rechecks_authoritative_state
-test_paused_authoritative_working_preserves_wedge_timer
-test_nonterminal_stale_repairs_missing_or_corrupt_timer
-test_wedge_escalation_deferred_while_worktree_is_written
-test_write_deferral_resurfaces_on_the_bounded_cadence
-test_secondmate_home_supervision_churn_is_not_write_evidence
-test_timer_repair_drops_a_finished_write_deferral_chain
-test_terminal_first_sight_drops_a_finished_write_deferral_chain
-test_triage_log_size_cap_accepts_spaced_wc_counts
-test_procevent_captured_result_surfaces_proactively
-test_procevent_unacknowledged_result_redrains_until_handled
-test_procevent_marker_keys_are_injective
-test_procevent_headlines_classify_queue_keys
-test_procevent_launch_failed_episodes_are_each_delivered
-test_procevent_surface_serializes_with_drain
-test_procevent_surface_crash_boundaries
-test_procevent_marker_failure_exits_and_replays
-test_heartbeat_no_change_absorbed
-test_heartbeat_backstop_surfaces_unsurfaced_status
-test_heartbeat_backstop_surfaces_a_masked_status
-test_beacon_stays_fresh_while_absorbing
-test_afk_signal_records_heartbeat_endpoint
-test_afk_present_reverts_watcher_to_one_shot
-test_afk_paused_changed_pane_hands_off_plain_stale
-test_captain_held_never_rechecked_while_away_record_exists
-test_live_captain_held_first_sight_silenced_by_away_record
-test_backlog_hold_never_rechecked_while_away_record_exists
-test_afk_one_shot_never_hands_off_captain_held_under_away_record
-test_captain_held_rechecked_under_a_quiet_record
-test_paused_until_near_future_is_quiet_before_the_cadence
-test_paused_until_wrong_year_is_bounded_by_the_cadence
-test_paused_until_that_passed_is_rechecked_before_the_cadence
-test_paused_bg_job_without_until_stays_silent_after_the_job_ends
-test_paused_bg_job_until_timeout_rechecks_after_the_job_ends
-
 # The recorded Claude background-task exit picker. The footer is the last
 # non-blank row, which is what fm_composer_blocking_dialog requires.
 write_exit_picker() {  # <file>
@@ -8122,6 +8111,179 @@ test_closed_exit_picker_drops_saved_dialog_name() {
   unset FM_FAKE_CREW_STATE
   pass "a closed picker drops the saved dialog name, and the stale stays ordinary"
 }
+
+# CI's stock macOS Bash lane sets FM_TEST_ONLY to run just the bash-3.2
+# churn-deferral regression. The rest of this file is not a 3.2 snapshot suite.
+# Every test must be defined above this selector; an unknown name fails.
+if [ -n "${FM_TEST_ONLY:-}" ]; then
+  declare -F "$FM_TEST_ONLY" >/dev/null || fail "FM_TEST_ONLY names no test in this suite: $FM_TEST_ONLY"
+  "$FM_TEST_ONLY"
+  exit 0
+fi
+
+test_idle_rearm_suppresses_only_unchanged_empty_recovery
+test_done_pr_url_classifier
+test_done_missing_pr_bounce
+test_exited_steer_wakes_running_successor
+test_deliberate_captain_park_does_not_request_recovery
+test_worker_limits_watch_dispatch
+test_worker_limits_sampling_cadence
+test_parked_wait_due_surfaces_once
+test_closed_parked_wait_keeps_its_lifecycle
+test_deliberate_captain_park_escalates_unread_steer
+test_exited_wait_snapshot_identity
+test_exited_wait_recovery
+test_status_span_actionable_classifier
+test_status_span_survives_a_later_routine_append
+test_status_span_respects_decision_closure
+test_status_span_closure_from_an_offset
+test_malformed_seen_signature_reads_the_whole_log
+test_stale_is_terminal_classifier
+test_classifier_primitives
+test_unrecognized_status_prefix_is_visible
+test_crew_is_provably_working_classifier
+test_status_is_paused_classifier
+test_crew_absorb_class_classifier
+test_crew_worktree_written_since_classifier
+test_empty_write_prune_widens_the_probe
+test_empty_write_prune_from_the_environment_widens_the_probe
+test_worktree_write_probe_is_wall_clock_bounded
+test_signal_crew_provably_working_classifier
+test_secondmate_status_routine_absorbed_routed_surfaced_classifier
+test_provably_working_signal_absorbed
+test_turn_ended_provably_working_absorbed
+test_turn_ended_not_working_surfaced
+test_turn_ended_churning_pane_absorbed
+test_turn_ended_churn_resets_prior_stale_classification
+test_turn_ended_churn_resets_wedge_state_before_stale_poll
+test_turn_ended_churn_existing_marker_absorbed
+test_turn_ended_still_pane_surfaced
+test_turn_ended_malformed_prior_hash_surfaced
+test_turn_ended_trailing_newline_prior_hash_surfaced
+test_secondmate_turn_ended_churning_pane_surfaced
+test_turn_ended_colliding_window_key_surfaced
+test_turn_ended_duplicate_endpoint_records_surfaced
+test_turn_ended_mixed_positive_evidence_batch_absorbed
+test_turn_ended_mixed_positive_evidence_batch_default_off
+test_status_and_turn_end_batch_never_uses_churn_evidence
+test_turn_ended_churn_absorb_off_by_default
+test_turn_ended_churn_absorb_bounded
+test_turn_ended_churn_timer_write_failure_surfaced
+test_turn_ended_invalid_churn_bound_surfaced
+test_turn_ended_oversized_churn_bound_surfaced
+test_turn_ended_invalid_churn_deadline_surfaced
+test_turn_ended_surfaced_batch_opens_no_partial_deadline
+test_working_note_not_working_surfaced
+test_secondmate_status_note_surfaced_despite_busy_agent
+test_secondmate_routine_progress_absorbed_then_note_surfaced
+test_secondmate_buried_block_wakes_despite_busy_agent
+test_self_announced_close_does_not_rewake_but_next_note_does
+test_self_announced_close_after_open_decisions_fold_does_not_rewake
+test_folded_worker_decision_without_home_append_still_wakes
+test_separate_self_announced_answers_after_fold_wake_once
+test_self_announced_close_after_fold_still_surfaces_folded_worker_failure
+test_self_announced_close_after_fold_still_surfaces_folded_secondmate_lines
+test_actionable_signal_surfaced
+test_needs_decision_signal_payload_marked_for_branch_exclusion
+test_needs_decision_reconciliation_required_still_marked
+test_captain_held_signal_payload_marked_for_branch_exclusion
+test_pending_reply_escalation_signal_payload_marked_for_branch_exclusion
+test_ordinary_blocked_signal_payload_remains_branch_eligible
+test_routine_signal_payload_not_marked_needs_decision
+test_actionable_signal_survives_a_later_routine_append
+test_keyed_decision_signal_reads_only_the_new_span
+test_release_completion_survives_a_later_routine_append
+test_routine_appends_after_a_classified_event_stay_absorbed
+test_unreadable_status_reports_once_per_file_state
+test_permission_recovery_surfaces_preserved_status
+test_terminal_stale_surfaced
+test_stale_terminal_status_overridden_by_active_run
+test_nonterminal_stale_provably_working_absorbed_then_escalated
+test_wedge_escalation_marks_demand_deep_inspection_after_threshold
+test_wedge_escalation_resets_when_pane_becomes_active
+test_gone_endpoint_reports_once_instead_of_escalating_forever
+test_sidebar_rotation_does_not_delay_blocker_wake
+test_live_and_unproven_endpoints_still_wedge_escalate
+test_wedge_guards_absent_config_keeps_the_unchanged_ladder
+test_wedge_guard_critical_defers_one_window_at_a_time_up_to_the_cap
+test_wedge_guard_failures_fail_open
+test_wedge_guard_never_defers_a_gone_endpoint
+test_gone_report_rearms_when_the_endpoint_comes_back
+test_second_death_after_a_same_window_relaunch_reports_in_full
+test_identical_dead_display_of_a_successor_still_reports
+test_term_stops_a_watcher_blocked_inside_a_poll
+test_term_stops_a_watcher_whose_cleanup_marker_lock_is_held
+test_cleanup_marker_lock_bound_is_decimal_with_zero_default
+test_busy_pane_below_turn_age_bound_is_absorbed
+test_busy_pane_stable_hash_escalates_past_turn_age_bound
+test_busy_pane_changing_hash_escalates_past_turn_age_bound
+test_busy_pane_turn_end_touch_resets_age
+test_busy_pane_native_progress_resets_age
+test_busy_pane_repeated_escalation_reaches_demand_deep_inspection
+test_busy_pane_default_turn_age_bound_is_3600s
+test_busy_declared_pause_is_rechecked_not_wedge_escalated
+test_afk_busy_declared_pause_hands_off_plain_stale
+test_afk_busy_declared_pause_ticking_pane_hands_off_once
+test_nonterminal_stale_not_working_surfaced
+test_nonterminal_stale_paused_absorbed_then_resurfaced
+test_exited_declared_pause_is_bounded_but_live_gate_surfaces
+test_own_work_wait_keeps_first_alert_then_long_cadence
+test_absorbed_replacement_wait_does_not_inherit_the_old_throttle
+test_live_declared_wait_churn_honors_the_resurface_throttle
+test_live_paused_until_controls_recheck_time
+test_wedge_threshold_defers_to_a_declared_wait_under_a_working_verdict
+test_wedge_threshold_keeps_a_wait_past_a_default_key_answer
+test_wedge_threshold_recheck_names_the_captain_for_a_held_lane
+test_wedge_threshold_defers_to_a_backlog_captain_hold
+test_wedge_threshold_defers_to_a_parked_gate_awaiting_a_human
+test_wedge_threshold_parked_gate_needs_an_unanswered_decision
+test_wedge_threshold_parked_gate_is_off_until_armed
+test_wedge_defer_refuses_a_half_filled_wait_record
+test_open_captain_call_bounds_stale_churn
+test_stale_churn_without_a_captain_call_still_alarms
+test_ready_pr_poll_bounds_stale_churn
+test_ready_pr_without_poll_still_alarms
+test_failed_wake_append_does_not_arm_the_captain_hold_throttle
+test_reheld_captain_call_starts_its_own_resurface_window
+test_secondmate_paused_resurfaces_in_normal_mode
+test_secondmate_captain_held_resurfaces_in_normal_mode
+test_secondmate_nonpaused_stale_remains_suppressed
+test_secondmate_unpause_clears_pause_tracking
+test_nonterminal_stale_pause_transitions_reclassify_unchanged_hash
+test_nonterminal_paused_rechecks_authoritative_state
+test_paused_authoritative_working_preserves_wedge_timer
+test_nonterminal_stale_repairs_missing_or_corrupt_timer
+test_wedge_escalation_deferred_while_worktree_is_written
+test_write_deferral_resurfaces_on_the_bounded_cadence
+test_secondmate_home_supervision_churn_is_not_write_evidence
+test_timer_repair_drops_a_finished_write_deferral_chain
+test_terminal_first_sight_drops_a_finished_write_deferral_chain
+test_triage_log_size_cap_accepts_spaced_wc_counts
+test_procevent_captured_result_surfaces_proactively
+test_procevent_unacknowledged_result_redrains_until_handled
+test_procevent_marker_keys_are_injective
+test_procevent_headlines_classify_queue_keys
+test_procevent_launch_failed_episodes_are_each_delivered
+test_procevent_surface_serializes_with_drain
+test_procevent_surface_crash_boundaries
+test_procevent_marker_failure_exits_and_replays
+test_heartbeat_no_change_absorbed
+test_heartbeat_backstop_surfaces_unsurfaced_status
+test_heartbeat_backstop_surfaces_a_masked_status
+test_beacon_stays_fresh_while_absorbing
+test_afk_signal_records_heartbeat_endpoint
+test_afk_present_reverts_watcher_to_one_shot
+test_afk_paused_changed_pane_hands_off_plain_stale
+test_captain_held_never_rechecked_while_away_record_exists
+test_live_captain_held_first_sight_silenced_by_away_record
+test_backlog_hold_never_rechecked_while_away_record_exists
+test_afk_one_shot_never_hands_off_captain_held_under_away_record
+test_captain_held_rechecked_under_a_quiet_record
+test_paused_until_near_future_is_quiet_before_the_cadence
+test_paused_until_wrong_year_is_bounded_by_the_cadence
+test_paused_until_that_passed_is_rechecked_before_the_cadence
+test_paused_bg_job_without_until_stays_silent_after_the_job_ends
+test_paused_bg_job_until_timeout_rechecks_after_the_job_ends
 
 test_exit_picker_stale_names_the_dialog
 test_exit_picker_wedge_keeps_climbing

@@ -2618,6 +2618,180 @@ herdr_case_or_skip() {  # <name> <id> [session] [surviving-pane]
   return 0
 }
 
+test_herdr_conflicting_records_never_authorize_endpoint_reuse() {
+  local dir state action out rc before peer_before log
+  for state in live dead; do
+    herdr_case_or_skip "collision-$state" collision || return 0
+    dir=$HERDR_CASE_DIR
+    rm -f "$dir/fake/herdr-stopped"
+    [ "$state" != live ] || : > "$dir/fake/herdr-agent-live"
+    # The visible tab still names the requested task, while another task's
+    # durable record names the same endpoint and its live working directory.
+    mkdir -p "$dir/occupant"
+    sed -e 's/endpoint_task_id=collision/endpoint_task_id=occupant/' \
+      -e "s|^worktree=.*|worktree=$dir/occupant|" \
+      "$dir/home/state/collision.meta" > "$dir/home/state/occupant.meta"
+    printf '%s' "$dir/occupant" > "$dir/fake/cwd"
+    before=$(cat "$dir/home/state/collision.meta")
+    peer_before=$(cat "$dir/home/state/occupant.meta")
+    for action in exit interrupt relaunch spawn; do
+      : > "$dir/fake/herdr-log"
+      rc=0
+      case "$action" in
+        exit) out=$(run_control "$dir" collision exit) || rc=$? ;;
+        interrupt) out=$(run_control "$dir" collision interrupt) || rc=$? ;;
+        relaunch) out=$(run_control "$dir" collision relaunch --note 'Continue only in an owned endpoint.') || rc=$? ;;
+        spawn) out=$(run_spawn "$dir" collision --relaunch --harness claude) || rc=$? ;;
+      esac
+      expect_code 1 "$rc" "conflicting records must refuse $action ($state)"$'\n'"$out"
+      assert_contains "$out" 'also recorded by task occupant' 'refusal must identify the conflicting task'
+      log=$(cat "$dir/fake/herdr-log")
+      assert_not_contains "$log" 'pane send-' 'conflicting endpoint must receive no lifecycle input'
+      assert_not_contains "$log" 'pane run' 'conflicting endpoint must receive no launch'
+      assert_not_contains "$log" 'tab create' 'ambiguous ownership must not launch a duplicate'
+      [ "$(cat "$dir/home/state/collision.meta")" = "$before" ] || fail 'refusal changed requested task metadata'
+      [ "$(cat "$dir/home/state/occupant.meta")" = "$peer_before" ] || fail 'refusal changed occupant metadata'
+    done
+  done
+  pass "Herdr collision: a matching tab label cannot claim a worker running in another record's worktree, live or stopped"
+}
+
+test_herdr_unproven_endpoint_owner_still_refuses() {
+  local dir out rc place rival_wt
+  for place in elsewhere unreadable enclosing; do
+    herdr_case_or_skip "collision-$place" collision || return 0
+    dir=$HERDR_CASE_DIR
+    rm -f "$dir/fake/herdr-stopped"
+    mkdir -p "$dir/rival" "$dir/elsewhere"
+    rival_wt=$dir/rival
+    case "$place" in
+      elsewhere) printf '%s' "$dir/elsewhere" > "$dir/fake/cwd" ;;
+      unreadable) printf '%s' "$dir/removed" > "$dir/fake/cwd" ;;
+      # Inside this task's worktree, but also inside a claimant worktree that
+      # encloses it, so the process directory cannot tell the two apart.
+      enclosing) rival_wt=$dir ;;
+    esac
+    sed -e 's/endpoint_task_id=collision/endpoint_task_id=rival/' \
+      -e "s|^worktree=.*|worktree=$rival_wt|" \
+      "$dir/home/state/collision.meta" > "$dir/home/state/rival.meta"
+    rc=0
+    out=$(run_control "$dir" collision exit) || rc=$?
+    expect_code 1 "$rc" "an endpoint whose owner is not proven must refuse ($place)"$'\n'"$out"
+    assert_contains "$out" 'also recorded by task rival' "the $place refusal must identify the other claimant"
+  done
+  pass 'Herdr collision: a process outside, unreadable, or shared with the other claimant never proves ownership'
+}
+
+test_herdr_stale_or_unrelated_records_keep_the_owner_controllable() {
+  local dir out rc=0
+  herdr_case_or_skip collision-unrelated collision || return 0
+  dir=$HERDR_CASE_DIR
+  rm -f "$dir/fake/herdr-stopped"
+  mkdir -p "$dir/closed" "$dir/stale"
+  # The process directory is outside this task's worktree, so any record below
+  # that still counted as a claim would refuse. Equal pane IDs in another
+  # session or on another backend, a historical snapshot, a remote record, and
+  # a closed presentation's last endpoint identity claim nothing.
+  printf '%s' "$dir/closed" > "$dir/fake/cwd"
+  sed -e 's/endpoint_task_id=collision/endpoint_task_id=elsewhere/' \
+    -e 's/fmlab:/another-session:/' -e 's/herdr_session=fmlab/herdr_session=another-session/' \
+    "$dir/home/state/collision.meta" > "$dir/home/state/elsewhere.meta"
+  sed -e 's/endpoint_task_id=collision/endpoint_task_id=other-backend/' \
+    -e 's/backend=herdr/backend=tmux/' \
+    "$dir/home/state/collision.meta" > "$dir/home/state/other-backend.meta"
+  cp "$dir/home/state/collision.meta" "$dir/home/state/retired.meta-prior"
+  cp "$dir/home/state/collision.meta" "$dir/home/state/remote.meta"
+  printf 'remote_host=another-machine\n' >> "$dir/home/state/remote.meta"
+  sed -e 's/endpoint_task_id=collision/endpoint_task_id=closed/' \
+    -e "s|^worktree=.*|worktree=$dir/closed|" \
+    "$dir/home/state/collision.meta" > "$dir/home/state/closed.meta"
+  printf 'presentation=closed\npresentation_closed_at=1\n' >> "$dir/home/state/closed.meta"
+  out=$(run_control "$dir" collision exit) || rc=$?
+  expect_code 0 "$rc" "unrelated and retired records must not prevent an owned exit"$'\n'"$out"
+  assert_contains "$out" 'already-stopped collision' 'the original stopped endpoint should remain usable'
+  # A current record left behind on a recycled address is cleared once the
+  # process directory is inside this task's worktree and outside the other's.
+  sed -e 's/endpoint_task_id=collision/endpoint_task_id=stale/' \
+    -e "s|^worktree=.*|worktree=$dir/stale|" \
+    "$dir/home/state/collision.meta" > "$dir/home/state/stale.meta"
+  printf '%s' "$dir/wt" > "$dir/fake/cwd"
+  out=$(run_control "$dir" collision exit) || rc=$?
+  expect_code 0 "$rc" "a stale record must not strand the endpoint's proven owner"$'\n'"$out"
+  assert_contains "$out" 'already-stopped collision' 'the proven owner should keep its endpoint'
+  # A positively different live tab binding still takes the existing rebind
+  # path; this fix only prevents reuse of an ambiguously claimed endpoint.
+  cp "$dir/home/state/collision.meta" "$dir/home/state/occupant.meta"
+  printf '%s' occupant > "$dir/fake/task-id"
+  out=$(run_control "$dir" collision exit) || rc=$?
+  expect_code 0 "$rc" "an endpoint bound to another task must remain untouched"$'\n'"$out"
+  assert_contains "$out" 'endpoint-reassigned collision' 'positive reassignment should still permit separate recovery'
+  pass 'Herdr collision: unrelated, closed, and disproven records keep the proven owner controllable'
+}
+
+# A wait parked by the worker limits outlives its closed presentation. Once the
+# recorded wait is resolved, the parked worker resumes in a fresh tab whether
+# its old pane is gone or Herdr has handed that address to another task's live
+# worker, which receives no input.
+test_herdr_parked_wait_resumes_after_its_presentation_closed() {
+  local dir mode id survivor out rc line journal log
+  for mode in gone reused; do
+    id="parked-$mode"
+    survivor='%none'
+    [ "$mode" != reused ] || survivor='%7'
+    herdr_case_or_skip "$id" "$id" fmlab "$survivor" || {
+      echo "skip - herdr parking needs jq"
+      return 0
+    }
+    dir=$HERDR_CASE_DIR
+    rm -f "$dir/fake/herdr-stopped"
+    if [ "$mode" = reused ]; then
+      # Another task's live worker now holds the address under its own tab
+      # label; the tab this task opens next carries this task's label.
+      printf '%s' occupant > "$dir/fake/task-id"
+      : > "$dir/fake/herdr-agent-live"
+      mv "$dir/fakebin/herdr" "$dir/fakebin/herdr-stub"
+      cat > "$dir/fakebin/herdr" <<SH
+#!/usr/bin/env bash
+[ "\${1:-} \${2:-}" != 'tab create' ] || printf '%s' '$id' > "\$FM_FAKE_DIR/task-id"
+exec '$dir/fakebin/herdr-stub' "\$@"
+SH
+      chmod +x "$dir/fakebin/herdr"
+    fi
+    line='paused [key=vendor] [at=1000]: waiting for the vendor'
+    printf '%s\n' "$line" > "$dir/home/state/$id.status"
+    journal="$dir/home/state/$id.captain-wait"
+    jq -n --arg meta "$(cat "$dir/home/state/$id.meta")" --arg line "$line" \
+      '{phase:"parked",meta:$meta,gen:"launch-one",since:1000,wait_since:1000,parked_at:1000,limit:86400,decision:{type:"status",identity:$line,key:"vendor",position:1},status:$line,notice_event:"parked"}' \
+      > "$journal"
+    printf 'presentation=closed\npresentation_closed_at=1001\n' >> "$dir/home/state/$id.meta"
+    : > "$dir/fake/herdr-log"
+    rc=0
+    out=$(run_control "$dir" "$id" relaunch --worker-limits) || rc=$?
+    expect_code 0 "$rc" "an unanswered parked wait must stay parked ($mode)"$'\n'"$out"
+    [ "$(jq -r .phase "$journal")" = parked ] \
+      || fail "the closed presentation failed the parked wait ($mode): $(cat "$journal")"
+    assert_not_contains "$(cat "$dir/fake/herdr-log")" 'tab create' "an unanswered wait must not launch ($mode)"
+    printf 'resolved [key=vendor] [at=1002]: the vendor replied\n' >> "$dir/home/state/$id.status"
+    : > "$dir/fake/herdr-log"
+    rc=0
+    out=$(run_control "$dir" "$id" relaunch --worker-limits) || rc=$?
+    log=$(cat "$dir/fake/herdr-log")
+    expect_code 0 "$rc" "the resolved wait must resume its parked worker ($mode)"$'\n'"$out"$'\n'"$log"
+    [ "$(jq -r .phase "$journal")" = complete ] \
+      || fail "the resumed wait did not complete ($mode): $(cat "$journal") $(cat "$dir/home/state/.wake-queue" 2>/dev/null)"
+    [ "$(meta_field "$dir" "$id" herdr_pane_id)" = '%9' ] \
+      || fail "the resumed worker did not open a fresh tab ($mode)"
+    [ -z "$(meta_field "$dir" "$id" presentation)" ] \
+      || fail "the replacement kept the closed presentation marker ($mode)"
+    assert_grep 'the vendor replied' "$dir/home/data/$id/brief.md" \
+      "the recorded answer must reach the resumed worker ($mode)"
+    assert_present "$dir/fake/launched-command" "the resumed worker was not launched ($mode)"
+    assert_not_contains "$log" 'pane send-text %7' "the old address must receive no input ($mode)"
+    assert_not_contains "$log" 'pane send-keys %7' "the old address must receive no keys ($mode)"
+  done
+  pass 'Herdr parking: a resolved wait resumes its parked worker after its pane closed, whether the address is gone or reused'
+}
+
 test_herdr_relaunch_resumes_only_the_registered_pi_session() {
   local dir out rc=0 command registered
   # Both loop iterations relaunch with --harness pi, which fm-spawn.sh resolves
@@ -2773,9 +2947,22 @@ mv "$D/order.next" "$D/herdr-order.json"
 cat "$D/herdr-order.json"
 SH
     chmod +x "$dir/fake/mover"
+    if [ "$mode" = recreate ]; then
+      # The worker's journal token is still carried by a space, so the
+      # replacement stays flat and that space and journal are left alone.
+      printf 'version=1\ntask_id=%s\nprojection_id=AbCdEfGhIjKlMnOpQrStUv\n' "$id" \
+        > "$dir/home/state/$id.herdr-presentation"
+      cp "$dir/home/state/$id.herdr-presentation" "$dir/journal.before"
+    fi
     status=0
     out=$(FM_BACKEND_HERDR_WORKSPACE_MOVER="$dir/fake/mover" run_spawn "$dir" "$id" --relaunch --harness claude) || status=$?
     expect_code 0 "$status" "$mode relaunch with sidebar drift failed: $out"
+    if [ "$mode" = recreate ]; then
+      cmp -s "$dir/journal.before" "$dir/home/state/$id.herdr-presentation" \
+        || fail "a flat recreation changed a journal whose token a space still carries"
+      assert_contains "$(cat "$dir/fake/herdr-log")" "workspace create --cwd" "recreation did not open a workspace"
+      assert_not_contains "$(cat "$dir/fake/herdr-log")" "└ $id" "recreation projected under a token a space still carries"
+    fi
     [ "$(jq -r '[.result.workspaces[].workspace_id] | join(" ")' "$dir/fake/herdr-order.json")" = 'ws1 mate worker life notes' ] \
       || fail "$mode relaunch left the sidebar drift in place: $out"
     assert_present "$dir/fake/moves" "$mode relaunch did not sort"
@@ -3245,6 +3432,10 @@ test_tmux_refuses_a_window_missing_from_its_session
 test_tmux_refuses_a_session_that_cannot_be_found
 test_tmux_refuses_when_the_server_is_gone
 test_reclaim_refuses_an_unreadable_endpoint
+test_herdr_conflicting_records_never_authorize_endpoint_reuse
+test_herdr_unproven_endpoint_owner_still_refuses
+test_herdr_stale_or_unrelated_records_keep_the_owner_controllable
+test_herdr_parked_wait_resumes_after_its_presentation_closed
 test_herdr_relaunch_resumes_only_the_registered_pi_session
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server
 test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server

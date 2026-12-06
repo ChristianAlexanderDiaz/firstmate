@@ -23,9 +23,11 @@
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD]
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
-#   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance>   (keyed answers on stdin)
+#   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance> [--result <capture>]   (keyed answers on stdin)
+#   fm-captain-hold.sh picked <capture> <key>
+#   fm-captain-hold.sh answered <source-id> [--ended]
 #   fm-captain-hold.sh reconcile-requests --source-id <source-id> --source <provenance>   (task ids on stdin)
-#   fm-captain-hold.sh bind <source-id> [<legacy-origin> | --any-origin]
+#   fm-captain-hold.sh bind <source-id> [<legacy-origin> | --any-origin] [--board <artifact.html>]
 #   fm-captain-hold.sh unbind <source-id>
 #   fm-captain-hold.sh binding <source-id>
 #   fm-captain-hold.sh complete <origin-id> (--none | <task-id>...)
@@ -139,6 +141,38 @@
 # `--any-origin` stores the same `(any)` marker a plain `bind <source-id>`
 # stores. `binding` prints the stored value verbatim and `answers` accepts it,
 # so the process-event runner's feed seam is unchanged.
+#
+# Fleet-board completion receipts live in that SAME binding, not in tasks or a
+# second decision store. --board records the artifact, the builder's unique
+# completion_generation, and a base: the highest round of that source captured
+# when the version was first bound. Rebinding the same version preserves its
+# base and receipts; a rebuild resets both. Rearming a listener never changes
+# the board version.
+# Completion is derived from the durable captures, never from a remembered
+# observation. Every round captured after the base is read through the Lavish
+# adapter's complete structured reader, and the newest choice of the current
+# version wins per pick. A round that cannot be fully read leaves completion
+# unknowable, so the board stays open; captured rounds are never renumbered.
+# `picked` attests that the handler successfully carried out the pick in that
+# exact captured round. It neither sends an answer, dispatches work, grants
+# authority nor closes a task. An unoffered pick, a re-check, an earlier version
+# and a newer choice of the same pick all refuse. A merge selection additionally
+# requires the board's original PR URL to still be the task's PR, and the
+# identity-bound confirmed-landing marker from fm-merge-outcome-lib.sh.
+# `answered` is the read-only predicate that every offered pick's newest choice
+# carries a receipt for its own round; the dispatch picker counts when the board
+# offers it, and an empty board never qualifies. --ended additionally requires
+# the session-end receipt, so attention stops while terminal capture retires the
+# source. The receipt that completes the board ends its session through the
+# Lavish adapter, once per board version. A failed end stays retryable by
+# repeating `picked`, and a receipt replay never repeats the underlying action.
+# Bindings without a board version keep their existing behavior.
+# `answers --result` records a receipt for each held-task answer it closes.
+# Direct decisions and credentials use fm-send --resolve-key with
+# FM_BOARD_PICK_RESULT=<capture> FM_BOARD_PICK_KEY=<card-key>; fm-pr-merge.sh
+# accepts the same context through fm-merge-outcome-lib.sh. Other handlers call
+# `picked` only after their existing success checks, including every requested
+# dispatch. Never record completion after failure, uncertainty or a re-check.
 #
 # `complete` is the shared investigation and visual-review completion gate.
 # It attests, in the origin task's metadata, the reviewed inventory of
@@ -281,7 +315,9 @@ CAPTAIN_CONTROL_LOCK=
 CAPTAIN_CONTROL_LOCK_HELD=0
 CAPTAIN_READ_LOCK=
 CAPTAIN_READ_LOCK_HELD=0
+CAPTAIN_PICK_LOCK=
 captain_hold_cleanup() {
+  [ -z "$CAPTAIN_PICK_LOCK" ] || fm_lock_release "$CAPTAIN_PICK_LOCK" || true
   if [ "$CAPTAIN_META_LOCK_HELD" = 1 ]; then
     fm_lock_release "$CAPTAIN_META_LOCK" || true
     CAPTAIN_META_LOCK_HELD=0
@@ -1376,8 +1412,16 @@ read_binding() {  # <source-id>
 }
 
 command_bind() {
-  local source=${1:-} origin=${2:-} dest tmp
-  [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { usage >&2; exit 2; }
+  local source=${1:-} origin='' dest tmp board='' generation='' prior='' base=''
+  [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --board) [ "$#" -ge 2 ] || fail '--board requires a path'; board=$2; shift ;;
+      *) [ -z "$origin" ] || fail 'unexpected binding argument'; origin=$1 ;;
+    esac
+    shift
+  done
   validate_source_id "$source"
   if [ -z "$origin" ] || [ "$origin" = --any-origin ]; then
     origin=$BINDING_ANY
@@ -1387,13 +1431,214 @@ command_bind() {
   (umask 077; mkdir -p "$BINDING_DIR") || fail "cannot create $BINDING_DIR"
   [ -d "$BINDING_DIR" ] && [ ! -L "$BINDING_DIR" ] || fail "decision binding dir is unsafe: $BINDING_DIR"
   dest=$(binding_path "$source")
+  # The board builder already holds this lock while it publishes a version.
+  if [ "${FM_CAPTAIN_PICK_LOCK_HELD:-}" != "$source" ]; then
+    CAPTAIN_PICK_LOCK="$dest.lock"
+    fm_lock_acquire_wait "$CAPTAIN_PICK_LOCK" "$STATE" || fail 'cannot lock the answer binding'
+  fi
+  if [ -n "$board" ]; then
+    board=$(cd "$(dirname "$board")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$board")")
+    validate_one_line board "$board"
+    generation=$(board_payload "$board" | jq -er '.completion_generation | select(test("^[0-9a-f]{32}$"))') \
+      || fail 'board has no completion version'
+    [ "$("$SCRIPT_DIR/fm-procevent-lavish.sh" source-id "$board")" = "$source" ] || fail 'board source does not match'
+    if [ -f "$dest" ] && [ ! -L "$dest" ] \
+      && [ "$(sed -n 's/^generation=//p' "$dest" | head -1)" = "$generation" ] \
+      && [ "$(sed -n 's/^board=//p' "$dest" | head -1)" = "$board" ]; then
+      base=$(sed -n 's/^base=//p' "$dest" | head -1)
+      prior=$(sed -n '/^picked=/p; /^ended=/p' "$dest")
+    fi
+    # A new version starts after every round captured so far. A choice on the
+    # new page captured before this bind is ignored, which keeps its pick open.
+    case "$base" in
+      ''|*[!0-9]*) base=$(board_highest_sequence "$source"); prior='' ;;
+    esac
+  fi
   tmp=$(umask 077; mktemp "$BINDING_DIR/.origin.XXXXXX") || fail "cannot stage the decision binding"
-  if ! { printf 'schema=%s\norigin=%s\n' "$BINDING_SCHEMA" "$origin" > "$tmp" \
+  if ! { { printf 'schema=%s\norigin=%s\n' "$BINDING_SCHEMA" "$origin"
+      if [ -n "$board" ]; then
+        printf 'board=%s\ngeneration=%s\nbase=%s\n' "$board" "$generation" "$base"
+        [ -z "$prior" ] || printf '%s\n' "$prior"
+      fi
+    } > "$tmp" \
     && chmod 0600 "$tmp" && mv -f -- "$tmp" "$dest"; }; then
     rm -f -- "$tmp"
     fail "cannot record the decision binding for $source"
   fi
   printf 'bound: %s -> %s\n' "$source" "$origin"
+}
+
+# --- fleet-board completion receipts (contract in the header) ----------------
+# These helpers read only the builder's payload, the binding, and the Lavish
+# adapter's complete structured reading of each durable captured round.
+
+board_payload() {  # <artifact.html>
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  sed -n '/<script id="bearings-data" type="application\/json">/,/<\/script>/p' "$1" | sed '1d;$d' | jq -ce .
+}
+
+# Every pick the board offers, one key per line: each Captain's Call card, plus
+# the dispatch picker when the board offers dispatchable work. An empty board or
+# duplicate keys print nothing and fail.
+board_keys() {  # payload on stdin
+  jq -er '[.captains_call[].key] +
+    (if any(.charted[]; .dispatchable == true and .kind != "warning") then ["dispatch.charted"] else [] end)
+    | select(length > 0 and length == (unique | length)) | .[]'
+}
+
+# The highest captured round of a source, or 0 when it has none.
+board_highest_sequence() {  # <source-id>
+  local file seq high=0
+  for file in "$STATE/procevent-inbox/$1".*.result; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    seq=${file##*/}
+    seq=${seq#"$1".}
+    seq=${seq%.result}
+    case "$seq" in ''|*[!0-9]*) continue ;; esac
+    [ "$seq" -le "$high" ] || high=$seq
+  done
+  printf '%s\n' "$high"
+}
+
+# Load the source's current board version; sets PICK_SOURCE, PICK_BINDING,
+# PICK_BOARD, PICK_GENERATION, PICK_BASE and PICK_PAYLOAD. Fails for an unbound
+# source, a binding without a board version, or a board whose published payload
+# is no longer that version.
+board_binding_load() {  # <source-id>
+  PICK_SOURCE=$1
+  [ -n "$(read_binding "$PICK_SOURCE" 2>/dev/null)" ] || return 1
+  PICK_BINDING=$(binding_path "$PICK_SOURCE")
+  PICK_BOARD=$(sed -n 's/^board=//p' "$PICK_BINDING" | head -1)
+  PICK_GENERATION=$(sed -n 's/^generation=//p' "$PICK_BINDING" | head -1)
+  PICK_BASE=$(sed -n 's/^base=//p' "$PICK_BINDING" | head -1)
+  [ -n "$PICK_BOARD" ] && [ -n "$PICK_GENERATION" ] || return 1
+  case "$PICK_BASE" in ''|*[!0-9]*) return 1 ;; esac
+  PICK_PAYLOAD=$(board_payload "$PICK_BOARD") || return 1
+  [ "$(printf '%s\n' "$PICK_PAYLOAD" | jq -r .completion_generation)" = "$PICK_GENERATION" ]
+}
+
+# The newest choice of the loaded version for each pick, one JSON object per
+# line carrying its captured `seq`. Fails when any round captured after the base
+# cannot be fully read, because that round may hold a newer choice or re-check.
+board_latest_choices() {  # uses PICK_*
+  local file seq rows choices=''
+  for file in "$STATE/procevent-inbox/$PICK_SOURCE".*.result; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    seq=${file##*/}
+    seq=${seq#"$PICK_SOURCE".}
+    seq=${seq%.result}
+    case "$seq" in ''|*[!0-9]*) continue ;; esac
+    [ "$seq" -gt "$PICK_BASE" ] || continue
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    rows=$("$SCRIPT_DIR/fm-procevent-lavish.sh" round-json "$file" 2>/dev/null) || return 1
+    rows=$(printf '%s\n' "$rows" | jq -c --argjson seq "$seq" --arg generation "$PICK_GENERATION" \
+      '.choices[] | select(.generation == $generation) | . + {seq: $seq}') || return 1
+    [ -z "$rows" ] || choices+="$rows"$'\n'
+  done
+  printf '%s' "$choices" | jq -cs 'group_by(.key) | map(max_by(.seq)) | .[]'
+}
+
+# Succeeds only when every offered pick's newest choice is not a re-check and
+# carries a receipt for its own captured round.
+board_complete() {  # uses PICK_*
+  local keys latest key seq
+  keys=$(printf '%s\n' "$PICK_PAYLOAD" | board_keys) || return 1
+  latest=$(board_latest_choices) || return 1
+  while IFS= read -r key; do
+    seq=$(printf '%s\n' "$latest" \
+      | jq -r --arg key "$key" 'select(.key == $key and .selection != "reconcile") | .seq')
+    [ -n "$seq" ] || return 1
+    grep -qxF "picked=$key"$'\t'"$seq" "$PICK_BINDING" || return 1
+  done <<< "$keys"
+}
+
+# Replace the lines starting with <prefix> in the locked binding by <line>. A
+# binding removed meanwhile is never recreated.
+board_receipt_write() {  # <prefix> <line>
+  local tmp
+  [ -f "$PICK_BINDING" ] && [ ! -L "$PICK_BINDING" ] || return 1
+  tmp=$(umask 077; mktemp "$BINDING_DIR/.receipt.XXXXXX") || return 1
+  if { awk -v prefix="$1" 'index($0, prefix) != 1' "$PICK_BINDING" && printf '%s\n' "$2"; } > "$tmp" \
+    && chmod 0600 "$tmp" && [ -f "$PICK_BINDING" ] && mv -f -- "$tmp" "$PICK_BINDING"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+command_answered() {
+  [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --ended ]; } || { usage >&2; exit 2; }
+  validate_source_id "$1"
+  # A board that never ended answers --ended without reading any round.
+  [ "${2:-}" != --ended ] || grep -q '^ended=' "$(binding_path "$1")" 2>/dev/null || return 1
+  board_binding_load "$1" || return 1
+  [ "${2:-}" != --ended ] || grep -qxF "ended=$PICK_GENERATION" "$PICK_BINDING" || return 1
+  board_complete
+}
+
+command_picked() {  # <capture> <key>
+  local result=${1-} key=${2-} name seq source inbox latest choice card url task
+  [ "$#" -eq 2 ] || { usage >&2; exit 2; }
+  validate_slug pick "$key"
+  name=${result##*/}
+  seq=${name%.result}
+  seq=${seq##*.}
+  source=${name%."$seq".result}
+  case "$seq" in ''|*[!0-9]*) fail "not a captured round: $result" ;; esac
+  validate_source_id "$source"
+  inbox=$(cd "$STATE/procevent-inbox" 2>/dev/null && pwd -P) || fail 'this home has no captured rounds'
+  [ "$name" = "$source.$seq.result" ] && [ -f "$result" ] && [ ! -L "$result" ] \
+    && [ "$(cd "$(dirname "$result")" 2>/dev/null && pwd -P)" = "$inbox" ] \
+    || fail "not a captured round in this home: $result"
+  board_binding_load "$source" || fail 'no current board version is bound to this round'
+  CAPTAIN_PICK_LOCK="$PICK_BINDING.lock"
+  fm_lock_acquire_wait "$CAPTAIN_PICK_LOCK" "$STATE" || fail 'cannot lock board completion'
+  board_binding_load "$source" || fail 'the board changed before completion'
+  [ "$seq" -gt "$PICK_BASE" ] || fail 'this round belongs to an earlier board version'
+  printf '%s\n' "$PICK_PAYLOAD" | board_keys | grep -qxF "$key" \
+    || fail "the current board does not offer the pick $key"
+  latest=$(board_latest_choices) \
+    || fail 'a captured round of this board cannot be fully read, so the board stays open'
+  choice=$(printf '%s\n' "$latest" | jq -c --arg key "$key" 'select(.key == $key)')
+  [ -n "$choice" ] && [ "$(printf '%s\n' "$choice" | jq -r .seq)" = "$seq" ] \
+    || fail "the pick $key is absent from this round or superseded by a newer one"
+  [ "$(printf '%s\n' "$choice" | jq -r .selection)" != "$RECONCILE_VALUE" ] \
+    || fail 're-check requests cannot complete a pick'
+  if [ "$key" = dispatch.charted ]; then
+    printf '%s\n' "$PICK_PAYLOAD" | jq -e --argjson choice "$choice" \
+      '. as $board | ($choice.answer | split(",")) as $ids | ($ids | length) > 0
+        and all($ids[]; . as $id | any($board.charted[]; .id == $id and .dispatchable == true and .kind != "warning"))' \
+      >/dev/null || fail 'the dispatch choice names work this board does not offer'
+  else
+    card=$(printf '%s\n' "$PICK_PAYLOAD" | jq -c --arg key "$key" '.captains_call[] | select(.key == $key)')
+    printf '%s\n' "$card" | jq -e --argjson choice "$choice" \
+      '($choice.selection == "" and .allow_freeform == true)
+        or any(.options[]; .value == $choice.selection)' >/dev/null \
+      || fail "the choice for $key is not offered on this board"
+    if [ "$(printf '%s\n' "$card" | jq -r .type)" = merge ] \
+      && [ "$(printf '%s\n' "$choice" | jq -r .selection)" = merge ]; then
+      task=${key#merge.}
+      { [ "$task" != "$key" ] && fm_pr_task_id_valid "$task"; } || fail 'the merge pick names no task'
+      url=$(printf '%s\n' "$card" | jq -er .pr_url) || fail 'the merge pick has no PR'
+      [ -f "$STATE/$task.meta" ] && [ "$(sed -n 's/^pr=//p' "$STATE/$task.meta" | head -1)" = "$url" ] \
+        || fail "the PR for $task changed since the board was built"
+      fm_pr_url_parse "$url" || fail "invalid PR for $task"
+      fm_pr_poll_merge_already_notified "$STATE" "$task" "$FM_PR_PROVIDER" "$FM_PR_HOST" "$FM_PR_PATH" "$FM_PR_NUMBER" \
+        || fail "the merge of $url has no confirmed landing"
+    fi
+  fi
+  if ! grep -qxF "picked=$key"$'\t'"$seq" "$PICK_BINDING"; then
+    board_receipt_write "picked=$key"$'\t' "picked=$key"$'\t'"$seq" \
+      || fail "cannot record the completion of $key"
+  fi
+  printf 'picked: %s\n' "$key"
+  if board_complete && ! grep -qxF "ended=$PICK_GENERATION" "$PICK_BINDING"; then
+    "$SCRIPT_DIR/fm-procevent-lavish.sh" finish-answered "$PICK_BOARD" >/dev/null \
+      || fail 'every pick is complete but ending the board failed; retry picked, which never repeats the action'
+    board_receipt_write 'ended=' "ended=$PICK_GENERATION" \
+      || fail 'the board ended but its end receipt could not be recorded; retry picked'
+    printf 'ended: %s\n' "$PICK_BOARD"
+  fi
 }
 
 command_unbind() {
@@ -1441,10 +1686,11 @@ sanitize_reconcile_provenance() {
 command_answers() {
   local origin='' source='' row rest key answer label mode id show state hold_kind body digest legacy_digest legacy_key
   local recorded_digest recorded_mode occurrence tmp err closed=0 skipped=0 reason release_flag tab=$'\t'
-  local resolve_rc
+  local resolve_rc result='' receipt_source receipt_keys='' receipt_failed=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --source) shift; source=${1:-} ;;
+      --result) shift; result=${1:-} ;;
       --any-origin) origin=$BINDING_ANY ;;
       --*) usage >&2; exit 2 ;;
       *)
@@ -1459,6 +1705,22 @@ command_answers() {
   fi
   [ -n "$source" ] || fail "--source provenance is required so the durable decision records where the answer came from"
   source=$(sanitize_field "$source")
+  # Receipts are optional: only the current board version's choices in this
+  # round get one, and nothing here can stop an answer from being fed.
+  if [ -n "$result" ]; then
+    receipt_source=${result##*/}
+    receipt_source=${receipt_source%.*.result}
+    case "$receipt_source" in
+      ''|*[!A-Za-z0-9._-]*) ;;
+      *)
+        if board_binding_load "$receipt_source" && [ -f "$result" ] && [ ! -L "$result" ]; then
+          receipt_keys=$("$SCRIPT_DIR/fm-procevent-lavish.sh" round-json "$result" 2>/dev/null \
+            | jq -r --arg generation "$PICK_GENERATION" \
+              '.choices[] | select(.generation == $generation) | .key' 2>/dev/null) || receipt_keys=''
+        fi
+        ;;
+    esac
+  fi
   require_tasks_axi
   tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-keyed-decision.XXXXXX") || fail "cannot stage the captain decision"
   err=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-keyed-decision-err.XXXXXX") \
@@ -1549,6 +1811,9 @@ command_answers() {
           *) publish_parent_resolution_then_retire "$id" "$occurrence" answered ;;
         esac
         printf 'closed: %s\n' "$id"
+        if printf '%s\n' "$receipt_keys" | grep -qxF "$key"; then
+          "$0" picked "$result" "$key" || receipt_failed=1
+        fi
         closed=$((closed + 1))
         continue
       fi
@@ -1569,6 +1834,9 @@ command_answers() {
       # path even when the close succeeded; keep it visible.
       [ ! -s "$err" ] || cat "$err" >&2
       printf 'closed: %s\n' "$id"
+      if printf '%s\n' "$receipt_keys" | grep -qxF "$key"; then
+        "$0" picked "$result" "$key" || receipt_failed=1
+      fi
       closed=$((closed + 1))
     else
       reason=$(tr -d '\n' < "$err" | sed 's/^fm-captain-hold: //')
@@ -1578,7 +1846,7 @@ command_answers() {
   done
   rm -f -- "$tmp" "$err"
   printf 'answers: closed=%s skipped=%s\n' "$closed" "$skipped"
-  [ "$skipped" -eq 0 ]
+  [ "$skipped" -eq 0 ] && [ "$receipt_failed" -eq 0 ]
 }
 
 # --- reconcile: verify latest state, then close with evidence or annotate ----
@@ -2191,6 +2459,8 @@ case "${1:-}" in
   hold) shift; command_hold "$@" ;;
   answer) shift; command_answer "$@" ;;
   answers) shift; command_answers "$@" ;;
+  picked) shift; command_picked "$@" ;;
+  answered) shift; command_answered "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;
   bind) shift; command_bind "$@" ;;
   unbind) shift; command_unbind "$@" ;;

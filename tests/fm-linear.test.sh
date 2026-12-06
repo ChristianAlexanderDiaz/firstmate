@@ -153,6 +153,15 @@ elif q.startswith('query Attachments'):
 elif q.startswith('mutation AttachPR'):
     attachments.append(v['input']['url'])
     data = {'attachmentCreate': {'success': True}}
+elif q.startswith('query Closure'):
+    # Read-only and possibly concurrent with the heartbeat's background check,
+    # so it answers without writing the fixture back.
+    issue = next((i for i in issues if i['identifier'] == v['id']), None)
+    print(json.dumps({'data': {'viewer': {'id': 'me'}, 'issue': None if issue is None else {
+        'identifier': issue['identifier'],
+        'state': {'type': issue['state']['type'], 'name': issue['state'].get('name', '')},
+        'assignee': {'id': 'me'}, 'history': {'nodes': [], 'pageInfo': {'hasNextPage': False}}}}}))
+    sys.exit(0)
 else:
     raise AssertionError(q)
 issuefile.write_text(json.dumps(issues))
@@ -601,16 +610,167 @@ for origin in self poll; do
 done
 pass 'both performed and externally observed merge outcomes sync'
 
+# The shared merge outcome, as the merge entrypoint (self) or the poll runs it.
+merge_outcome() {  # <origin>
+  run bash -c '
+    . "$1/bin/fm-merge-outcome-lib.sh"
+    if [ "$4" = poll ]; then
+      . "$1/bin/fm-wake-lib.sh"
+      lock="$FM_STATE_OVERRIDE/.control-$2.lock"
+      fm_lock_acquire_wait "$lock"
+      trap '\''fm_lock_release "$lock"'\'' EXIT
+      export FM_LINEAR_CONTROL_LOCK_HELD=1
+    fi
+    fm_merge_outcome_report "$FM_HOME" "$FM_STATE_OVERRIDE" "$2" "$3" "$4"
+  ' _ "$ROOT" "$TASK" "$PR" "$1"
+}
+# Age only the pending confirmation; the PR it names stays as recorded.
+age_merge_confirmation() {
+  { echo 1; sed -n '2p' "$HOME_DIR/state/$TASK.linear-merge"; } > "$CASE/aged"
+  mv "$CASE/aged" "$HOME_DIR/state/$TASK.linear-merge"
+}
+issue_state() { jq -r '.[0].state.id' "$CASE/issues.json"; }
+# The team's GitHub automation completing the ticket on its own schedule.
+automation_completes() {
+  jq '.[0].state={id:"old",type:"completed"}' "$CASE/issues.json" > "$CASE/new"
+  mv "$CASE/new" "$CASE/issues.json"
+}
+
+for origin in self poll; do
+  make_case "unfinished-merge-$origin"
+  seed_issue completed
+  tasks update "$TASK" --body $'Original body\nLinear issue: ABC-42' >/dev/null
+  tasks start "$TASK" >/dev/null
+  mkdir -p "$HOME_DIR/data/$TASK"
+  printf '## Steps left after merge\n\n- Set up dev settings (owner: developer).\n- Add the dev secret.\n- Apply dev infrastructure.\n\n# Next heading\nUnrelated instructions.\n' > "$HOME_DIR/data/$TASK/brief.md"
+  out=$(run bash "$ROOT/bin/fm-merge-steps-lib.sh" "$TASK")
+  assert_contains "$out" 'merge, 3 steps left' 'prompt counts outstanding steps'
+  assert_contains "$out" '- Add the dev secret.' 'prompt includes full list'
+  for attempt in 1 2; do merge_outcome "$origin"; done
+  assert_equals "$STARTED" "$(issue_state)" 'unfinished ticket returns to In Progress'
+  assert_equals 1 "$(count 'mutation UpdateIssue')" 'duplicate notification does not repeat Linear write'
+  assert_contains "$(cat "$HOME_DIR/state/.wake-queue")" '3 steps left; next stage:' 'merge outcome names unfinished ticket'
+  assert_contains "$(cat "$HOME_DIR/data/$TASK/post-merge.md")" '- Apply dev infrastructure.' 'next stage preserves steps'
+  row=$(tasks show "$TASK" --full)
+  assert_contains "$row" 'Original body' 'stage preserves prior task body'
+  assert_contains "$row" 'Next stage after merge' 'same task has next stage'
+  assert_contains "$row" 'state: in_flight' 'task stays open'
+  automation_completes
+  sync_event tick
+  assert_equals 1 "$(count 'mutation UpdateIssue')" 'confirmation waits for the automation'
+  age_merge_confirmation
+  sync_event tick
+  assert_equals "$STARTED" "$(issue_state)" 'later automation move is corrected once'
+  [ ! -e "$HOME_DIR/state/$TASK.linear-merge" ] || fail 'confirmed merge kept its pending record'
+  sync_event tick
+  assert_equals 2 "$(count 'mutation UpdateIssue')" 'confirmed merge is not rewritten again'
+  sync_event idle "$TASK"
+  assert_equals "$STARTED" "$(issue_state)" 'idle worker cannot demote unfinished stage'
+done
+pass 'performed and external merges keep three dev steps on the same task and keep Linear In Progress past the automation'
+
+make_case unfinished-merge-linear-failure
+seed_issue completed
+tasks update "$TASK" --body 'Linear issue: ABC-42' >/dev/null
+mkdir -p "$HOME_DIR/data/$TASK"
+printf '## Steps left after merge\n- Finish production setup.\n' > "$HOME_DIR/data/$TASK/brief.md"
+assert_equals $'merge, 1 step left\n- Finish production setup.' "$(run bash "$ROOT/bin/fm-merge-steps-lib.sh" "$TASK")" 'one remaining step reads singular'
+touch "$CASE/http-error"
+merge_outcome self 2>/dev/null || fail 'failed Linear write blocked the merge outcome'
+assert_contains "$(cat "$HOME_DIR/state/.wake-queue")" '1 step left; next stage:' 'outcome published despite failed Linear write'
+[ -f "$HOME_DIR/data/$TASK/post-merge.md" ] || fail 'failed sync lost remaining work'
+body=$(tasks show "$TASK" --full | sed -n 's/^  body: //p' | jq -r .)
+tasks update "$TASK" --body "$body"$'\n\nOperator note appended after the stage.' >/dev/null
+run bash "$ROOT/bin/fm-merge-steps-lib.sh" --stage "$TASK" "$PR"
+assert_equals 1 "$(tasks show "$TASK" --full | sed -n 's/^  body: //p' | jq -r . | grep -c '^## Next stage after merge$')" 'repeated stage does not duplicate'
+assert_contains "$(tasks show "$TASK" --full)" 'Operator note appended after the stage.' 'repeated stage preserves later notes without a heading'
+age_merge_confirmation
+sync_event tick 2>/dev/null
+[ -f "$HOME_DIR/state/$TASK.linear-merge" ] || fail 'failed confirmation was not kept for retry'
+rm "$CASE/http-error"
+sync_event tick
+assert_equals "$STARTED" "$(issue_state)" 'heartbeat retries failed state correction'
+[ ! -e "$HOME_DIR/state/$TASK.linear-merge" ] || fail 'retried confirmation kept its pending record'
+pass 'failed correction never blocks the merge outcome and retries at the heartbeat'
+
+for origin in self poll; do
+  make_case "unreadable-merge-steps-$origin"
+  seed_issue completed
+  tasks update "$TASK" --body 'Linear issue: ABC-42' >/dev/null
+  mkdir -p "$HOME_DIR/data/$TASK"
+  printf '## Steps left after merge\nUnstructured work remains.\n' > "$HOME_DIR/data/$TASK/brief.md"
+  merge_outcome "$origin" 2>/dev/null || fail 'unreadable declaration blocked the merge outcome'
+  assert_contains "$(cat "$HOME_DIR/state/.wake-queue")" 'steps left after merge unreadable' 'outcome names the unreadable declaration'
+  [ ! -e "$HOME_DIR/data/$TASK/post-merge.md" ] || fail 'unreadable declaration was staged'
+  [ ! -e "$HOME_DIR/state/$TASK.linear-merge" ] || fail 'unreadable declaration armed a confirmation'
+  assert_equals 0 "$(mutations)" 'unreadable declaration never syncs Linear'
+done
+printf '## Steps left after merge\n- Finish production setup.\n' > "$HOME_DIR/data/$TASK/brief.md"
+run bash "$ROOT/bin/fm-merge-steps-lib.sh" --stage "$TASK" "$PR"
+sync_event merge "$TASK" "$PR"
+assert_contains "$(cat "$HOME_DIR/data/$TASK/post-merge.md")" '- Finish production setup.' 'fixed declaration records its stage'
+assert_equals "$STARTED" "$(issue_state)" 'fixed declaration returns ticket to In Progress'
+pass 'an unreadable declaration is reported without staging, then recorded once fixed'
+
+make_case pre-merge-forecast-idle
+seed_issue started
+tasks update "$TASK" --body 'Linear issue: ABC-42' >/dev/null
+mkdir -p "$HOME_DIR/data/$TASK"
+printf '## Steps left after merge\n- Apply production infrastructure.\n' > "$HOME_DIR/data/$TASK/brief.md"
+sync_event idle "$TASK"
+assert_equals "$TODO" "$(issue_state)" 'forecast steps before merge keep idle demotion'
+seed_issue started
+run bash "$ROOT/bin/fm-merge-steps-lib.sh" --stage "$TASK" 'local main 1234567'
+sync_event idle "$TASK"
+assert_equals "$STARTED" "$(issue_state)" 'recorded next stage keeps its ticket In Progress'
+printf '## Steps left after merge\n\n' > "$HOME_DIR/data/$TASK/brief.md"
+sync_event idle "$TASK"
+assert_equals "$TODO" "$(issue_state)" 'finished next stage restores idle demotion'
+pass 'idle demotion waits only for a recorded next stage that still lists steps'
+
+make_case unlinked-merge-confirmation
+# A readable PR body without a closing reference: the work is unlinked, not unread.
+printf 'pull_request:\n  body: "No linked ticket"\n' > "$CASE/pr-body"
+mkdir -p "$HOME_DIR/data/$TASK"
+printf '## Steps left after merge\n- Finish production setup.\n' > "$HOME_DIR/data/$TASK/brief.md"
+sync_event merge "$TASK" "$PR" 2>/dev/null
+[ -f "$HOME_DIR/state/$TASK.linear-merge" ] || fail 'merge with steps left armed no confirmation'
+age_merge_confirmation
+sync_event tick
+[ ! -e "$HOME_DIR/state/$TASK.linear-merge" ] || fail 'unlinked work retried its confirmation forever'
+assert_equals 0 "$(mutations)" 'unlinked work never mutates Linear'
+pass 'a pending confirmation for work this sync skips retires at the heartbeat'
+
+make_case merge-step-declarations
+seed_issue completed
+tasks update "$TASK" --body 'Linear issue: ABC-42' >/dev/null
+mkdir -p "$HOME_DIR/data/$TASK"
+printf '## Steps left after merge\n- Finish production setup.\n' > "$HOME_DIR/data/$TASK/brief.md"
+run bash "$ROOT/bin/fm-merge-steps-lib.sh" --stage "$TASK" "$PR"
+printf '## Steps left after merge\n\n# Other\nText\n' > "$HOME_DIR/data/$TASK/brief.md"
+assert_equals 'merge, and the ticket is done' "$(run bash "$ROOT/bin/fm-merge-steps-lib.sh" "$TASK")" 'empty declaration means done'
+sync_event merge "$TASK" "$PR"
+assert_equals "$DONE" "$(issue_state)" 'verified final stage completes ticket through existing sync'
+[ ! -e "$HOME_DIR/state/$TASK.linear-merge" ] || fail 'finished ticket armed a confirmation'
+printf '## Steps left after merge\nUnstructured work remains.\n' > "$HOME_DIR/data/$TASK/brief.md"
+if run bash "$ROOT/bin/fm-merge-steps-lib.sh" "$TASK" >/dev/null 2>&1; then fail 'malformed declaration implied completion'; fi
+rm "$HOME_DIR/data/$TASK/brief.md"
+if run bash "$ROOT/bin/fm-merge-steps-lib.sh" "$TASK" >/dev/null 2>&1; then fail 'missing instructions silently cleared recorded work'; fi
+rm "$HOME_DIR/data/$TASK/post-merge.md"
+assert_equals 'merge, and the ticket is done' "$(run bash "$ROOT/bin/fm-merge-steps-lib.sh" "$TASK")" 'legacy absent declaration remains compatible'
+pass 'empty and legacy declarations land; malformed declarations refuse'
+
 make_case watcher-merge
 seed_issue
 tasks update "$TASK" --body 'ABC-42' >/dev/null
 fm_test_track_watcher_state "$HOME_DIR/state"
 fm_write_meta "$HOME_DIR/state/$TASK.meta" "window=fm-$TASK" \
   "worktree=$CASE/wt" 'kind=ship' "pr=$PR"
+# The watcher's merge poll reads the PR through the shared GitHub cache.
 cat > "$FAKEBIN/gh" <<'SH'
 #!/usr/bin/env bash
-[ "$*" = 'pr view https://github.com/example/sample/pull/7 --json state -q .state' ] || exit 1
-printf 'MERGED\n'
+[ "$*" = 'pr view https://github.com/example/sample/pull/7 --json state,isDraft,headRefOid,url' ] || exit 1
+printf '{"url":"https://github.com/example/sample/pull/7","state":"MERGED","isDraft":false,"headRefOid":"0123456789abcdef0123456789abcdef01234567"}\n'
 SH
 chmod +x "$FAKEBIN/gh"
 run bash -c '
@@ -622,7 +782,8 @@ run bash -c '
 run env FM_CHECK_INTERVAL=0 FM_POLL=0.1 FM_HEARTBEAT=999999 FM_SIGNAL_GRACE=0 \
   bash -c '. "$1/bin/fm-timeout-lib.sh"; fm_run_timed 30 bash "$1/bin/fm-watch.sh"' _ "$ROOT" \
   > "$CASE/watch.out" 2> "$CASE/watch.err"
-assert_equals "$DONE" "$(jq -r '.[0].state.id' "$CASE/issues.json")" 'watcher syncs while holding its control lock'
+assert_equals "$DONE" "$(jq -r '.[0].state.id' "$CASE/issues.json")" \
+  "watcher syncs while holding its control lock; watcher said: $(tail -n 20 "$CASE/watch.out" "$CASE/watch.err" 2>&1)"
 assert_not_contains "$(cat "$CASE/watch.err")" 'timed out' 'watcher does not deadlock with Linear sync'
 pass 'real watcher syncs an externally merged PR under its existing control lock'
 
@@ -1046,6 +1207,31 @@ wait "$holder" 2>/dev/null || true
 assert_equals '' "$out" 'heartbeat with nothing due ignores a held lifecycle lock'
 [ "$((SECONDS - before))" -lt 5 ] || fail 'heartbeat waited on a held lifecycle lock'
 pass 'heartbeat takes the lifecycle lock only when a task has work due'
+
+make_case closed-ticket-check
+seed_issue completed
+tasks update "$TASK" --body 'Linear issue: ABC-42' >/dev/null
+fm_write_meta "$HOME_DIR/state/$TASK.meta" 'kind=ship' 'backend=tmux' 'window=fm-work' 'harness=claude' \
+  'spawn_gen=example' "pr=$PR"
+printf 'state: open\n' > "$CASE/pr-state"
+out=$(sync_event closed-tickets 2>&1)
+assert_contains "$out" "ticket-closed: $TASK reported: kept: its PR $PR is still open" 'an open PR keeps a closed-ticket task'
+assert_equals '' "$(sed -n 's/^observed_at=//p' "$HOME_DIR/state/$TASK.ticket-closed")" \
+  'an open PR records no completion time'
+assert_equals 0 "$(mutations)" 'the closed-ticket check never writes Linear'
+out=$(sync_event closed-tickets 2>&1)
+assert_equals '' "$out" 'an unchanged open PR is reported once'
+printf 'exclude_task=wo*\n' >> "$HOME_DIR/config/linear"
+rm "$HOME_DIR/state/$TASK.ticket-closed"
+before=$(count 'query Closure')
+out=$(sync_event closed-tickets 2>&1)
+assert_equals '' "$out" 'excluded work is skipped quietly'
+assert_equals "$before" "$(count 'query Closure')" 'excluded work is not read'
+printf 'bad line\n' > "$HOME_DIR/config/linear-tickets"
+out=$(sync_event closed-tickets 2>&1)
+assert_equals 'ticket-closed: config/linear-tickets has a malformed line; nothing was checked' "$out" \
+  'a malformed workspace line stops the check'
+pass 'the closed-ticket check reads Linear only, keeps a task whose PR is open, and honors exclusions'
 
 make_case timeout
 touch "$CASE/slow"

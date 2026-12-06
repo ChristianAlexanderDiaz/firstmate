@@ -250,12 +250,16 @@ An unconverged opt-out keeps the default projection in that home until convergen
 Presentation is a best-effort visual projection, never task ownership or lifecycle authority.
 A presentation journal is the per-task record in this home's `state/` that binds a task to its projected workspace.
 
-Only a fresh task with neither metadata nor an existing presentation journal is eligible for projected creation.
+Only a fresh task with neither metadata nor an existing presentation journal is eligible for projected creation, apart from the relaunch case below.
 Creation proceeds in this order:
 
 1. Firstmate atomically publishes a three-field version 1 journal containing a random 128-bit base64url token, before asking Herdr to create anything.
 2. After the new workspace converges to one exact task endpoint bound to one exact parent workspace id, the journal advances to a version 2 binding.
    That binding records the physical home, named session, endpoint, parent, and immutable expected labels.
+
+A relaunch whose recorded endpoint is gone or reused takes the same steps.
+Without a journal it publishes one first; with one it keeps that journal's token, and so the space's visible label, once the named session shows no space still carrying it, then rebinds the journal to the new space.
+A token some space still carries, an unreadable journal, or any degradation of the projected create keeps that relaunch on the flat layout and leaves the old journal and space untouched.
 
 Another parent with the same presentation label does not prevent publication or participate in restart reclaim.
 For a verified Herdr launcher, the parent label is the observed label of its exact workspace, even when it differs from the home's `firstmate` or `2ndmate-<id>` label.
@@ -318,12 +322,16 @@ The spawn lock wait and timeout outcomes are owned by the header of [`bin/fm-spa
 ### Worker work-state emoji
 
 Each worker-owned workspace keeps its existing name with one work-state emoji in front.
-The legend is 🔨 building, 🔍 in review, ⏳ checks or automatic merge pending, 🙋 needs your decision or merge approval, and 💤 parked for an external wait such as machine capacity, a test slot, or a date.
+The legend is 🔨 building, 🔍 in review, ⏳ checks or automatic merge pending, 💤 parked for an external wait such as machine capacity, a test slot, or a date, 🪑 waiting for a worker seat, 🙋 waiting on your decision or answers, 🔀 waiting on your merge approval, and ✅ done.
+[`bin/backends/herdr.sh`](../bin/backends/herdr.sh) owns that vocabulary, and [`bin/fm-crew-state.sh`](../bin/fm-crew-state.sh) `--work-emoji` is the one reader that picks the emoji.
 An attributed no-mistakes run supplies review and CI state; declared decisions and waits apply only when the current-state reader accepts them.
 A resumed busy worker without an attributed run shows 🔨 even if an older pause, decision, or PR is recorded.
-A green PR awaiting your merge approval shows 🙋, while a green PR with automatic merge authorized stays ⏳.
-An accepted local-only completion awaiting merge approval also shows 🙋 without a PR.
-Unknown work state has no emoji, and merged workers have no separate check-mark state.
+A spawn still queued in its own pane for a worker seat shows 🪑 ahead of every other state, and the sidebar row gives its place in line.
+An idle worker that authored a still-open board shows 🙋 until it works again.
+A green PR awaiting your merge approval shows 🔀, while a green PR with automatic merge authorized stays ⏳.
+An accepted local-only completion shows 🔀 without a PR, or ⏳ when automatic merge is authorized.
+✅ marks a finished scout, or a ship only on positive merge evidence from its merge watch, never on its own `done` declaration.
+Unknown work state has no emoji.
 
 The existing bounded presentation sweep refreshes these labels on every home, including remote PC homes, and renames only when the prefix changes.
 A new or relaunched worker is eligible for an emoji after its endpoint is recorded; failed reads, a busy lock, or ambiguous ownership can delay the update until a later sweep.
@@ -332,7 +340,7 @@ The rest of the name, including the `└ ` marker and `· p:<id>` suffix, stays 
 The adapter targets the recorded workspace ID and tolerates the prefix in its recovery and ordering checks.
 Shared home spaces, secondmate spaces, and non-Herdr runtimes are untouched.
 The rename requires a worker presentation binding that matches the recorded workspace, or an exact flat worker label and endpoint, so ambiguous or foreign spaces are skipped and retried on a later sweep.
-A worker relaunched into a flat workspace keeps the binding of its earlier projected workspace; that binding names another workspace, so only the exact flat label and endpoint decide.
+A worker relaunched onto the flat fallback keeps the binding of its earlier projected workspace; that binding names another workspace, so only the exact flat label and endpoint decide.
 
 With the [suggested sidebar rows](#sidebar-rows), the emoji is the only status icon on a worker's space row when its work state is known.
 
@@ -444,10 +452,11 @@ A live or unknown recorded or token-matched endpoint refuses duplicate launch.
 ### Startup cleanup of restored projections
 
 Locked session start has one narrower cleanup for a restored projected child that is no longer current task state.
+The heartbeat presentation sweep runs the same cleanup after closing waiting workers, so a projection whose task finished is gone within one heartbeat.
 It runs only when the current home has at least one ordinary presentation journal, and it considers only that home.
 A primary never recursively sweeps a secondmate home.
 
-Discovery starts from the exact current `└ <concise-task> · p:<22-character-token>` grammar, but a title or token alone is never mutation authority.
+Discovery starts from the exact current `└ <concise-task> · p:<22-character-token>` grammar after any work-state emoji, but a title or token alone is never mutation authority.
 A candidate must meet all of these conditions:
 
 - The title must contain exactly one token occurrence across the named-session snapshot.
@@ -513,7 +522,7 @@ Any of these preserves the candidate and lets session startup continue with at m
   Session start removes only the exact home-local, uniquely journal-correlated, childless idle-shell shape above.
 - Spaces have no cross-home cleanup path, and a secondmate child can clean up only from its exact home.
 - Every stale-looking space outside that narrow startup proof still requires manual cleanup in Herdr's UI after human inspection.
-- Regaining a projection binding after degradation requires stopping the flat task, manually checking the stale projection, and clearing its journal before a genuinely fresh launch.
+- A flat worker regains its projection binding at its next relaunch onto a gone endpoint, once no space still carries its journal's token; `fm-presentation-close.sh --repair` re-adopts a live flat worker in place.
 - The visible token is only a restart-stable correlator and never substitutes for the exact binding.
 
 ### Presentation tests
@@ -541,7 +550,7 @@ The layout is selected when the pane opens, without moving focus.
 The viewer has its own presentation record and never replaces the chat endpoint used for steering, capture, or liveness.
 Repeated observations of the same run do not open another viewer.
 A terminal run closes the viewer; a replacement run opens its own view.
-A relaunched chat closes any viewer left beside its earlier pane, and task teardown closes the remaining viewer.
+A relaunched chat closes any viewer left beside its earlier pane, closing a stopped worker's tab closes a viewer still beside it, and task teardown closes the remaining viewer.
 An unreadable run or pane preserves the current view until supervision can verify it again.
 Other runtime backends are unaffected.
 
@@ -679,7 +688,7 @@ To repeat the check on a live session, turn the feature on, wait one watcher pol
 
 Each home's watcher publishes reconciled status as display-only workspace and pane metadata, independently of project groups.
 For shared workspaces, the workspace row shows the most urgent published pane status, using the fresh result for the pane being refreshed.
-Urgency is Needs me, Stuck, Needs you, Waiting for machine, Checking, Working, Serving, Idle, then Done; each pane retains its own status.
+Urgency is Needs me, Stuck, Needs you, Waiting for machine, Waiting for seat, Checking, Working, Serving, Idle, then Done; each pane retains its own status.
 `bin/fm-sidebar-state.sh` collects the existing crew, endpoint, captain-hold, and host-budget evidence; `bin/fm-sidebar-lib.sh` is the shared vocabulary and precedence owner.
 `fm-crew-state.sh <task> --sidebar` exposes that same reading without publishing metadata or relaunching anything.
 
@@ -687,9 +696,10 @@ Urgency is Needs me, Stuck, Needs you, Waiting for machine, Checking, Working, S
 | --- | --- |
 | Working | An agent is busy. |
 | Checking | Validation or CI is progressing without an active agent; detail says `no agent` or `agent idle` and includes available CI counts. |
-| Needs you | A captain-owned decision or review; available PR links or open board-review links appear in the detail. |
+| Needs you | A captain-owned decision or review, or the author of a still-open board; available PR links or open board-review links appear in the detail. |
 | Needs me | Firstmate must handle a blocker or gate. |
-| Waiting for machine | A pane-owned budget request or an explicitly queued CI runner; detail includes elapsed wait. |
+| Waiting for machine | A pane-owned compute request or an explicitly queued CI runner; detail includes elapsed wait. |
+| Waiting for seat | A spawn queued in its own pane for a worker seat; detail gives its place among the host's queued spawns and elapsed wait. |
 | Stuck | An exited worker has unfinished work or the watcher already reported stalled progress. |
 | Serving | The pane's process tree owns a listening TCP service. |
 | Done | Positive merged-PR evidence, never merely a worker's `done` declaration. |
@@ -747,14 +757,25 @@ The current structural gate removes label inference from cleanup authority.
 
 ## Waiting-worker presentation
 
-Each home's watcher heartbeat closes its own exited, waiting workers' single-pane workspaces while preserving their PRs, branches, local copies, task records, inboxes, and backlog rows.
-Live agents, secondmates, additional panes, and uncertain ownership or process reads prevent closure.
-The task's decision or PR remains visible in fleet reporting, while its intentionally absent pane no longer produces recovery alarms.
-Use the normal `fm-control.sh relaunch` with a progress note to reopen it and continue from the same local copy.
-If Herdr has recycled its old address for another task, relaunch creates a fresh workspace and leaves the new owner untouched; an ambiguous live binding refuses control input.
+Each home's watcher heartbeat closes the workspaces of its own workers that are not running, while preserving their PRs, branches, local copies, uncommitted changes, task records, inboxes, and backlog rows.
+A worker is not running once its agent has exited and its last word is a wait, a decision, a blocker, a failure or a completion, firstmate stopped or withdrew it on purpose, or its work item is held, including a quota or other external hold.
+A worker that exited while its own last word is still `working` keeps its pane, so the exited-worker recovery path still sees it.
+The same heartbeat first stops a worker that finished more than five minutes ago and now sits idle with nothing left for it, then closes its pane.
+Stopping a worker with `fm-control.sh exit` closes its pane the same way and leaves its branch and local copy where they are.
+A read-only viewer left beside the worker in its tab, such as the live no-mistakes view, closes with it, as does a pane holding only an idle shell; the viewer is recognized by its own command line, never by its pane title.
+Live agents, secondmates, other tabs, any other pane process, open boards it authored, and uncertain ownership or process reads prevent closure.
+The task's decision or PR remains visible in fleet reporting, while its intentionally absent pane no longer produces recovery alarms, and a closed pane keeps its PR merge watch running.
+A worker parked by the [worker time limits](agent-control.md#worker-time-limits) still resumes automatically once its recorded wait is resolved.
+Use `fm-control.sh resume` to reopen a stopped worker's saved conversation, or the normal `fm-control.sh relaunch` with a progress note, to continue in a new workspace from the same local copy.
+If Herdr has recycled its old address for another task, relaunch creates a fresh workspace and leaves the new owner untouched.
+An ambiguous live binding refuses every control action, relaunch included, and so does another task's record still naming the same pane unless that pane's process is proven to run in the requested task's own local copy.
+`fm-presentation-close.sh --sweep` runs the same pass on demand, waiting for a running heartbeat pass instead of skipping, and finishes by retiring the home's orphaned projections; a PC home's own watcher runs the identical pass on its heartbeat.
+A relaunched worker whose earlier tab was gone opens a projected tab bound like a fresh spawn's ([Presentation journal](#presentation-journal)), so the same pass closes it later.
+`fm-presentation-close.sh --repair [--dry-run]` is the one-time pass for plain `fm-<id>` spaces that relaunches opened before that: it closes them when the rules above allow or when no record names them and only an idle shell remains, re-adopts a live worker's space under its projected label, and prints one line per space; its header owns the exact rules.
 Other runtime backends keep their existing behavior.
 
 [`bin/fm-presentation-close.sh`](../bin/fm-presentation-close.sh) owns eligibility, lifecycle locking, bounded heartbeat traversal, interruption recovery, diagnostics, and the metadata contract for recovery callers.
+[`Runtime verification`](verification/runtime-backends.md#viewer-beside-a-stopped-worker) records the live evidence for closing a viewer beside a stopped worker.
 The portable regression is [`tests/fm-presentation-close.test.sh`](../tests/fm-presentation-close.test.sh); the recording CLI heartbeat/relaunch proof is [`tests/fm-presentation-close-stub.test.sh`](../tests/fm-presentation-close-stub.test.sh), and the real isolated named-session proof is [`tests/fm-presentation-close-e2e.test.sh`](../tests/fm-presentation-close-e2e.test.sh).
 
 ## Endpoint metadata

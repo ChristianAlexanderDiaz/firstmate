@@ -79,7 +79,10 @@ case "${1-}" in
     fi
     exit 0
     ;;
-  end) : > "$state/open"; printf 'session:\n  status: ended\n'; exit 0 ;;
+  end)
+    [ ! -e "$state/fail-end" ] || exit 1
+    printf 'end\n' >> "$state/ends"
+    : > "$state/open"; printf 'session:\n  status: ended\n'; exit 0 ;;
 esac
 file=$1
 shift
@@ -133,6 +136,7 @@ run_decisions() {  # <home> <command args...>
   shift
   PATH="$home/fakebin:$PATH" FM_HOME="$home" \
     FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    LAVISH_FAKE_STATE="$home/lavish-state" LAVISH_AXI_STATE_DIR="$home/lavish-state" \
     "$ROOT/bin/fm-decision-hold.sh" "$@"
 }
 
@@ -334,7 +338,7 @@ test_build_injects_binds_then_arms() {
   # data block.
   extract_payload "$board" | jq -S . > "$home/extracted.json" \
     || fail "the built board does not carry parseable payload JSON"
-  jq -S '.captains_call = [.captains_call[]
+  jq -S 'del(.completion_generation) | .captains_call = [.captains_call[]
       | .options = [.options[] | select(.value != "reconcile")]]' \
     "$home/extracted.json" > "$home/stripped.json"
   jq -S '.captains_call = [.captains_call[]
@@ -464,12 +468,13 @@ run_lavish_source_id() {  # <home> <artifact>
 }
 
 test_rebuild_is_idempotent_and_does_not_double_arm() {
-  local home data board out records
+  local home data board out records generation
   home=$(make_home rearm)
   data="$home/payload.json"
   board="$home/.lavish/bearings-board.html"
   write_valid_payload "$data"
   run_board "$home" build "$data" >/dev/null || fail "the first build failed"
+  generation=$(extract_payload "$board" | jq -r .completion_generation)
 
   jq '.generated = "2026-08-19T01:00Z"' "$data" > "$data.tmp" && mv "$data.tmp" "$data"
   out=$(run_board "$home" build "$data") || fail "the rebuild failed"
@@ -478,6 +483,8 @@ test_rebuild_is_idempotent_and_does_not_double_arm() {
     || fail "the rebuild did not refresh the board payload in place"
   records=$(find "$home/state/procevent" -name '*.source' | wc -l | tr -d ' ')
   [ "$records" = 1 ] || fail "rebuilding left $records source registrations instead of 1"
+  [ "$(extract_payload "$board" | jq -r .completion_generation)" != "$generation" ] \
+    || fail 'rebuilding reused its old completion version'
   pass "rebuild refreshes the board in place without double-arming"
 }
 
@@ -844,6 +851,440 @@ test_build_refuses_a_nondecision_reconcile_value() {
   pass "build reserves reconcile across non-decision cards"
 }
 
+# --- board completion receipts (contract: bin/fm-captain-hold.sh header) ------
+
+COMPLETION_GENERATION=0123456789abcdef0123456789abcdef
+
+run_captain() {  # <home> <command args...>
+  local home=$1
+  shift
+  PATH="$home/fakebin:$PATH" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    LAVISH_FAKE_STATE="$home/lavish-state" LAVISH_AXI_STATE_DIR="$home/lavish-state" \
+    "$ROOT/bin/fm-captain-hold.sh" "$@"
+}
+
+# A refusal must be the named one: a usage error or a missing command would
+# otherwise satisfy a bare negative assertion without testing anything.
+expect_refused() {  # <home> <reason> <fm-captain-hold args...>
+  local home=$1 reason=$2 out rc=0
+  shift 2
+  out=$(run_captain "$home" "$@" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] || fail "expected the refusal '$reason' from: $* (rc=$rc): $out"
+  assert_contains "$out" "$reason" "the refusal from $* did not say why"
+}
+
+expect_board_open() {  # <home> <source-id> <why>
+  local rc=0
+  run_captain "$1" answered "$2" || rc=$?
+  [ "$rc" -eq 1 ] || fail "$3 (answered rc=$rc)"
+}
+
+end_count() {  # <home>
+  if [ -f "$1/lavish-state/ends" ]; then wc -l < "$1/lavish-state/ends" | tr -d ' '; else printf '0\n'; fi
+}
+
+completion_fixture() {  # <home>
+  local home=$1
+  mkdir -p "$home/.lavish" "$home/state/procevent-inbox"
+  jq -n --arg generation "$COMPLETION_GENERATION" '{schema:"fm-bearings-board.v1",home:"test",
+    generated:"2026-12-03",prs_live:false,completion_generation:$generation,
+    captains_call:[
+      {key:"direct",type:"decision",verb:"needs-decision",repo:"sample",title:"Choose",
+        options:[{value:"yes",label:"Yes"},{value:"reconcile",label:"Re-check"}]},
+      {key:"access",type:"credential",repo:"sample",title:"Sign in",options:[{value:"yes",label:"Ready"}]}
+    ],underway:[],landed:[],
+    charted:[{id:"next",repo:"sample",title:"Start",reason:"",dispatchable:true}]}' > "$home/payload.json"
+  completion_publish "$home"
+}
+
+# Publish payload.json as the board page, open its session, and register and
+# bind the source without starting any listener. Repeating it is a re-arm of
+# the same board version.
+completion_publish() {  # <home>
+  local home=$1 board="$1/.lavish/bearings-board.html" sid
+  { printf '<script id="bearings-data" type="application/json">\n'
+    cat "$home/payload.json"
+    printf '</script>\n'
+  } > "$board"
+  sid=$(run_lavish_source_id "$home" "$board")
+  LAVISH_FAKE_STATE="$home/lavish-state" "$home/fakebin/lavish-axi" "$board" >/dev/null
+  run_procevent "$home" register lavish "$sid" -- "$ROOT/bin/fm-procevent-lavish.sh" poll "$board" >/dev/null \
+    || fail 'cannot register the inert completion board'
+  run_captain "$home" bind "$sid" --board "$board" >/dev/null || fail 'cannot bind the completion board'
+}
+
+# The TOON prompt cell the Lavish poll emits for one structured board choice.
+choice_prompt_cell() {  # <key> <selection> <generation>
+  local context
+  if [ "$1" = dispatch.charted ]; then
+    context=$(jq -cn --arg key "$1" --arg answer "$2" --arg generation "$3" \
+      '{question:$key,answer:$answer,generation:$generation}')
+  else
+    context=$(jq -cn --arg key "$1" --arg selection "$2" --arg generation "$3" \
+      '{schema:"fm-bearings-answer.v1",question:$key,selection:$selection,note:"",generation:$generation}')
+  fi
+  jq -rn --arg context "$context" '("Pick\n\nContext data:\n" + $context) | tojson'
+}
+
+# Write one captured round holding one choice, exactly where the runner keeps
+# it, and print its path.
+completion_capture() {  # <home> <sequence> <key> <selection> [generation]
+  local home=$1 seq=$2 sid result
+  sid=$(run_lavish_source_id "$home" "$home/.lavish/bearings-board.html")
+  result="$home/state/procevent-inbox/$sid.$seq.result"
+  printf 'session:\n  status: feedback\n  session_ended: false\nprompts[1]{uid,prompt,selector,tag,text}:\n  "1",%s,"form",choice,"Pick"\n' \
+    "$(choice_prompt_cell "$3" "$4" "${5:-$COMPLETION_GENERATION}")" > "$result"
+  printf 'lavish\n' > "${result%.result}.adapter"
+  printf '%s\n' "$result"
+}
+
+# Record the merge outcome of task `ship`, carrying one captured board pick.
+completion_merge_report() {  # <home> <capture> <pr-url> <origin> <pick-key>
+  PATH="$1/fakebin:$PATH" FM_HOME="$1" FM_STATE_OVERRIDE="$1/state" \
+    LAVISH_FAKE_STATE="$1/lavish-state" LAVISH_AXI_STATE_DIR="$1/lavish-state" \
+    FM_BOARD_PICK_RESULT="$2" FM_BOARD_PICK_KEY="$5" \
+    bash -c '. "$1/bin/fm-merge-outcome-lib.sh"; fm_merge_outcome_report "$2" "$2/state" ship "$3" "$4" attended' \
+    _ "$ROOT" "$1" "$3" "$4" 2>&1
+}
+
+# A stub tmux that lets fm-send deliver to a task's durable inbox and ring it.
+send_stubs() {  # <home> -> echoes the stub directory
+  local dir="$1/sendbin"
+  mkdir -p "$dir"
+  cat > "$dir/tmux" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  display-message)
+    for a in "$@"; do case "$a" in *cursor_y*) printf '1\n'; exit 0 ;; esac; done
+    printf 'fakepane\n' ;;
+  capture-pane) printf '╭────╮\n│    │\n╰────╯\n' ;;
+  list-windows) printf 'fm-direct\n' ;;
+esac
+exit 0
+SH
+  chmod +x "$dir/tmux"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/sleep"
+  chmod +x "$dir/sleep"
+  printf '%s\n' "$dir"
+}
+
+board_attention() {  # <home> <source-id>
+  PATH="$1/fakebin:$PATH" FM_HOME="$1" "$ROOT/bin/fm-procevent-lavish.sh" attention "$2"
+}
+
+test_completion_receipts_and_versions() {
+  local home sid first access dispatch retry generation stubs out
+  home=$(make_home completion)
+  completion_fixture "$home"
+  sid=$(run_lavish_source_id "$home" "$home/.lavish/bearings-board.html")
+  first=$(completion_capture "$home" 1 direct yes)
+  access=$(completion_capture "$home" 2 access yes)
+  dispatch=$(completion_capture "$home" 3 dispatch.charted next)
+
+  # A direct decision completes through the answer send that carried it out,
+  # with no captain-held task anywhere.
+  stubs=$(send_stubs "$home")
+  fm_write_meta "$home/state/direct.meta" 'window=sess:fm-direct' 'kind=ship'
+  printf 'needs-decision [key=choice]: choose\n' > "$home/state/direct.status"
+  out=$(PATH="$stubs:$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    LAVISH_FAKE_STATE="$home/lavish-state" LAVISH_AXI_STATE_DIR="$home/lavish-state" \
+    FM_BOARD_PICK_RESULT="$first" FM_BOARD_PICK_KEY=direct FM_SEND_SETTLE=0 \
+    "$ROOT/bin/fm-send.sh" direct --resolve-key choice yes 2>&1) \
+    || fail "a successful direct decision send did not complete its pick: $out"
+  grep -qxF "picked=direct"$'\t'"1" "$home/state/decision-bindings/$sid.origin" \
+    || fail 'the send recorded no receipt for the direct decision'
+  expect_board_open "$home" "$sid" 'a partly answered board counted as complete'
+  [ "$(end_count "$home")" = 0 ] || fail 'a partly answered board ended'
+
+  # Registering and binding the same version again is a re-arm: the receipt
+  # and the board version survive it.
+  completion_publish "$home"
+  grep -qxF "picked=direct"$'\t'"1" "$home/state/decision-bindings/$sid.origin" \
+    || fail 're-arming dropped an earlier receipt'
+  run_captain "$home" picked "$access" access >/dev/null || fail 'the credential pick did not complete'
+  expect_board_open "$home" "$sid" 'an unanswered dispatch picker did not keep the board open'
+  # Two quiet days make an open board remind, which the end receipt must stop.
+  sed 's/^registered_at=.*/registered_at=1/' "$home/state/procevent/$sid.source" > "$home/source.tmp"
+  mv "$home/source.tmp" "$home/state/procevent/$sid.source"
+  touch -t 202001010000 "$first" "$access" "$dispatch"
+  assert_contains "$(board_attention "$home" "$sid")" 'unanswered for 2 days' \
+    'an open quiet board did not remind'
+
+  # The last receipt ends the board; a failed end stays retryable and the
+  # retry never needs the action again.
+  : > "$home/lavish-state/fail-end"
+  expect_refused "$home" 'ending the board failed' picked "$dispatch" dispatch.charted
+  rm "$home/lavish-state/fail-end"
+  [ "$(end_count "$home")" = 0 ] || fail 'a failed end was recorded as an end'
+  run_captain "$home" picked "$dispatch" dispatch.charted >/dev/null || fail 'the last pick did not retry its end'
+  run_captain "$home" answered "$sid" || fail 'a completed board stayed open'
+  run_captain "$home" answered "$sid" --ended || fail 'the session end was not retained'
+  run_captain "$home" picked "$dispatch" dispatch.charted >/dev/null || fail 'a receipt replay failed'
+  [ "$(end_count "$home")" = 1 ] || fail "the last pick ended the board $(end_count "$home") times"
+  assert_absent "$home/data/backlog.md" 'completion invented a captain-held task'
+  [ -z "$(board_attention "$home" "$sid")" ] \
+    || fail 'a completed board kept reminding while it waited for its terminal capture'
+
+  # A rebuild through the real builder, at the same path and source, is a new
+  # version: nothing recorded against the old one carries over.
+  jq '.captains_call |= map(.options |= map(select(.value != "reconcile")))' \
+    "$home/payload.json" > "$home/rebuild.json"
+  run_board "$home" build "$home/rebuild.json" >/dev/null || fail 'the replacement build failed'
+  generation=$(extract_payload "$home/.lavish/bearings-board.html" | jq -r .completion_generation)
+  [ "$generation" != "$COMPLETION_GENERATION" ] || fail 'the rebuild reused the old board version'
+  expect_board_open "$home" "$sid" 'the replacement inherited old completions'
+  run_captain "$home" answered "$sid" --ended && fail 'the replacement inherited the old end receipt'
+  expect_refused "$home" 'earlier board version' picked "$first" direct
+  retry=$(completion_capture "$home" 4 direct yes)
+  expect_refused "$home" 'absent from this round' picked "$retry" direct
+  retry=$(completion_capture "$home" 5 direct yes "$generation")
+  run_captain "$home" picked "$retry" direct >/dev/null || fail 'the replacement refused its own current choice'
+  expect_board_open "$home" "$sid" 'one answer completed the replacement board'
+  [ "$(end_count "$home")" = 1 ] || fail 'an old receipt ended the replacement board'
+  pass 'partial picks, last-pick end, retry, re-arm and rebuild keep their completion boundaries'
+}
+
+test_rechecks_and_failed_actions_stay_open() {
+  local home sid first recheck dispatch access out
+  home=$(make_home completion-refusals)
+  completion_fixture "$home"
+  sid=$(run_lavish_source_id "$home" "$home/.lavish/bearings-board.html")
+  first=$(completion_capture "$home" 1 direct yes)
+  run_captain "$home" picked "$first" direct >/dev/null || fail 'the first pick failed'
+  run_captain "$home" picked "$(completion_capture "$home" 2 access yes)" access >/dev/null \
+    || fail 'the credential pick failed'
+
+  # A re-check reopens the pick even though nothing ever fed or observed its
+  # round: completion is read from the captured rounds themselves.
+  recheck=$(completion_capture "$home" 3 direct reconcile)
+  dispatch=$(completion_capture "$home" 4 dispatch.charted next)
+  run_captain "$home" picked "$dispatch" dispatch.charted >/dev/null || fail 'the dispatch pick failed'
+  expect_board_open "$home" "$sid" 'a later re-check did not reopen its pick'
+  expect_refused "$home" 're-check requests cannot complete' picked "$recheck" direct
+  expect_refused "$home" 'superseded' picked "$first" direct
+
+  # A newer choice of a completed pick needs its own successful action, and a
+  # send that never happened records nothing.
+  access=$(completion_capture "$home" 5 access yes)
+  out=$(FM_BOARD_PICK_RESULT="$access" FM_BOARD_PICK_KEY=access FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-send.sh" missing --resolve-key access ready 2>&1) \
+    && fail "a send to a missing target succeeded: $out"
+  grep -qxF "picked=access"$'\t'"5" "$home/state/decision-bindings/$sid.origin" \
+    && fail 'a failed send recorded a receipt'
+  expect_refused "$home" 'does not offer the pick' picked "$(completion_capture "$home" 6 unknown yes)" unknown
+  expect_refused "$home" 'not a captured round' picked "$home/payload.json" access
+  cp "$access" "$home/state/copied.5.result"
+  expect_refused "$home" 'not a captured round in this home' picked "$home/state/copied.5.result" access
+  run_captain "$home" picked "$(completion_capture "$home" 7 direct yes)" direct >/dev/null \
+    || fail 'a fresh choice after the re-check failed'
+  expect_board_open "$home" "$sid" 'an unhandled newer choice did not keep the board open'
+
+  # A round that cannot be fully read might hold a newer choice or a re-check,
+  # so it keeps every pick of that version open.
+  printf 'session:\n  status: feedback\nprompts[2]{uid,prompt,selector,tag,text}:\n  "1",%s,"form",choice,"Pick"\n' \
+    "$(choice_prompt_cell access yes "$COMPLETION_GENERATION")" > "$home/state/procevent-inbox/$sid.8.result"
+  expect_refused "$home" 'cannot be fully read' picked "$access" access
+  expect_board_open "$home" "$sid" 'an unreadable round did not keep the board open'
+  [ "$(end_count "$home")" = 0 ] || fail 'a re-check, failed action or unreadable round ended the board'
+  pass 'rechecks, newer choices, failed sends, unoffered picks and unreadable rounds keep the board open'
+}
+
+test_confirmed_merge_completes_without_a_hold() {
+  local home sid result out rc url='https://github.com/example/project/pull/7'
+  home=$(make_home completion-merge)
+  completion_fixture "$home"
+  jq --arg url "$url" '.charted=[] | .captains_call=[{key:"merge.ship",type:"merge",repo:"sample",
+    title:"Merge?",risk:"normal",pr_url:$url,options:[{value:"merge",label:"Merge"}]}]' \
+    "$home/payload.json" > "$home/payload.tmp"
+  mv "$home/payload.tmp" "$home/payload.json"
+  completion_publish "$home"
+  sid=$(run_lavish_source_id "$home" "$home/.lavish/bearings-board.html")
+  result=$(completion_capture "$home" 1 merge.ship merge)
+  printf 'pr=%s\n' 'https://github.com/example/project/pull/8' > "$home/state/ship.meta"
+  expect_refused "$home" 'changed since the board was built' picked "$result" merge.ship
+  printf 'pr=%s\n' "$url" > "$home/state/ship.meta"
+  expect_refused "$home" 'no confirmed landing' picked "$result" merge.ship
+
+  merge_report() {  # <origin> <pick-key>
+    completion_merge_report "$home" "$result" "$url" "$1" "$2"
+  }
+  # A poll only observes a landing; it never completes a board pick.
+  out=$(merge_report poll merge.ship) || fail "the polled merge outcome failed: $out"
+  expect_board_open "$home" "$sid" 'a polled merge completed a board pick'
+  # A pick that is not this merge is reported and skipped without turning the
+  # recorded landing into a failure.
+  rc=0
+  out=$(merge_report self merge.other) || rc=$?
+  [ "$rc" -eq 0 ] || fail "a mismatched pick turned a recorded merge into a failure: $out"
+  assert_contains "$out" 'is not the merge of ship' 'the mismatched pick was not reported'
+  expect_board_open "$home" "$sid" 'a mismatched pick completed the merge card'
+  out=$(merge_report self merge.ship) || fail "the confirmed merge outcome failed: $out"
+  run_captain "$home" answered "$sid" --ended || fail 'the confirmed merge did not close the board'
+  out=$(merge_report self merge.ship) || fail "a replayed merge outcome failed: $out"
+  [ "$(end_count "$home")" = 1 ] || fail "the confirmed merge ended the board $(end_count "$home") times"
+  assert_absent "$home/data/backlog.md" 'merge completion invented a captain-held task'
+  pass 'only the confirmed merge this home carried out completes its pick, without a fake hold'
+}
+
+test_merge_with_steps_left_completes_once_its_stage_is_recorded() {
+  local home sid result out rc url='https://github.com/example/project/pull/9'
+  home=$(make_home completion-merge-steps)
+  completion_fixture "$home"
+  jq --arg url "$url" '.charted=[] | .captains_call=[{key:"merge.ship",type:"merge",repo:"sample",
+    title:"Merge?",risk:"normal",pr_url:$url,options:[{value:"merge",label:"merge, 2 steps left"}]}]' \
+    "$home/payload.json" > "$home/payload.tmp"
+  mv "$home/payload.tmp" "$home/payload.json"
+  completion_publish "$home"
+  sid=$(run_lavish_source_id "$home" "$home/.lavish/bearings-board.html")
+  result=$(completion_capture "$home" 1 merge.ship merge)
+  printf 'pr=%s\n' "$url" > "$home/state/ship.meta"
+  mkdir -p "$home/config" "$home/data/ship"
+  printf 'manual\n' > "$home/config/backlog-backend"
+  printf '## Steps left after merge\n- Set the dev secret.\n- Apply the prod infrastructure.\n' \
+    > "$home/data/ship/brief.md"
+
+  # A next stage that cannot be recorded leaves the landing unrecorded, so the
+  # pick stays open and the same merge stays eligible for retry.
+  mkdir "$home/data/ship/post-merge.md"
+  rc=0
+  out=$(completion_merge_report "$home" "$result" "$url" self merge.ship) || rc=$?
+  [ "$rc" -eq 1 ] || fail "a merge whose next stage was not recorded returned rc=$rc: $out"
+  expect_board_open "$home" "$sid" 'a merge whose next stage was not recorded completed its pick'
+  rmdir "$home/data/ship/post-merge.md"
+
+  # The pick asked for the merge, so it completes once the landing and its
+  # next stage are recorded, while the remaining steps stay with the task.
+  out=$(completion_merge_report "$home" "$result" "$url" self merge.ship) \
+    || fail "the merge with steps left was not recorded: $out"
+  run_captain "$home" answered "$sid" --ended || fail 'the merge with steps left did not complete its pick'
+  assert_grep 'Apply the prod infrastructure.' "$home/data/ship/post-merge.md" \
+    'the next stage lost a remaining step'
+  assert_grep "merge landed: ship $url; 2 steps left" "$home/state/.wake-queue" \
+    'the merge outcome hid the remaining steps'
+  pass 'a merge with steps left completes its board pick once its next stage is recorded'
+}
+
+test_held_answer_records_completion() {
+  local home sid result old
+  home=$(make_home completion-held)
+  completion_fixture "$home"
+  fm_test_tasks_toml "$home/.tasks.toml"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$home/data/backlog.md"
+  run_captain "$home" hold held-call --reason choose --title Choose --repo sample >/dev/null \
+    || fail 'could not create the held call'
+  jq '.charted=[] | .captains_call=[.captains_call[0] | .key="held-call" | .verb="captain-hold"]' \
+    "$home/payload.json" > "$home/payload.tmp"
+  mv "$home/payload.tmp" "$home/payload.json"
+  completion_publish "$home"
+  sid=$(run_lavish_source_id "$home" "$home/.lavish/bearings-board.html")
+  # An answer from an earlier version still closes the held task as before,
+  # but completes nothing on the current board.
+  old=$(completion_capture "$home" 1 held-call yes ffffffffffffffffffffffffffffffff)
+  result=$(completion_capture "$home" 2 held-call yes)
+  printf 'held-call\tyes\tPick\n' | run_captain "$home" answers --source 'captured board' --result "$old" >/dev/null \
+    || fail 'an earlier version answer did not feed normally'
+  expect_board_open "$home" "$sid" 'an earlier version answer completed the current board'
+  printf 'held-call\tyes\tPick\n' | run_captain "$home" answers --source 'captured board' --result "$result" >/dev/null \
+    || fail 'the held answer did not record its completion'
+  run_captain "$home" answered "$sid" --ended || fail 'the last held answer did not end the board'
+  printf 'held-call\tyes\tPick\n' | run_captain "$home" answers --source 'captured board' --result "$result" >/dev/null \
+    || fail 'a held answer replay failed'
+  [ "$(end_count "$home")" = 1 ] || fail 'a held answer replay repeated the end'
+  pass 'held answers and their replays use the same board completion receipts'
+}
+
+# End to end through the real builder, listener and runner: the captain answers
+# the board's only card, the runner feeds it to the intake, and the receipt
+# ends the session. A Lavish listener stops after each announced round and the
+# watcher's ordinary reconcile cycle restarts it, so that restart captures the
+# ended session as the terminal round that retires the listener.
+test_listener_answer_closes_the_board() {
+  local home data board sid show deadline
+  home=$(make_home completion-e2e)
+  data="$home/payload.json"
+  board="$home/.lavish/bearings-board.html"
+  fm_test_tasks_toml "$home/.tasks.toml"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$home/data/backlog.md"
+  run_captain "$home" hold e2e-call --reason choose --title Choose --repo sample >/dev/null \
+    || fail 'could not create the held call'
+  write_valid_payload "$data"
+  jq '.charted=[] | .captains_call=[.captains_call[0] | .key="e2e-call"]' "$data" > "$data.tmp" \
+    && mv "$data.tmp" "$data"
+  cat > "$home/fakebin/lavish-axi" <<'SH'
+#!/usr/bin/env bash
+set -u
+state=${LAVISH_FAKE_STATE:?}
+case "${1:-}" in
+  '')
+    printf 'sessions[1]{file,status,url,pending_prompts}:\n'
+    [ ! -s "$state/open" ] \
+      || printf '  %s,open,"http://127.0.0.1:4387/session/0123456789abcdef",0\n' "$(cat "$state/open")"
+    exit 0
+    ;;
+  end) printf 'end\n' >> "$state/ends"; : > "$state/open"; printf 'session:\n  status: ended\n'; exit 0 ;;
+  poll)
+    if [ -e "$state/answered" ]; then
+      # Block like a real listener until the session ends, within a bound.
+      while [ ! -s "$state/ends" ]; do
+        [ "$SECONDS" -lt 120 ] || exit 75
+        sleep 0.05
+      done
+      printf 'session:\n  status: ended\n'
+      exit 0
+    fi
+    # The captain answers only after the build has returned.
+    while [ ! -e "$state/answer-go" ]; do
+      [ "$SECONDS" -lt 120 ] || exit 75
+      sleep 0.05
+    done
+    : > "$state/answered"
+    generation=$(sed -n '/<script id="bearings-data" type="application\/json">/,/<\/script>/p' "$2" \
+      | sed '1d;$d' | jq -r .completion_generation)
+    context=$(jq -cn --arg generation "$generation" \
+      '{schema:"fm-bearings-answer.v1",question:"e2e-call",selection:"yes",note:"",generation:$generation}')
+    printf 'session:\n  status: feedback\n  session_ended: false\nprompts[1]{uid,prompt,selector,tag,text}:\n  "1",%s,"form",choice,"Choose: yes"\n' \
+      "$(jq -rn --arg context "$context" '("Choose: yes\n\nContext data:\n" + $context) | tojson')"
+    exit 0
+    ;;
+esac
+real=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+printf '%s\n' "$real" > "$state/open"
+jq -n --arg file "$real" \
+  '{sessions:{"0123456789abcdef":{file:$file,url:"http://127.0.0.1:4387/session/0123456789abcdef"}}}' \
+  > "$state/state.json"
+printf 'session:\n  file: %s\n  status: opened\n' "$real"
+exit 0
+SH
+  chmod +x "$home/fakebin/lavish-axi"
+
+  run_board "$home" build "$data" >/dev/null || fail 'the end-to-end board build failed'
+  sid=$(run_lavish_source_id "$home" "$board")
+  : > "$home/lavish-state/answer-go"
+  # Nothing but the receipt ends the session, so no reconcile runs before it.
+  deadline=$((SECONDS + 60))
+  while [ ! -s "$home/lavish-state/ends" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.1
+  done
+  [ "$(end_count "$home")" = 1 ] || fail "the answered board ended $(end_count "$home") times"
+  show=$(cd "$home" && tasks-axi show e2e-call --full) || fail 'the held call disappeared'
+  assert_contains "$show" "state: done" 'the listener answer did not close the held call'
+  deadline=$((SECONDS + 60))
+  while [ -e "$home/state/procevent/$sid.source" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    LAVISH_FAKE_STATE="$home/lavish-state" run_procevent "$home" reconcile >/dev/null 2>&1 || true
+    sleep 0.1
+  done
+  assert_absent "$home/state/procevent/$sid.source" 'the restarted listener did not retire on the ended session'
+  [ "$(end_count "$home")" = 1 ] || fail 'capturing the ended session ended the board again'
+  pass 'an answer captured by the listener closes the board through its receipt and retires the listener'
+}
+
+test_completion_receipts_and_versions
+test_rechecks_and_failed_actions_stay_open
+test_confirmed_merge_completes_without_a_hold
+test_merge_with_steps_left_completes_once_its_stage_is_recorded
+test_held_answer_records_completion
+test_listener_answer_closes_the_board
 test_path_is_stable_and_home_scoped
 test_build_refuses_malformed_payloads_before_touching_the_board
 test_charted_kind_is_optional_and_accepts_both_values
