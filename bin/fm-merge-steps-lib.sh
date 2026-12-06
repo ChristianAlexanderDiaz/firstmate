@@ -21,6 +21,8 @@
 # adding another task. Manual/no-backlog homes retain the same durable artifact.
 # Call only after confirmed landing, under the task control lock (or let this
 # function acquire it); FM_LINEAR_CONTROL_LOCK_HELD=1 denotes an owned lock.
+# A stage with steps loads the tasks-axi, backlog-transition, and wake libraries
+# into the calling shell; only STATE and the wake queue paths are local to it.
 # fm_merge_steps_open <data> <id> is true while that recorded stage still
 # lists steps or its declaration cannot be read.
 # Clearing the declaration after verified completion permits ordinary cleanup.
@@ -79,25 +81,40 @@ fm_merge_steps_open() {  # <data> <id>
   [ "$FM_MERGE_STEPS_COUNT" -gt 0 ]
 }
 
-fm_merge_steps_stage() (  # <home> <state> <id> <landed-reference>
-  local home=$1 state=$2 id=$3 landed=$4 data config lock='' stage file tmp rc=0 row body
+fm_merge_steps_stage() {  # <home> <state> <id> <landed-reference>
+  local data=${FM_DATA_OVERRIDE:-$1/data} lock=''
   # shellcheck disable=SC2034 # The sourced wake library consumes these globals.
-  local STATE=$state FM_WAKE_QUEUE='' FM_WAKE_QUEUE_LOCK=''
-  data=${FM_DATA_OVERRIDE:-$home/data}
-  config=${FM_CONFIG_OVERRIDE:-$home/config}
-  fm_merge_steps_read "$data" "$id" || return 1
+  local STATE=$2 FM_WAKE_QUEUE='' FM_WAKE_QUEUE_LOCK=''
+  fm_merge_steps_read "$data" "$3" || return 1
   [ "$FM_MERGE_STEPS_COUNT" -gt 0 ] || return 0
-  # shellcheck source=bin/fm-tasks-axi-lib.sh
+  # These libraries are canonical lint roots in their own right, so they stay
+  # analysis boundaries here, as the wake library does in bin/fm-lease-lib.sh;
+  # following them would re-expand their large graphs in every script that
+  # sources this library.
+  # shellcheck source=/dev/null
   . "$_FM_MERGE_STEPS_DIR/fm-tasks-axi-lib.sh"
-  # shellcheck source=bin/fm-backlog-transition-lib.sh
+  # shellcheck source=/dev/null
   . "$_FM_MERGE_STEPS_DIR/fm-backlog-transition-lib.sh"
-  # shellcheck source=bin/fm-wake-lib.sh
+  # shellcheck source=/dev/null
   . "$_FM_MERGE_STEPS_DIR/fm-wake-lib.sh"
-  if [ "${FM_LINEAR_CONTROL_LOCK_HELD:-0}" != 1 ]; then
-    lock="$state/.control-$id.lock"
-    fm_lock_acquire_wait "$lock" || return 1
-    trap 'fm_lock_release "$lock"' EXIT
-  fi
+  [ "${FM_LINEAR_CONTROL_LOCK_HELD:-0}" = 1 ] || lock="$2/.control-$3.lock"
+  # The subshell holds the control lock under its own pid and releases it from
+  # its EXIT trap. It sources and assigns nothing: ShellCheck follows this
+  # library into every script that sources it and would report each variable
+  # assigned in here as lost at the subshell's end wherever that script reads
+  # the same name (SC2031).
+  (
+    if [ -n "$lock" ]; then
+      fm_lock_acquire_wait "$lock" || exit 1
+      trap 'fm_lock_release "$lock"' EXIT
+    fi
+    _fm_merge_steps_record "$1" "$data" "$3" "$4"
+  )
+}
+
+_fm_merge_steps_record() {  # <home> <data> <id> <landed-reference>; under the control lock
+  local data=$2 id=$3 landed=$4 config stage file tmp rc=0 row body
+  config=${FM_CONFIG_OVERRIDE:-$1/config}
   stage=$(printf '%s' "$FM_MERGE_STEPS" | jq -r --arg landed "$landed" '
     "<!-- firstmate:post-merge -->\n## Next stage after merge\n\nLanded: " + $landed + "\n\n" +
     (map("- " + .) | join("\n")) + "\n<!-- /firstmate:post-merge -->"') || return 1
@@ -120,7 +137,7 @@ fm_merge_steps_stage() (  # <home> <state> <id> <landed-reference>
     /^<!-- \/firstmate:post-merge -->$/ {skip=0; next}
     !skip {print}') || return 1
   fm_backlog_mutate "$data" update "$id" --body "${body}${body:+$'\n\n'}$stage" >/dev/null || return 1
-)
+}
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   _fm_merge_steps_home=${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$_FM_MERGE_STEPS_DIR/.." && pwd)}}

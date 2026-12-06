@@ -560,7 +560,7 @@ for verdict in captain routine; do
   rm "$CASE/config/supervision-host-off"
   printf 'claude\n' > "$CASE/config/supervision-host"
   PAYLOAD=$(printf '%0600d' 0)
-  if [ "$verdict" = captain ]; then first=task-b; last=task-a; else first=task-a; last=task-b; fi
+  if [ "$verdict" = captain ]; then first='task-b'; last='task-a'; else first='task-a'; last='task-b'; fi
   in_home "$ROOT/bin/fm-branch-outcome.sh" append --task "$first" --verdict "$verdict" --summary "$first $PAYLOAD" >/dev/null
   i=1
   while [ "$i" -le 6 ]; do
