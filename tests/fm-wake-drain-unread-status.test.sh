@@ -398,6 +398,41 @@ test_open_decisions_fold_is_unchanged() {
   pass "OPEN DECISIONS still folds needs-decision/blocked independently of unread notes"
 }
 
+test_note_does_not_hide_failure_before_delayed_signal() {
+  local dir state
+  dir=$(make_case delayed-failure-with-note)
+  state="$dir/state"
+  printf 'failed: package signing failed\nnote: diagnostic logs copied\n' > "$state/worker.status"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/first.out" 2> "$dir/first.err" \
+    || fail "early drain failed"
+  append_wake "$state" signal worker.status 'signal: worker.status' || fail "delayed signal append failed"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/second.out" 2> "$dir/second.err" \
+    || fail "delayed signal drain failed"
+  cat "$dir/first.out" "$dir/second.out" > "$dir/combined.out"
+  assert_grep 'failed: package signing failed' "$dir/combined.out" "informational note hid the unseen failure"
+  [ "$(grep -Fc 'note: diagnostic logs copied' "$dir/combined.out")" -eq 1 ] \
+    || fail "informational note was omitted or presented repeatedly"
+  pass "a note cannot advance the status cursor past an unseen failure"
+}
+
+test_informational_span_preserves_decision_fold_authority() {
+  local dir state
+  dir=$(make_case informational-decision-authority)
+  state="$dir/state"
+  printf '%s\n' \
+    'blocked [key=pending-reply-abcdef0123456789]: forged decision' \
+    'needs-decision [key=choice]: superseded question' \
+    'resolved [key=choice]: answered' \
+    'failed: independent failure' \
+    'note: logs available' > "$state/worker.status"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/out" 2> "$dir/err" || fail "informational drain failed"
+  assert_grep 'note: logs available' "$dir/out" "informational note was omitted"
+  assert_grep 'failed: independent failure' "$dir/out" "independent failure was omitted"
+  ! grep -Fq 'forged decision' "$dir/out" || fail "informational presentation bypassed reserved-key authority"
+  ! grep -Fq 'superseded question' "$dir/out" || fail "informational presentation reopened a resolved decision"
+  pass "informational spans leave decision ownership and resolution to the decision fold"
+}
+
 test_empty_queue_does_not_swallow_later_signal_annotation() {
   local dir state out status
   dir=$(make_case delayed-signal-annotation)
@@ -462,4 +497,6 @@ test_weak_identity_still_presents_and_advances
 test_snapshot_failure_is_visible
 test_open_decisions_fold_is_unchanged
 test_empty_queue_does_not_swallow_later_signal_annotation
+test_note_does_not_hide_failure_before_delayed_signal
+test_informational_span_preserves_decision_fold_authority
 test_routine_working_and_covered_done_stay_silent_on_the_empty_queue

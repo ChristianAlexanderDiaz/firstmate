@@ -1850,11 +1850,9 @@ $fully_presented
       f="$state/$task.status"
       offset=$(status_presentation_cursor_offset "$f") || return 1
       lines=$(status_new_lines_since_cursor "$f" "$endpoint") || return 1
-      # Once any informational line in this span is presented fleet-wide, the
-      # contiguous cursor may advance through the captured endpoint. Routine
-      # lines remain unacknowledged only while they are the sole unread content,
-      # preserving delayed signal annotations without replaying a handled note
-      # that happened to follow a routine line.
+      # An informational presentation includes actionable events outside the
+      # decision fold (status_unread_surface_span); routine lines can be skipped.
+      # Without that presentation, preserve the span for delayed signals.
       while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
           *[![:space:]]*)
@@ -2073,12 +2071,41 @@ status_line_is_unread_surface() {  # <status-line>
   return 1
 }
 
-# Fleet-wide unread informational lines: one "<task>\t<status-line>" row per
-# still-unread `note:` or pending-reply resolution, in glob (task id) order.
+# When a span contains informational lines, present its independent events too:
+# committing the shared contiguous cursor must not skip an unseen failure.
+# A span without informational lines stays available for its signal annotation.
+status_unread_surface_span() {  # <task> <unread-lines>
+  local task=$1 lines=$2 line verb output='' informational=false
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if status_line_is_unread_surface "$line"; then
+      informational=true
+    else
+      status_line_verb "$line" verb
+      case "$verb" in
+        needs-decision|blocked)
+          # The decision fold owns parsed decisions, including rejection of
+          # unauthorized reserved-key transitions and superseded questions.
+          _fm_decision_key "$line" >/dev/null && continue
+          ;;
+      esac
+      status_is_captain_relevant "$line" || continue
+    fi
+    output="$output$task$(printf '\t')$line
+"
+  done <<EOF
+$lines
+EOF
+  [ "$informational" = true ] || return 0
+  printf '%s' "$output"
+}
+
+# Fleet-wide unread informational spans: one "<task>\t<status-line>" row per
+# informational or actionable line, in glob (task id) order.
 # Prints nothing when none are unread. Directory scan rejects status symlinks
 # the same way scan_open_decisions does.
 scan_unread_surface_lines() {  # <state>
-  local state=$1 f task lines line exclude
+  local state=$1 f task lines exclude
   exclude=$(status_scan_parent_channel_exclude "$state")
   for f in "$state"/*.status; do
     [ -e "$f" ] || continue
@@ -2086,31 +2113,19 @@ scan_unread_surface_lines() {  # <state>
     task=$(basename "$f"); task="${task%.status}"
     lines=$(status_new_lines_since_cursor "$f") || return 1
     [ -n "$lines" ] || continue
-    while IFS= read -r line; do
-      [ -n "$line" ] || continue
-      status_line_is_unread_surface "$line" || continue
-      printf '%s\t%s\n' "$task" "$line"
-    done <<EOF
-$lines
-EOF
+    status_unread_surface_span "$task" "$lines" || return 1
   done
   return 0
 }
 
 scan_unread_surface_snapshot() {  # <state> <task-and-endpoint-snapshot>
-  local state=$1 snapshot=$2 task endpoint ident f lines line
+  local state=$1 snapshot=$2 task endpoint ident f lines
   while IFS=$(printf '\t') read -r task endpoint ident; do
     [ -n "$task" ] || continue
     f="$state/$task.status"
     lines=$(status_new_lines_since_cursor "$f" "$endpoint") || return 1
     [ -n "$lines" ] || continue
-    while IFS= read -r line; do
-      [ -n "$line" ] || continue
-      status_line_is_unread_surface "$line" || continue
-      printf '%s\t%s\n' "$task" "$line"
-    done <<EOF
-$lines
-EOF
+    status_unread_surface_span "$task" "$lines" || return 1
   done <<EOF
 $snapshot
 EOF

@@ -217,6 +217,83 @@ test_atomic_double_drain() {
   pass "concurrent drains replay until one post-handling acknowledgement consumes records"
 }
 
+test_damaged_sequence_counter_does_not_reuse_granted_row() {
+  local dir state mode fresh_seq
+  for mode in empty missing malformed stale; do
+    dir=$(make_case "sequence-counter-$mode")
+    state="$dir/state"
+    append_wake "$state" stale old 'stale: old event' || fail "old event append failed"
+    FM_STATE_OVERRIDE="$state" "$GRANT" activate "$$" counter-recovery || fail "owner activation failed"
+    FM_STATE_OVERRIDE="$state" "$GRANT" publish counter-recovery 1 || fail "grant publication failed"
+    FM_STATE_OVERRIDE="$state" FM_SUPERVISION_ACTOR=branch "$DRAIN" > "$dir/branch.out" 2> "$dir/branch.err" \
+      || fail "branch drain failed"
+    assert_grep 'stale: old event' "$dir/branch.out" "branch omitted the original event"
+    case "$mode" in
+      empty) : > "$state/.wake-queue.seq" ;;
+      missing) rm "$state/.wake-queue.seq" ;;
+      malformed) printf 'invalid\n' > "$state/.wake-queue.seq" ;;
+      stale) printf '0\n' > "$state/.wake-queue.seq" ;;
+    esac
+    append_wake "$state" check fresh 'check: fresh event' || fail "fresh event append failed"
+    fresh_seq=$(awk -F '\t' '$4 == "fresh" { print $2 }' "$state/.wake-queue")
+    FM_SUPERVISION_ACTOR=branch ack_drain_err "$state" "$dir/branch.err" || fail "branch acknowledgement failed"
+    assert_grep 'check: fresh event' "$state/.wake-queue" "$mode counter caused acknowledgement to delete the fresh event"
+    [ "$fresh_seq" -gt 1 ] || fail "$mode counter reused the granted sequence"
+    FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/main.out" 2> "$dir/main.err" || fail "main drain failed"
+    assert_grep 'check: fresh event' "$dir/main.out" "main omitted the recovered event"
+    ack_drain_err "$state" "$dir/main.err" || fail "fresh event acknowledgement failed"
+  done
+  pass "damaged counters recover beyond outstanding row identities without losing new events"
+}
+
+test_sequence_replacement_failure_preserves_counter_and_queue() {
+  local dir state real_mv
+  dir=$(make_case sequence-replacement-failure)
+  state="$dir/state"
+  real_mv=$(command -v mv) || fail "mv unavailable"
+  append_wake "$state" check old 'check: old event' || fail "old append failed"
+  cp "$state/.wake-queue" "$dir/queue.before"
+  cat > "$dir/fakebin/mv" <<'SH'
+#!/usr/bin/env bash
+if [ "${!#}" = "$FM_TEST_SEQUENCE_FILE" ]; then
+  cat "$FM_TEST_SEQUENCE_FILE" > "$FM_TEST_SEQUENCE_OBSERVED"
+  exit 1
+fi
+exec "$FM_TEST_REAL_MV" "$@"
+SH
+  chmod +x "$dir/fakebin/mv"
+  if PATH="$dir/fakebin:$PATH" FM_TEST_REAL_MV="$real_mv" \
+    FM_TEST_SEQUENCE_FILE="$state/.wake-queue.seq" FM_TEST_SEQUENCE_OBSERVED="$dir/observed" \
+    append_wake "$state" check refused 'check: refused event'; then
+    fail "append succeeded without committing its sequence replacement"
+  fi
+  [ "$(cat "$dir/observed")" = 1 ] || fail "counter was changed before replacement"
+  [ "$(cat "$state/.wake-queue.seq")" = 1 ] || fail "failed replacement changed the counter"
+  cmp -s "$state/.wake-queue" "$dir/queue.before" || fail "failed sequence replacement appended a row"
+  append_wake "$state" check fresh 'check: fresh event' || fail "append after replacement failure failed"
+  [ "$(awk -F '\t' '$4 == "fresh" { print $2 }' "$state/.wake-queue")" = 2 ] \
+    || fail "append after replacement failure reused a sequence"
+  pass "sequence replacement failure leaves the old counter and queue intact"
+}
+
+test_same_key_check_results_preserve_distinct_payloads() {
+  local dir state
+  dir=$(make_case distinct-check-results)
+  state="$dir/state"
+  append_wake "$state" check poll 'check: artifact A failed' || fail "first check append failed"
+  append_wake "$state" check poll 'check: artifact B ready' || fail "second check append failed"
+  append_wake "$state" check poll 'check: artifact B ready' || fail "duplicate check append failed"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/drain.out" 2> "$dir/drain.err" || fail "check drain failed"
+  assert_grep 'check: artifact A failed' "$dir/drain.out" "same-key check deduplication lost the earlier result"
+  [ "$(grep -Fc 'check: artifact B ready' "$dir/drain.out")" -eq 1 ] \
+    || fail "identical check payloads were not deduplicated"
+  [ "$(awk -F '\t' '$3 == "check" { n++ } END { print n+0 }' "$dir/drain.out")" -eq 2 ] \
+    || fail "drain did not present exactly the two distinct check results"
+  ack_drain_err "$state" "$dir/drain.err" || fail "check acknowledgement failed"
+  [ ! -s "$state/.wake-queue" ] || fail "represented check results remained queued"
+  pass "same-key checks preserve distinct results while coalescing identical payloads"
+}
+
 test_drain_dedupes_obvious_duplicates() {
   local dir state out count
   dir=$(make_case dedupe)
@@ -1487,6 +1564,32 @@ test_branch_actor_scoped_ack_never_swallows_a_main_owned_row() {
   [ ! -s "$state/.wake-queue" ] || fail "the main-owned row survived main's own ack"
 
   pass "a branch-actor scoped ack never swallows an unacked main-owned row, and main's later drain sees exactly what remains"
+}
+
+test_main_ack_preserves_rows_released_after_presentation() {
+  local dir state
+  dir=$(make_case released-before-ack)
+  state="$dir/state"
+  append_wake "$state" stale worker 'stale: worker' || fail "stale append failed"
+  append_wake "$state" check poll 'check: poll result' || fail "check append failed"
+  FM_STATE_OVERRIDE="$state" "$GRANT" activate "$$" released-before-ack || fail "owner activation failed"
+  FM_STATE_OVERRIDE="$state" "$GRANT" publish released-before-ack 1 || fail "grant publication failed"
+
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/main.out" 2> "$dir/main.err" || fail "main drain failed"
+  assert_grep 'check: poll result' "$dir/main.out" "main omitted its check"
+  ! grep -Fq 'stale: worker' "$dir/main.out" || fail "main presented the branch row"
+  assert_grep '--ack-through 2 ' "$dir/main.err" "main did not present the higher sequence"
+
+  FM_STATE_OVERRIDE="$state" "$GRANT" release released-before-ack || fail "grant release failed"
+  ack_drain_err "$state" "$dir/main.err" || fail "main acknowledgement failed"
+  assert_grep 'stale: worker' "$state/.wake-queue" "main acknowledgement lost the unseen released row"
+  ! grep -Fq 'check: poll result' "$state/.wake-queue" || fail "main left its handled check queued"
+
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/next.out" 2> "$dir/next.err" || fail "next drain failed"
+  assert_grep 'stale: worker' "$dir/next.out" "next drain omitted the released row"
+  ack_drain_err "$state" "$dir/next.err" || fail "released row acknowledgement failed"
+  [ ! -s "$state/.wake-queue" ] || fail "presented and handled rows remained queued"
+  pass "main acknowledgement leaves an unseen branch-released row for the next drain"
 }
 
 test_main_drain_excludes_rows_already_granted_to_branch() {
@@ -3706,12 +3809,16 @@ test_not_working_stale_enqueue_before_suppressor
 test_check_output_is_queued
 test_atomic_double_drain
 test_drain_dedupes_obvious_duplicates
+test_same_key_check_results_preserve_distinct_payloads
+test_damaged_sequence_counter_does_not_reuse_granted_row
+test_sequence_replacement_failure_preserves_counter_and_queue
 test_drain_asserts_watcher_liveness
 test_structural_signal_enrichment_preserves_raw_rows
 test_enrichment_preserves_all_unread_lines_and_status_file_failures
 test_slow_annotation_does_not_block_append_and_deleted_file_fails_open
 test_branch_actor_scoped_ack_never_swallows_a_main_owned_row
 test_main_drain_excludes_rows_already_granted_to_branch
+test_main_ack_preserves_rows_released_after_presentation
 test_branch_ack_commits_secondmate_stall_receipts
 test_main_is_never_told_to_drain_rows_only_the_branch_owns
 test_uncountable_queue_still_raises_the_pending_alarm
