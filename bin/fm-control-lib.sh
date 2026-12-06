@@ -15,7 +15,8 @@
 # This file owns three capability tables plus their pure artifact-path tables,
 # and read-only exceptions: fm_control_endpoint_absence_verdict owns the
 # per-backend endpoint-absence proof and runs backend reads;
-# fm_control_task_agent_state binds Herdr process reads to the live task tab;
+# fm_control_task_agent_state binds Herdr process reads to the live task tab
+# and to the other task records that still name its pane;
 # fm_control_harness_wiring_paths reads Polytoken worktree layers to establish
 # ownership before naming them for cleanup. The remaining tables perform no
 # backend commands or state reads, and sourcing this file has no side effects:
@@ -350,21 +351,83 @@ fm_control_backend_state_verified() {  # <backend>
 # Classify a task's agent only after binding an existing Herdr pane to its task.
 # A reused address is distinct from a stopped agent: relaunch creates a fresh
 # endpoint, and exit/interrupt never deliver input to its current occupant.
+# Herdr recycles addresses, so another task's record can still name this pane
+# while the tab label names this task. The mutable label alone then cannot say
+# whose worker runs there: unless fm_control_herdr_endpoint_rival clears every
+# such claim, the endpoint reads `ambiguous`, live or stopped, and every
+# lifecycle verb refuses it.
 fm_control_task_agent_state() {  # <backend> <target> <meta> <task-id>
-  local backend=$1 target=$2 meta=$3 id=$4 state binding
+  local backend=$1 target=$2 meta=$3 id=$4 state binding rival
   state=$(fm_backend_agent_state "$backend" "$target")
   case "$backend:$(fm_meta_get "$meta" kind):$state" in
     herdr:ship:alive|herdr:ship:dead|herdr:scout:alive|herdr:scout:dead)
       fm_backend_source herdr || { printf unreadable; return; }
       binding=$(fm_backend_herdr_task_binding_state "$meta" "$id")
       case "$binding" in
-        owned) ;;
+        owned)
+          if rival=$(fm_control_herdr_endpoint_rival "$target" "$meta" "$id"); then
+            printf "error: task %s's endpoint %s is also recorded by task %s, and the process there is not proven to run in task %s's own worktree; refusing to act on a worker that may belong to another task\n" \
+              "$id" "$target" "$rival" "$id" >&2
+            printf ambiguous
+            return
+          fi
+          ;;
         reused) printf reused; return ;;
         *) printf unreadable; return ;;
       esac
       ;;
   esac
   printf '%s' "$state"
+}
+
+# fm_control_herdr_endpoint_rival: print the first other local task record
+# beside <meta> that still claims Herdr <target>, and succeed; fail when none
+# does. A closed presentation keeps only the last identity of a pane that was
+# proven removed (bin/fm-presentation-close.sh), so it claims nothing. Any other
+# claim is cleared only when the pane's foreground process directory resolves
+# inside <meta>'s worktree and not inside the claimant's, which cannot contain
+# it once that worktree no longer exists. An unreadable directory clears nothing.
+fm_control_herdr_endpoint_rival() {  # <target> <meta> <task-id>
+  local target=$1 meta=$2 id=$3 other other_id probed=0 own='' cwd='' theirs
+  for other in "${meta%/*}"/*.meta; do
+    [ -f "$other" ] || continue
+    other_id=${other##*/}
+    other_id=${other_id%.meta}
+    [ "$other_id" != "$id" ] || continue
+    # window= is the cheap filter; the backend owner below confirms the target.
+    [ "$(fm_meta_get "$other" window)" = "$target" ] || continue
+    [ -z "$(fm_meta_get "$other" remote_host)" ] || continue
+    [ "$(fm_meta_get "$other" presentation)" != closed ] || continue
+    [ "$(fm_backend_of_meta "$other")" = herdr ] || continue
+    [ "$(fm_backend_target_of_meta "$other")" = "$target" ] || continue
+    if [ "$probed" = 0 ]; then
+      probed=1
+      own=$(fm_control_physical_dir "$(fm_meta_get "$meta" worktree)")
+      cwd=$(fm_control_physical_dir "$(fm_backend_herdr_current_path "$target")")
+    fi
+    theirs=$(fm_control_physical_dir "$(fm_meta_get "$other" worktree)")
+    if [ -n "$own" ] && [ -n "$cwd" ] && fm_control_path_within "$cwd" "$own" \
+      && { [ -z "$theirs" ] || ! fm_control_path_within "$cwd" "$theirs"; }; then
+      continue
+    fi
+    printf '%s' "$other_id"
+    return 0
+  done
+  return 1
+}
+
+# fm_control_physical_dir: print existing absolute directory <path> with every
+# symlink resolved, or nothing. A process directory and a task record can spell
+# one directory differently, such as through the macOS /var symlink.
+fm_control_physical_dir() {  # <path>
+  case "${1-}" in /*) ;; *) return 0 ;; esac
+  (cd "$1" 2>/dev/null && pwd -P) || true
+}
+
+# fm_control_path_within: whether physical <path> is <root> or lies below it.
+fm_control_path_within() {  # <path> <root>
+  case "$1" in "$2"|"$2"/*) return 0 ;; esac
+  return 1
 }
 
 # fm_control_endpoint_absence_verdict: the ONE owner of the per-backend proof

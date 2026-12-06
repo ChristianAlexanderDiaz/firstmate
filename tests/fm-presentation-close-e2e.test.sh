@@ -417,6 +417,50 @@ lab workspace get "$(field extra herdr_workspace_id)" >/dev/null || fail 'relaun
 printf 'reused_endpoint_relaunched=1\nreused_endpoint_owner_unchanged=1\n'
 pass 'a recycled endpoint creates a fresh workspace and preserves its current live owner'
 
+# Reverse the ambiguity: the displayed label matches the requested record,
+# but the foreground process runs in the other claimant's worktree. Matching
+# a mutable tab label must not authorize stopping that other worker.
+cp "$HOME_DIR/state/live.meta" "$PROOF/collision.meta"
+awk -F= -v wt="$TMP_ROOT/extra" '
+  $1 == "worktree" { print "worktree=" wt; next }
+  { print }
+' "$PROOF/collision.meta" > "$HOME_DIR/state/live.meta"
+sed 's/^endpoint_task_id=live$/endpoint_task_id=occupant/' \
+  "$PROOF/collision.meta" > "$HOME_DIR/state/occupant.meta"
+cp "$HOME_DIR/state/live.meta" "$PROOF/collision-requested.before"
+cp "$HOME_DIR/state/occupant.meta" "$PROOF/collision-occupant.before"
+lab pane process-info --pane "$(field live herdr_pane_id)" > "$PROOF/collision-process.before"
+occupant_pid=$(jq -er '.result.process_info.foreground_processes[0].pid' "$PROOF/collision-process.before")
+kill -0 "$occupant_pid" || fail 'collision fixture has no live occupant'
+live_cwd=$(lab pane get "$(field live herdr_pane_id)" | jq -er '.result.pane.foreground_cwd')
+[ "$live_cwd" = "$(cd "$TMP_ROOT/live" && pwd -P)" ] || fail 'collision process is not in the other worktree'
+if "$ROOT/bin/fm-control.sh" live relaunch --note 'Preserve the other worker.' > "$PROOF/collision-relaunch.log" 2>&1; then
+  fail 'conflicting ownership relaunch should refuse'
+fi
+assert_grep 'also recorded by task occupant' "$PROOF/collision-relaunch.log" 'refusal must name the conflicting record'
+kill -0 "$occupant_pid" || fail 'relaunch stopped the other worker'
+lab pane process-info --pane "$(field live herdr_pane_id)" > "$PROOF/collision-process.after"
+cmp "$PROOF/collision-process.before" "$PROOF/collision-process.after" || fail 'relaunch changed the live occupant process'
+cmp "$PROOF/collision-requested.before" "$HOME_DIR/state/live.meta" || fail 'refusal changed requested metadata'
+cmp "$PROOF/collision-occupant.before" "$HOME_DIR/state/occupant.meta" || fail 'refusal changed occupant metadata'
+pass 'conflicting records refuse relaunch despite a matching label and preserve the other worker PID and worktree'
+
+# The same two records, with the process proven inside the requested task's
+# own worktree and outside the other claimant's, leave the owner in control.
+cp "$PROOF/collision.meta" "$HOME_DIR/state/live.meta"
+awk -F= -v wt="$TMP_ROOT/foreign" '
+  $1 == "worktree" { print "worktree=" wt; next }
+  { print }
+' "$PROOF/collision-occupant.before" > "$HOME_DIR/state/occupant.meta"
+# shellcheck disable=SC2016 # The inner Bash expands positional arguments.
+owner_state=$(bash -c '. "$1/bin/fm-backend.sh"; . "$1/bin/fm-control-lib.sh"; fm_control_task_agent_state herdr "$2" "$3" live' \
+  _ "$ROOT" "$(field live window)" "$HOME_DIR/state/live.meta" 2> "$PROOF/stale-owner.err") \
+  || fail 'the proven owner could not be classified'
+[ "$owner_state" = alive ] || { cat "$PROOF/stale-owner.err"; fail "a stale record stranded the proven owner ($owner_state)"; }
+kill -0 "$occupant_pid" || fail 'classifying the proven owner stopped it'
+rm "$HOME_DIR/state/occupant.meta"
+pass 'a stale record naming the same endpoint leaves its proven live owner in control'
+
 # One fixture task in a configured backlog, for the hold rule.
 new_task() {  # <home> <id>; the pane runs only its shell
   local home=$1 id=$2 wt="$TMP_ROOT/$2" created ws seed tab pane

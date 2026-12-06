@@ -137,6 +137,7 @@ An unreachable endpoint can still hold the live agent a rebind would duplicate, 
   There is no read available that closes that gap, so tmux always refuses - for a renamed session, a moved window, a foreign socket, and a dead server alike.
 
 Every transient or self-contradicting read stays `unreadable` or `ambiguous` and still refuses, so a momentary backend failure can never be mistaken for absence.
+The [task ownership check](../bin/fm-control-lib.sh) also reads `ambiguous` when another local task record still claims the same Herdr pane, unless the pane's process is proven to run in the requesting task's own worktree and not in the other's, so a recycled address never hands one task's worker to another; a closed presentation's retained endpoint identity claims nothing.
 
 That proof has one owner for the whole control plane (`fm_control_endpoint_absence_verdict` in `bin/fm-control-lib.sh`), so `exit` and `relaunch` cannot reach two different answers about one endpoint.
 `exit` reports what the proof established and nothing more - see its row in the verb table above.

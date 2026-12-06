@@ -2618,6 +2618,116 @@ herdr_case_or_skip() {  # <name> <id> [session] [surviving-pane]
   return 0
 }
 
+test_herdr_conflicting_records_never_authorize_endpoint_reuse() {
+  local dir state action out rc before peer_before log
+  for state in live dead; do
+    herdr_case_or_skip "collision-$state" collision || return 0
+    dir=$HERDR_CASE_DIR
+    rm -f "$dir/fake/herdr-stopped"
+    [ "$state" != live ] || : > "$dir/fake/herdr-agent-live"
+    # The visible tab still names the requested task, while another task's
+    # durable record names the same endpoint and its live working directory.
+    mkdir -p "$dir/occupant"
+    sed -e 's/endpoint_task_id=collision/endpoint_task_id=occupant/' \
+      -e "s|^worktree=.*|worktree=$dir/occupant|" \
+      "$dir/home/state/collision.meta" > "$dir/home/state/occupant.meta"
+    printf '%s' "$dir/occupant" > "$dir/fake/cwd"
+    before=$(cat "$dir/home/state/collision.meta")
+    peer_before=$(cat "$dir/home/state/occupant.meta")
+    for action in exit interrupt relaunch spawn; do
+      : > "$dir/fake/herdr-log"
+      rc=0
+      case "$action" in
+        exit) out=$(run_control "$dir" collision exit) || rc=$? ;;
+        interrupt) out=$(run_control "$dir" collision interrupt) || rc=$? ;;
+        relaunch) out=$(run_control "$dir" collision relaunch --note 'Continue only in an owned endpoint.') || rc=$? ;;
+        spawn) out=$(run_spawn "$dir" collision --relaunch --harness claude) || rc=$? ;;
+      esac
+      expect_code 1 "$rc" "conflicting records must refuse $action ($state)"$'\n'"$out"
+      assert_contains "$out" 'also recorded by task occupant' 'refusal must identify the conflicting task'
+      log=$(cat "$dir/fake/herdr-log")
+      assert_not_contains "$log" 'pane send-' 'conflicting endpoint must receive no lifecycle input'
+      assert_not_contains "$log" 'pane run' 'conflicting endpoint must receive no launch'
+      assert_not_contains "$log" 'tab create' 'ambiguous ownership must not launch a duplicate'
+      [ "$(cat "$dir/home/state/collision.meta")" = "$before" ] || fail 'refusal changed requested task metadata'
+      [ "$(cat "$dir/home/state/occupant.meta")" = "$peer_before" ] || fail 'refusal changed occupant metadata'
+    done
+  done
+  pass "Herdr collision: a matching tab label cannot claim a worker running in another record's worktree, live or stopped"
+}
+
+test_herdr_unproven_endpoint_owner_still_refuses() {
+  local dir out rc place rival_wt
+  for place in elsewhere unreadable enclosing; do
+    herdr_case_or_skip "collision-$place" collision || return 0
+    dir=$HERDR_CASE_DIR
+    rm -f "$dir/fake/herdr-stopped"
+    mkdir -p "$dir/rival" "$dir/elsewhere"
+    rival_wt=$dir/rival
+    case "$place" in
+      elsewhere) printf '%s' "$dir/elsewhere" > "$dir/fake/cwd" ;;
+      unreadable) printf '%s' "$dir/removed" > "$dir/fake/cwd" ;;
+      # Inside this task's worktree, but also inside a claimant worktree that
+      # encloses it, so the process directory cannot tell the two apart.
+      enclosing) rival_wt=$dir ;;
+    esac
+    sed -e 's/endpoint_task_id=collision/endpoint_task_id=rival/' \
+      -e "s|^worktree=.*|worktree=$rival_wt|" \
+      "$dir/home/state/collision.meta" > "$dir/home/state/rival.meta"
+    rc=0
+    out=$(run_control "$dir" collision exit) || rc=$?
+    expect_code 1 "$rc" "an endpoint whose owner is not proven must refuse ($place)"$'\n'"$out"
+    assert_contains "$out" 'also recorded by task rival' "the $place refusal must identify the other claimant"
+  done
+  pass 'Herdr collision: a process outside, unreadable, or shared with the other claimant never proves ownership'
+}
+
+test_herdr_stale_or_unrelated_records_keep_the_owner_controllable() {
+  local dir out rc=0
+  herdr_case_or_skip collision-unrelated collision || return 0
+  dir=$HERDR_CASE_DIR
+  rm -f "$dir/fake/herdr-stopped"
+  mkdir -p "$dir/closed" "$dir/stale"
+  # The process directory is outside this task's worktree, so any record below
+  # that still counted as a claim would refuse. Equal pane IDs in another
+  # session or on another backend, a historical snapshot, a remote record, and
+  # a closed presentation's last endpoint identity claim nothing.
+  printf '%s' "$dir/closed" > "$dir/fake/cwd"
+  sed -e 's/endpoint_task_id=collision/endpoint_task_id=elsewhere/' \
+    -e 's/fmlab:/another-session:/' -e 's/herdr_session=fmlab/herdr_session=another-session/' \
+    "$dir/home/state/collision.meta" > "$dir/home/state/elsewhere.meta"
+  sed -e 's/endpoint_task_id=collision/endpoint_task_id=other-backend/' \
+    -e 's/backend=herdr/backend=tmux/' \
+    "$dir/home/state/collision.meta" > "$dir/home/state/other-backend.meta"
+  cp "$dir/home/state/collision.meta" "$dir/home/state/retired.meta-prior"
+  cp "$dir/home/state/collision.meta" "$dir/home/state/remote.meta"
+  printf 'remote_host=another-machine\n' >> "$dir/home/state/remote.meta"
+  sed -e 's/endpoint_task_id=collision/endpoint_task_id=closed/' \
+    -e "s|^worktree=.*|worktree=$dir/closed|" \
+    "$dir/home/state/collision.meta" > "$dir/home/state/closed.meta"
+  printf 'presentation=closed\npresentation_closed_at=1\n' >> "$dir/home/state/closed.meta"
+  out=$(run_control "$dir" collision exit) || rc=$?
+  expect_code 0 "$rc" "unrelated and retired records must not prevent an owned exit"$'\n'"$out"
+  assert_contains "$out" 'already-stopped collision' 'the original stopped endpoint should remain usable'
+  # A current record left behind on a recycled address is cleared once the
+  # process directory is inside this task's worktree and outside the other's.
+  sed -e 's/endpoint_task_id=collision/endpoint_task_id=stale/' \
+    -e "s|^worktree=.*|worktree=$dir/stale|" \
+    "$dir/home/state/collision.meta" > "$dir/home/state/stale.meta"
+  printf '%s' "$dir/wt" > "$dir/fake/cwd"
+  out=$(run_control "$dir" collision exit) || rc=$?
+  expect_code 0 "$rc" "a stale record must not strand the endpoint's proven owner"$'\n'"$out"
+  assert_contains "$out" 'already-stopped collision' 'the proven owner should keep its endpoint'
+  # A positively different live tab binding still takes the existing rebind
+  # path; this fix only prevents reuse of an ambiguously claimed endpoint.
+  cp "$dir/home/state/collision.meta" "$dir/home/state/occupant.meta"
+  printf '%s' occupant > "$dir/fake/task-id"
+  out=$(run_control "$dir" collision exit) || rc=$?
+  expect_code 0 "$rc" "an endpoint bound to another task must remain untouched"$'\n'"$out"
+  assert_contains "$out" 'endpoint-reassigned collision' 'positive reassignment should still permit separate recovery'
+  pass 'Herdr collision: unrelated, closed, and disproven records keep the proven owner controllable'
+}
+
 test_herdr_relaunch_resumes_only_the_registered_pi_session() {
   local dir out rc=0 command registered
   # Both loop iterations relaunch with --harness pi, which fm-spawn.sh resolves
@@ -3258,6 +3368,9 @@ test_tmux_refuses_a_window_missing_from_its_session
 test_tmux_refuses_a_session_that_cannot_be_found
 test_tmux_refuses_when_the_server_is_gone
 test_reclaim_refuses_an_unreadable_endpoint
+test_herdr_conflicting_records_never_authorize_endpoint_reuse
+test_herdr_unproven_endpoint_owner_still_refuses
+test_herdr_stale_or_unrelated_records_keep_the_owner_controllable
 test_herdr_relaunch_resumes_only_the_registered_pi_session
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server
 test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server
