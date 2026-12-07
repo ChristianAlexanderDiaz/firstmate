@@ -19,19 +19,43 @@ fm_root_is_secondmate_home() {
   return 0
 }
 
+# Print "plain" when $1 is in a plain git checkout and "linked" when it is in a
+# linked worktree, whose git-dir differs from the shared common git-dir; fail
+# when git cannot read it as a checkout.
+fm_root_git_layout() {
+  local root=$1 dirs git_dir git_common_dir
+  dirs=$(git -C "$root" rev-parse --git-dir --git-common-dir 2>/dev/null) || return 1
+  git_dir=${dirs%%$'\n'*}
+  git_common_dir=${dirs#*$'\n'}
+  [ -n "$git_dir" ] && [ -n "$git_common_dir" ] && [ "$git_dir" != "$dirs" ] || return 1
+  if [ "$git_dir" = "$git_common_dir" ]; then
+    printf 'plain\n'
+  else
+    printf 'linked\n'
+  fi
+}
+
 # Return 0 when $1 is a genuine primary root, regardless of whether its state
 # dir exists yet. A valid secondmate marker force-includes a linked secondmate
 # home. Otherwise only a plain checkout is primary, never a linked task
 # worktree.
 fm_primary_root_matches() {
-  local root=$1 git_dir git_common_dir
+  local root=$1
   if ! fm_root_is_secondmate_home "$root"; then
-    git_dir=$(git -C "$root" rev-parse --git-dir 2>/dev/null) || return 1
-    git_common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null) || return 1
-    [ "$git_dir" = "$git_common_dir" ] || return 1
+    [ "$(fm_root_git_layout "$root")" = plain ] || return 1
   fi
   [ -f "$root/AGENTS.md" ] || return 1
   [ -d "$root/bin" ] || return 1
+}
+
+# Return 0 when $1 is a task copy: a linked worktree with no valid secondmate
+# marker, the shape firstmate hands every ship and scout worker. A plain
+# checkout, a marked secondmate home, and a directory git cannot read as a
+# checkout are not task copies.
+fm_root_is_task_copy() {
+  local root=$1
+  fm_root_is_secondmate_home "$root" && return 1
+  [ "$(fm_root_git_layout "$root")" = linked ]
 }
 
 # Return 0 when $1 is a genuine primary root whose effective state dir $2

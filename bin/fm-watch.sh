@@ -194,8 +194,13 @@
 # start), its state directory, and its own bin directory still exist; when one
 # is gone it logs "watcher: exiting - <what> no longer exists: <path>" to stderr
 # and exits 1, so a watcher whose temporary home or disposable checkout was
-# deleted stops itself instead of running on as an orphan. That check is scoped
-# to this process alone and never signals another watcher.
+# deleted stops itself instead of running on as an orphan. The same check exits
+# with "watcher: exiting - owning process <pid> is gone" once the process this
+# watcher's lifetime is bound to (FM_WATCH_OWNER_PID) has exited. That check is
+# scoped to this process alone and never signals another watcher.
+# A launch from, or for, a disposable checkout or with its owner already gone
+# prints "watcher: FAILED - <reason>" and exits 1 before taking the lock;
+# bin/fm-watch-scope-lib.sh owns both rules.
 set -u
 
 SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
@@ -256,6 +261,9 @@ WATCH_HOME_EXISTED=0
 . "$SCRIPT_DIR/fm-busy-lib.sh"
 # shellcheck source=bin/fm-captain-wait-lib.sh
 . "$SCRIPT_DIR/fm-captain-wait-lib.sh"
+# Where this watcher may run and the process its lifetime is bound to.
+# shellcheck source=bin/fm-watch-scope-lib.sh
+. "$SCRIPT_DIR/fm-watch-scope-lib.sh"
 # Steering-inbox loss detection: bin/fm-task-inbox-lib.sh owns the record,
 # doorbell, re-ring ladder, and unavailable-endpoint contracts; this watcher
 # supplies their live endpoint and busy checks plus wake emission
@@ -293,6 +301,8 @@ watcher_world_exists() {
     echo "watcher: exiting - state directory was torn down (singleton lock removed): $STATE" >&2
   elif [ ! -d "$SCRIPT_DIR" ]; then
     echo "watcher: exiting - code root no longer exists: $SCRIPT_DIR" >&2
+  elif fm_watch_owner_gone; then
+    echo "watcher: exiting - $FM_WATCH_OWNER_GONE_REASON" >&2
   else
     return 0
   fi
@@ -2893,6 +2903,17 @@ event_wait_or_sleep() {
 # before acquiring the singleton lock or entering the blocking loop.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
+fi
+
+# A direct launch (not through bin/fm-watch-arm.sh, which refuses first) gets
+# the same origin and owner refusals before it can take the lock.
+if WATCH_START_REFUSAL=$(fm_watch_origin_refusal "$SCRIPT_DIR"); then
+  echo "watcher: FAILED - $WATCH_START_REFUSAL"
+  exit 1
+fi
+if fm_watch_owner_gone; then
+  echo "watcher: FAILED - $FM_WATCH_OWNER_GONE_REASON"
+  exit 1
 fi
 
 # FM_PROCEVENT_LAUNCH_CONFIRM_SECONDS is validated here, at arm time, and an

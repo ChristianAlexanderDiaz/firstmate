@@ -1369,6 +1369,149 @@ test_arm_refuses_a_disposable_validation_checkout() {
   pass "watch-arm: a disposable validation checkout refuses to arm"
 }
 
+# make_watch_checkout <dir> plain|linked [secondmate-id]: a git checkout at <dir>
+# whose bin is this repository's bin, either plain (a real home's shape) or a
+# linked worktree (a worker task copy's shape), optionally carrying a
+# secondmate-home marker. Scripts run through <dir>/bin see <dir> as their
+# code root.
+make_watch_checkout() {
+  local dir=$1 layout=$2 marker=${3:-}
+  case "$layout" in
+    plain) git init -q "$dir" ;;
+    linked)
+      git init -q "$dir.base"
+      git -C "$dir.base" -c user.name=fixture -c user.email=fixture@example.invalid \
+        commit -q --allow-empty -m base
+      git -C "$dir.base" worktree add -q --detach "$dir"
+      ;;
+  esac
+  : > "$dir/AGENTS.md"
+  ln -s "$ROOT/bin" "$dir/bin"
+  [ -z "$marker" ] || printf '%s\n' "$marker" > "$dir/.fm-secondmate-home"
+}
+
+# A watcher armed from, or for, a worker's task copy outlives the task and
+# keeps a loop running from a checkout that cleanup deletes. A task copy is a
+# linked worktree with no secondmate-home marker; a plain checkout and a marked
+# secondmate home, linked or not, must still arm. Each case clears the test
+# harness's bypass so the real origin rule applies.
+#   <code>: the checkout the arm runs from; <home>: FM_HOME, or "self" for the
+#   code checkout itself; layouts are plain, linked, or linked-marked.
+run_arm_origin_case() {  # <name> <code-layout> <home-layout|self> <arms|refuses> <expected refusal text>
+  local name=$1 code_layout=$2 home_layout=$3 expect=$4 text=${5:-} dir code home armout status
+  dir=$(make_case "origin-$name")
+  code="$dir/code"
+  armout="$dir/arm.out"
+  case "$code_layout" in
+    linked-marked) make_watch_checkout "$code" linked "mate-$name" ;;
+    *) make_watch_checkout "$code" "$code_layout" ;;
+  esac
+  if [ "$home_layout" = self ]; then
+    home=$code
+  else
+    home="$dir/home"
+    case "$home_layout" in
+      linked-marked) make_watch_checkout "$home" linked "mate-$name" ;;
+      *) make_watch_checkout "$home" "$home_layout" ;;
+    esac
+  fi
+  mkdir -p "$home/state"
+  fm_test_track_watcher_state "$home/state"
+  env -u FM_GATE_REFUSE_BYPASS -u FM_ROOT_OVERRIDE PATH="$dir/fakebin:$PATH" FM_HOME="$home" \
+    FM_POLL=1 FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    FM_ARM_CONFIRM_TIMEOUT=10 "$code/bin/fm-watch-arm.sh" > "$armout" 2>&1 &
+  ARM_PID=$!
+  if [ "$expect" = refuses ]; then
+    wait_for_exit "$ARM_PID" 200
+    status=$?
+    [ "$status" -ne 124 ] || fail "origin $name: the refused arm never stopped: $(cat "$armout")"
+    [ "$status" -ne 0 ] || fail "origin $name: the refused arm reported success: $(cat "$armout")"
+    grep -qF "watcher: FAILED - $text" "$armout" \
+      || fail "origin $name: the arm did not print the task-copy refusal: $(cat "$armout")"
+    [ ! -e "$home/state/.watch.lock" ] || fail "origin $name: a refused arm still took the singleton lock"
+    [ ! -e "$home/state/.last-watcher-beat" ] || fail "origin $name: a refused arm still published a beacon"
+    pass "watch-arm: $name refuses to arm"
+    return 0
+  fi
+  local i=0
+  while [ "$i" -lt 150 ]; do
+    grep -q '^watcher: started pid=' "$armout" 2>/dev/null && break
+    is_live_non_zombie "$ARM_PID" || break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -q '^watcher: started pid=' "$armout" \
+    || fail "origin $name: a real home did not arm: $(cat "$armout")"
+  env -u FM_GATE_REFUSE_BYPASS -u FM_ROOT_OVERRIDE FM_HOME="$home" \
+    "$code/bin/fm-watch-arm.sh" --stop > "$dir/stop.out" 2>&1 \
+    || fail "origin $name: the armed watcher did not stop: $(cat "$dir/stop.out")"
+  wait_for_exit "$ARM_PID" 100 >/dev/null 2>&1 || true
+  pass "watch-arm: $name arms normally"
+}
+
+test_arm_origin_rules() {
+  local copy="refusing to arm from a task copy (a linked worktree with no secondmate-home marker): "
+  run_arm_origin_case task-copy-as-its-own-home linked self refuses "$copy"
+  run_arm_origin_case task-copy-driving-a-real-home linked plain refuses "$copy"
+  run_arm_origin_case real-home-driving-a-task-copy plain linked refuses \
+    "refusing to arm for a home that is a task copy (a linked worktree with no secondmate-home marker): "
+  run_arm_origin_case plain-home plain self arms
+  run_arm_origin_case linked-secondmate-home linked-marked self arms
+  run_arm_origin_case plain-code-for-a-linked-secondmate-home plain linked-marked arms
+}
+
+# The watcher applies the same origin rule when something launches it
+# directly rather than through the arm.
+test_direct_watcher_refuses_a_task_copy_home() {
+  local dir code home out status
+  dir=$(make_case origin-direct-watcher)
+  code="$dir/code"
+  home="$dir/home"
+  out="$dir/watch.out"
+  make_watch_checkout "$code" plain
+  make_watch_checkout "$home" linked
+  mkdir -p "$home/state"
+  fm_test_track_watcher_state "$home/state"
+  env -u FM_GATE_REFUSE_BYPASS -u FM_ROOT_OVERRIDE PATH="$dir/fakebin:$PATH" FM_HOME="$home" \
+    FM_POLL=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$code/bin/fm-watch.sh" > "$out" 2>&1 &
+  ARM_PID=$!
+  wait_for_exit "$ARM_PID" 200
+  status=$?
+  [ "$status" -ne 124 ] || fail "a directly launched watcher for a task copy never stopped: $(cat "$out")"
+  [ "$status" -ne 0 ] || fail "a directly launched watcher for a task copy exited 0: $(cat "$out")"
+  grep -qF 'watcher: FAILED - refusing to arm for a home that is a task copy' "$out" \
+    || fail "a directly launched watcher did not print the task-copy refusal: $(cat "$out")"
+  [ ! -e "$home/state/.watch.lock" ] || fail "a refused direct watcher still took the singleton lock"
+  pass "watch: a direct launch for a task copy home refuses before taking the lock"
+}
+
+# A watcher bound to an owner process that is already gone must not start,
+# through the arm or directly: that is the state an escaped successor of a
+# killed test is in when anything tries to re-arm it.
+test_arm_refuses_when_its_owner_is_gone() {
+  local dir state armout status dead entry
+  dir=$(make_case owner-gone)
+  state="$dir/state"
+  sleep 0 &
+  dead=$!
+  wait "$dead" 2>/dev/null || true
+  for entry in arm:"$WATCH_ARM" watch:"$ROOT/bin/fm-watch.sh"; do
+    armout="$dir/${entry%%:*}.out"
+    PATH="$dir/fakebin:$PATH" FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_WATCH_OWNER_PID="$dead" \
+      FM_POLL=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_ARM_CONFIRM_TIMEOUT=5 \
+      "${entry#*:}" > "$armout" 2>&1 &
+    ARM_PID=$!
+    wait_for_exit "$ARM_PID" 200
+    status=$?
+    [ "$status" -ne 124 ] || fail "${entry%%:*} with a gone owner never stopped: $(cat "$armout")"
+    [ "$status" -ne 0 ] || fail "${entry%%:*} with a gone owner reported success: $(cat "$armout")"
+    grep -qF "watcher: FAILED - owning process $dead is gone" "$armout" \
+      || fail "${entry%%:*} did not name its gone owner: $(cat "$armout")"
+    [ ! -e "$state/.watch.lock" ] || fail "${entry%%:*} with a gone owner still took the singleton lock"
+  done
+  pass "watch-arm: neither the arm nor the watcher starts for an owner that is gone"
+}
+
 # Start a real watcher through the real arm for a temporary home and set
 # WATCH_PID from the arm's started line. Both stdout and stderr land in <arm-out>
 # so the watcher's own exit reason, which it logs to stderr, is readable there.
@@ -1827,6 +1970,9 @@ test_attached_arm_reports_the_delivered_wake
 test_attached_arm_reports_the_delivered_wake_after_drain
 test_arm_refuses_an_unusable_launch_confirm_window
 test_arm_refuses_a_disposable_validation_checkout
+test_arm_origin_rules
+test_direct_watcher_refuses_a_task_copy_home
+test_arm_refuses_when_its_owner_is_gone
 test_watcher_exits_when_its_state_directory_is_removed
 test_wake_append_exits_when_its_state_directory_is_removed
 test_watcher_exits_when_its_state_directory_is_removed pr-poll

@@ -52,6 +52,13 @@ export FM_GATE_REFUSE_BYPASS=1
 # leaked harness pin alone stays inert outside a suite.
 export FM_TEST_SEAM=1
 
+# Bind the lifetime of every watcher this test starts to this test process
+# (bin/fm-watch-scope-lib.sh owns the owner bound). A watcher detached into a
+# process group of its own escapes a group kill of the test, and a hard kill
+# skips every cleanup trap below, so only the watcher itself can notice its
+# test is gone: it then exits within one poll instead of running on for days.
+export FM_WATCH_OWNER_PID=$$
+
 # Clear the task-worker marker bin/fm-spawn.sh exports into ship and scout
 # panes. This suite builds git-init fixture repositories whose primary checkout
 # it runs a copied bin/fm-test-run.sh in, and that runner refuses the primary

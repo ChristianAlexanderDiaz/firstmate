@@ -188,14 +188,24 @@ stop_home_processes() {  # <home>
     kill -TERM "$pid" 2>/dev/null || true
   done < <(cat "$home/orphan-pid" 2>/dev/null)
 }
+SUITE_CLEANED=0
 suite_cleanup() {
   local home
+  [ "$SUITE_CLEANED" -eq 0 ] || return 0
+  SUITE_CLEANED=1
   while IFS= read -r home; do
     [ -n "$home" ] && stop_home_processes "$home"
   done < <(cat "$HOMES_FILE" 2>/dev/null)
   fm_test_cleanup
 }
+# tests/lib.sh's own signal traps remove the fixture roots, and with them the
+# pids each home recorded, so an interrupt must stop those exact processes
+# first. A hard kill runs no trap at all; the watcher owner bound
+# (tests/lib.sh FM_WATCH_OWNER_PID) ends any watcher that escaped the group.
 trap suite_cleanup EXIT
+trap 'suite_cleanup; exit 130' INT
+trap 'suite_cleanup; exit 143' TERM
+trap 'suite_cleanup; exit 129' HUP
 
 make_home() {  # <name> <attended|away|quiet> [config line]
   local home="$TMP_ROOT/$1"
